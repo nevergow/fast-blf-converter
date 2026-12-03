@@ -441,8 +441,146 @@ def write_preview(dest: Path) -> Path:
     return dest
 
 
+def _load_banner_font(size: int, *, bold: bool = False, mono: bool = False, cjk: bool = False):
+    from PIL import ImageFont
+
+    if mono:
+        candidates = [
+            ("/System/Library/Fonts/Menlo.ttc", 1 if bold else 0),
+            ("/System/Library/Fonts/Monaco.ttf", 0),
+        ]
+    elif cjk:
+        candidates = [
+            ("/System/Library/Fonts/Hiragino Sans GB.ttc", 1 if bold else 0),
+            ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
+            ("/System/Library/Fonts/PingFang.ttc", 0),
+        ]
+    else:
+        candidates = [
+            ("/System/Library/Fonts/Avenir Next.ttc", 0 if bold else 7),
+            ("/System/Library/Fonts/HelveticaNeue.ttc", 1 if bold else 0),
+            ("/System/Library/Fonts/Helvetica.ttc", 1 if bold else 0),
+        ]
+    for path, idx in candidates:
+        if Path(path).is_file():
+            try:
+                return ImageFont.truetype(path, size=size, index=idx)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
+def render_readme_banner(dark: bool = False) -> object:
+    """生成与新应用图标（方案 A）视觉统一的 GitHub README 浅/深双版 Hero 横幅（1600×420）。"""
+    Image, ImageChops, ImageDraw, ImageFilter = _pil()
+    W, H = 1600, 420
+    bg_rgb = (13, 17, 23) if dark else (255, 255, 255)
+    canvas = Image.new("RGBA", (W, H), (*bg_rgb, 255))
+
+    # 1. 细腻的工程风背景网格 + 温和朱砂红/钢蓝氛围光（向四周自然渐隐回 GitHub 底色）
+    grid_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(grid_layer)
+    grid_col = (255, 255, 255, 13) if dark else (15, 23, 42, 11)
+    step = 40
+    for x in range(0, W, step):
+        gd.line([(x, 0), (x, H)], fill=grid_col, width=1)
+    for y in range(0, H, step):
+        gd.line([(0, y), (W, y)], fill=grid_col, width=1)
+
+    # 椭圆遮罩让网格只在主体区若隐若现、边缘完全融入底色（无生硬矩形边界）
+    fade = Image.new("L", (W, H), 0)
+    fd = ImageDraw.Draw(fade)
+    fd.ellipse((140, 26, W - 140, H - 26), fill=255)
+    fade = fade.filter(ImageFilter.GaussianBlur(radius=80))
+    grid_layer.putalpha(ImageChops.multiply(grid_layer.split()[3], fade))
+    canvas = Image.alpha_composite(canvas, grid_layer)
+
+    # 左朱砂红光晕（承托方案 A 图标）+ 右钢蓝极淡光晕（呼应分析工作台主色）
+    glow_left = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    gld = ImageDraw.Draw(glow_left)
+    gld.ellipse((165, 60, 565, 360), fill=(224, 90, 63, 44 if dark else 26))
+    glow_left = glow_left.filter(ImageFilter.GaussianBlur(radius=68))
+    canvas = Image.alpha_composite(canvas, glow_left)
+
+    glow_right = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    grd = ImageDraw.Draw(glow_right)
+    grd.ellipse((980, 40, 1460, 380), fill=(78, 137, 197, 30 if dark else 18))
+    glow_right = glow_right.filter(ImageFilter.GaussianBlur(radius=76))
+    canvas = Image.alpha_composite(canvas, glow_right)
+
+    # 2. 放置 216px 新方案 A 图标（带柔和接触阴影）
+    icon_size = 216
+    icon_img = render_icon(icon_size)
+    icon_x = 205
+    icon_y = (H - icon_size) // 2
+
+    shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(shadow)
+    sd.rounded_rectangle(
+        (icon_x + 12, icon_y + 18, icon_x + icon_size - 12, icon_y + icon_size - 6),
+        radius=44,
+        fill=(0, 0, 0, 120 if dark else 48),
+    )
+    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=22))
+    canvas = Image.alpha_composite(canvas, shadow)
+    canvas.alpha_composite(icon_img, (icon_x, icon_y))
+
+    # 3. 右侧精密排版：主标题 + 副标题 + 技术规格胶囊
+    draw = ImageDraw.Draw(canvas)
+    tx = icon_x + icon_size + 56
+    title_col = (240, 246, 252, 255) if dark else (22, 27, 34, 255)
+    sub_col = (152, 162, 176, 255) if dark else (87, 96, 106, 255)
+    accent_rgb = (224, 90, 63) if dark else (200, 71, 43)
+    pill_bg = (30, 38, 48, 255) if dark else (243, 246, 250, 255)
+    pill_bd = (52, 65, 82, 255) if dark else (216, 223, 232, 255)
+    pill_tx = (182, 196, 214, 255) if dark else (58, 70, 84, 255)
+
+    f_title = _load_banner_font(68, bold=True)
+    f_sub = _load_banner_font(26, bold=False, cjk=True)
+    f_tag = _load_banner_font(16, bold=True, mono=True)
+
+    # 顶部小标签 + 朱砂色圆点
+    draw.ellipse((tx, 100, tx + 10, 110), fill=(*accent_rgb, 255))
+    draw.text((tx + 20, 95), "VECTOR BLF  ·  CAN / CAN FD  ·  WINDOWS PORTABLE",
+              font=f_tag, fill=(*accent_rgb, 230))
+
+    # 主标题
+    draw.text((tx, 126), "Fast BLF Converter", font=f_title, fill=title_col)
+
+    # 副标题（简洁易懂）
+    draw.text((tx, 216), "多核极速 BLF 解码、交互示波器预览与离线报告工作台",
+              font=f_sub, fill=sub_col)
+
+    # 底部四枚能力胶囊
+    tags = ("Rust + PyO3 Core", "160+ MB/s Multi-Core", "CSV · Parquet · Excel", "Zero-Install Portable")
+    px = tx
+    py = 278
+    for tag in tags:
+        bbox = draw.textbbox((0, 0), tag, font=f_tag)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        pw = tw + 26
+        ph = th + 16
+        draw.rounded_rectangle((px, py, px + pw, py + ph), radius=7, fill=pill_bg, outline=pill_bd, width=1)
+        draw.text((px + 13, py + 7), tag, font=f_tag, fill=pill_tx)
+        px += pw + 12
+
+    return canvas.convert("RGB")
+
+
+def write_readme_banners() -> None:
+    """输出浅色 / 深色双版 README 顶部横幅（docs/assets/banner*.png）。"""
+    out_dir = ROOT / "docs" / "assets"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for dark, name in ((False, "banner.png"), (True, "banner-dark.png")):
+        dest = out_dir / name
+        img = render_readme_banner(dark=dark)
+        img.save(dest, format="PNG", optimize=True)
+        print(f"[ICON] README 横幅 → {dest.relative_to(ROOT)} ({dest.stat().st_size} B)")
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="生成方案 A 多尺寸 PNG / ICO / ICNS 应用图标")
+    parser = argparse.ArgumentParser(description="生成方案 A 多尺寸 PNG / ICO / ICNS 与 README 横幅")
     parser.add_argument(
         "--preview",
         nargs="?",
@@ -454,6 +592,7 @@ def main(argv: list[str] | None = None) -> int:
 
     write_runtime_assets()
     write_icns(PKG_ICNS)
+    write_readme_banners()
     if args.preview:
         write_preview(Path(args.preview).expanduser())
     return 0
