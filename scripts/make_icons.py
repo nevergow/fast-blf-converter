@@ -569,10 +569,10 @@ def render_readme_banner(dark: bool = False) -> object:
 
 
 def write_readme_banners() -> None:
-    """输出浅色 / 深色双版 README 顶部横幅（docs/assets/banner*.png）。"""
+    """输出浅色 / 深色双版 README 顶部横幅（docs/assets/banner-v2*.png）。"""
     out_dir = ROOT / "docs" / "assets"
     out_dir.mkdir(parents=True, exist_ok=True)
-    for dark, name in ((False, "banner.png"), (True, "banner-dark.png")):
+    for dark, name in ((False, "banner-v2.png"), (True, "banner-v2-dark.png")):
         dest = out_dir / name
         img = render_readme_banner(dark=dark)
         img.save(dest, format="PNG", optimize=True)

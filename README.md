@@ -1,6 +1,9 @@
 <p align="center">
-  <img src="docs/assets/banner.png#gh-light-mode-only" alt="Fast BLF Converter">
-  <img src="docs/assets/banner-dark.png#gh-dark-mode-only" alt="Fast BLF Converter">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-v2-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-v2.png">
+    <img alt="Fast BLF Converter" src="docs/assets/banner-v2.png">
+  </picture>
 </p>
 
 <p align="center">
@@ -176,7 +179,7 @@ python3 scripts/make_icons.py --preview   # 生成全部图标 + README 横幅 +
 | `gui/assets/icon.png` | 512×512 主应用图标 |
 | `gui/assets/icons/icon_{16..256}.png` | 16 / 24 / 32 / 48 / 64 / 128 / 256 px 独立重绘分层图（小尺寸加粗主轮廓、大尺寸带柔和光晕），由 `gui/main.py::apply_app_icon` 按槽位装载 |
 | `packaging/icon.ico` / `packaging/icon.icns` | Windows exe 多尺寸资源图标与 macOS 应用图标 |
-| `docs/assets/banner.png` / `banner-dark.png` | README 顶部浅/深色自适应横幅（1760×440），通过 `#gh-light-mode-only` / `#gh-dark-mode-only` 自动切换 |
+| `docs/assets/banner-v2.png` / `banner-v2-dark.png` | README 顶部浅/深色自适应横幅（1760×440），通过 `<picture>` 按系统/GitHub 主题自动切换 |
 
 ## 规格与设计文档
 
