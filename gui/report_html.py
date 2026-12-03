@@ -1,19 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Step 16：离线、自包含的 HTML 报告生成（``gui/report_html.py``）。
+"""Step 16 + 深度加固版：离线、自包含的 HTML 报告生成（``gui/report_html.py``）。
 
-设计约束（见 ``docs/tasks/step16_plot_ui.md`` §B）：
-
-* **只消费 ``series_for_plot`` 的结果**——本模块不打开 BLF、不调 ``convert``、不重新抽稀；
-  传入的就是桌面预览用的那一份数据。
-* **完全自包含**：Apache ECharts 5.5.1（``gui/assets/echarts.min.js``）的正文直接内嵌进
-  ``<script>``，数据以 JSON 内嵌，样式内联；产物里**不允许出现任何外部资源引用**
-  （``src``/``href``/``fetch``/``@import``/``url(...)`` 指向 http(s)）。
-  注意：vendored 的 ECharts 内部保留了 ``http://www.w3.org/...`` 这类 XML 命名空间字符串，
-  它们不是资源引用，也不允许改动库文件（见 ``gui/assets/NOTICE.txt``）。
-* **体积 < 8MB**：超出时按相邻桶合并（min 取更小、max 取更大，不丢峰）进一步降采样到
-  最低 500 桶，并在页面上显式说明；绝不截断数据。
-* **原子写盘**：先写同目录临时文件再 ``os.replace``，失败不产出半截文件。
+设计约束：
+* **只消费 ``series_for_plot`` 的结果**——本模块不打开 BLF、不调 ``convert``、不重新解码；
+* **完全自包含**：Apache ECharts 5.5.1（``gui/assets/echarts.min.js``）正文内嵌进 ``<script>``，
+  样式与数据全部内联，零外部网络请求；
+* **Carbon Dark / Ceramic Light 双主题统一**：默认跟随桌面主题，页面支持一键深/浅切换，
+  `@media print` 自动切换为适合打印和粘贴进 Word/PPT 的浅色高对比样式；
+* **体积 < 8MB**：超出时按相邻桶合并（min 取更小、max 取更大，不丢峰）降采样到最低 500 桶；
+* **原子写盘**：先写同目录临时文件再 ``os.replace``（Windows 瞬时锁短退避重试），绝不产出半截文件。
 
 本模块不导入 PySide6，便于在无 GUI 的环境里做单元测试 / 自检。
 """
@@ -28,32 +24,34 @@ import re
 import statistics
 import sys
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 
 # ------------------------------------------------------------------- 常量 ----
 ECHARTS_FILENAME = "echarts.min.js"
-#: 单文件体积上限（任务书 §B3）。
 MAX_REPORT_BYTES = 8 * 1024 * 1024
-#: 降采样下限（任务书 §B3：最低 500 桶）。
 MIN_REPORT_BUCKETS = 500
-#: 默认报告文件名（用户在 ``out_dir`` 里可以改）。
 DEFAULT_REPORT_BASENAME = "BLF_Report_{stamp}.html"
 
-#: 曲线配色（与桌面预览共用，保证图例 / 曲线颜色一致）。
+#: 色盲友好高对比双色板（与桌面端 Carbon Dark / Ceramic Light 品牌体系一致）。
 SERIES_PALETTE = [
-    "#4FC3F7", "#FFB74D", "#81C784", "#E57373", "#BA68C8", "#4DD0E1",
-    "#F06292", "#AED581", "#FFD54F", "#9575CD", "#7986CB", "#A1887F",
+    "#B8381E", "#126E6A", "#1E56A0", "#9E5B0B",
+    "#206F4A", "#723D94", "#A4315D", "#206F8E",
+    "#576E12", "#8C4A22", "#4B4843", "#70512D",
 ]
-#: Y 轴最多 4 条；第 5 个量纲起并入归一化轴（任务书 §A4）。
+SERIES_PALETTE_DARK = [
+    "#E05A3F", "#3BA7A0", "#6B9BF2", "#E2A83B",
+    "#52B788", "#C084D8", "#E87A9A", "#7EC4CF",
+    "#B5C952", "#E88D67", "#A39E93", "#C99A6B",
+]
 MAX_REAL_AXES = 4
-#: 颜色数量（桌面预览按信号序号取色，保持一致）。
 PALETTE_SIZE = len(SERIES_PALETTE)
 
-#: 外部资源引用检测：只盯 ``src`` / ``href`` / ``fetch`` / ``@import`` / ``url()`` 指向 http(s)。
+#: 外部资源引用检测（只检测真实标签属性/CSS/fetch，避免误杀纯文本报错中的 URL）。
 EXTERNAL_REF_RE = re.compile(
     r"""(?is)
-        (?:src|href)\s*=\s*["']\s*https?://
+        <(?:script|link|img|iframe|source)\b[^>]*\b(?:src|href)\s*=\s*["']\s*https?://
       | fetch\s*\(\s*["']\s*https?://
       | @import\s+(?:url\(\s*)?["']?\s*https?://
       | url\(\s*["']?\s*https?://
@@ -61,15 +59,30 @@ EXTERNAL_REF_RE = re.compile(
     re.VERBOSE,
 )
 
+_PLACEHOLDER_RE = re.compile(r"@@[A-Z_]+@@")
+_ECHARTS_CACHE: tuple[Path, str] | None = None
+
 
 # ----------------------------------------------------------------- 小工具 ----
 def series_color(index: int) -> str:
-    """按信号序号取一个稳定的十六进制颜色（与桌面预览一致）。"""
     return SERIES_PALETTE[int(index) % PALETTE_SIZE]
 
 
+def series_color_dark(index: int) -> str:
+    return SERIES_PALETTE_DARK[int(index) % len(SERIES_PALETTE_DARK)]
+
+
+def _finite_float(value) -> float | None:
+    if value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
 def decimation_note(buckets: int, total_points: int) -> str:
-    """统一的抽稀说明（桌面预览信息条与 HTML 页脚共用，任务书 A3/B2 要求逐字一致）。"""
     buckets = max(1, int(buckets or 0))
     total = max(0, int(total_points or 0))
     per_bucket = (total / buckets) if buckets else 0.0
@@ -78,7 +91,6 @@ def decimation_note(buckets: int, total_points: int) -> str:
 
 
 def human_size(num_bytes: int) -> str:
-    """字节数 → 人类可读（报告的文件清单用）。"""
     try:
         size = float(num_bytes)
     except (TypeError, ValueError):
@@ -91,12 +103,8 @@ def human_size(num_bytes: int) -> str:
 
 
 def _fmt_num(value, digits: int = 4) -> str:
-    """紧凑数值格式（去尾零；极大 / 极小走有效数字）。"""
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return "—"
-    if math.isnan(number) or math.isinf(number):
+    number = _finite_float(value)
+    if number is None:
         return "—"
     if number == 0:
         return "0"
@@ -108,14 +116,12 @@ def _fmt_num(value, digits: int = 4) -> str:
 
 
 def default_report_name(now: datetime | None = None) -> str:
-    """默认报告文件名 ``BLF_Report_{时间戳}.html``。"""
     stamp = (now or datetime.now()).strftime("%Y%m%d_%H%M%S")
     return DEFAULT_REPORT_BASENAME.format(stamp=stamp)
 
 
 # --------------------------------------------------------------- 资源定位 ----
 def _candidate_roots() -> list[Path]:
-    """只读资源候选根目录：冻结态优先，开发态兜底（与 ``gui/main.py`` 同一策略）。"""
     roots: list[Path] = []
 
     def _add(candidate) -> None:
@@ -137,7 +143,6 @@ def _candidate_roots() -> list[Path]:
 
 
 def resolve_echarts_path() -> Path | None:
-    """定位 ``echarts.min.js``（开发态 ``gui/assets/``，冻结态产物 ``gui/assets/``）。"""
     for root in _candidate_roots():
         for candidate in (root / "assets" / ECHARTS_FILENAME,
                           root / "gui" / "assets" / ECHARTS_FILENAME):
@@ -147,27 +152,40 @@ def resolve_echarts_path() -> Path | None:
 
 
 def load_echarts_text() -> str:
-    """读取 ECharts 正文用于内嵌；找不到时抛 :class:`FileNotFoundError`。"""
+    global _ECHARTS_CACHE
     path = resolve_echarts_path()
     if path is None:
         raise FileNotFoundError(
             f"未找到内嵌图表库 {ECHARTS_FILENAME}（应位于 gui/assets/）；"
             "离线报告需要它才能生成")
-    return path.read_text(encoding="utf-8")
+    resolved = path.resolve()
+    if _ECHARTS_CACHE is not None and _ECHARTS_CACHE[0] == resolved:
+        return _ECHARTS_CACHE[1]
+    text = resolved.read_text(encoding="utf-8")
+    _ECHARTS_CACHE = (resolved, text)
+    return text
 
 
 def is_self_contained(html_text: str) -> bool:
-    """返回 True 表示没有任何指向 http(s) 的 ``src``/``href``/``fetch``/``@import``/``url()``。"""
+    """检查 HTML 是否零外部网络引用（仅检测真实标签/样式/脚本资源引用，不误杀正文文本）。"""
     return EXTERNAL_REF_RE.search(html_text) is None
 
 
 # --------------------------------------------------------- 数据：轴 / 降采样 --
-def _build_axes(series: list[dict]) -> tuple[list[dict], list[int]]:
-    """按 ``unit`` 分组生成 Y 轴定义，返回 ``(axes, series→axis 索引)``。
+def _series_bounds(item: dict) -> tuple[float, float] | None:
+    lo = _finite_float(item.get("vmin"))
+    hi = _finite_float(item.get("vmax"))
+    count = int(item.get("count", 0) or 0)
+    if lo is not None and hi is not None and count > 0:
+        return (lo, hi) if hi >= lo else (hi, lo)
+    vals = [v for v in (_finite_float(x) for x in list(item.get("min") or []) + list(item.get("max") or []))
+            if v is not None]
+    if not vals:
+        return None
+    return min(vals), max(vals)
 
-    * 同一量纲共用一条轴；``None``/空单位归入"无量纲"；
-    * 最多 :data:`MAX_REAL_AXES` 条实轴；其余量纲共用一条 0~100% 归一化轴。
-    """
+
+def _build_axes(series: list[dict]) -> tuple[list[dict], list[int]]:
     groups: dict[str, list[int]] = {}
     order: list[str] = []
     for index, item in enumerate(series):
@@ -181,12 +199,20 @@ def _build_axes(series: list[dict]) -> tuple[list[dict], list[int]]:
     mapping = [0] * max(1, len(series))
     for unit in order[:MAX_REAL_AXES]:
         indexes = groups[unit]
-        vmin = min(float(series[i].get("vmin", 0.0) or 0.0) for i in indexes)
-        vmax = max(float(series[i].get("vmax", 0.0) or 0.0) for i in indexes)
-        pad = (vmax - vmin) * 0.05 if vmax > vmin else 1.0
+        bounds = [b for b in (_series_bounds(series[i]) for i in indexes) if b is not None]
+        if bounds:
+            vmin = min(b[0] for b in bounds)
+            vmax = max(b[1] for b in bounds)
+        else:
+            vmin, vmax = 0.0, 1.0
+        if vmax > vmin:
+            pad = (vmax - vmin) * 0.05
+        else:
+            pad = max(1e-6, abs(vmin) * 0.05) if vmin != 0.0 else 1.0
         axes.append({
             "name": unit, "vmin": vmin - pad, "vmax": vmax + pad,
             "normalized": False, "color": series_color(indexes[0]),
+            "color_dark": series_color_dark(indexes[0]),
         })
         for i in indexes:
             mapping[i] = len(axes) - 1
@@ -196,6 +222,7 @@ def _build_axes(series: list[dict]) -> tuple[list[dict], list[int]]:
         axes.append({
             "name": "归一化 %", "vmin": 0.0, "vmax": 100.0,
             "normalized": True, "color": series_color(normalized[0]),
+            "color_dark": series_color_dark(normalized[0]),
         })
         for i in normalized:
             mapping[i] = len(axes) - 1
@@ -203,29 +230,37 @@ def _build_axes(series: list[dict]) -> tuple[list[dict], list[int]]:
 
 
 def _merge_series(series: list[dict], target_buckets: int) -> list[dict]:
-    """把每条曲线的相邻桶合并到约 ``target_buckets``（min/max 包络不丢峰）。"""
+    """把每条曲线的相邻桶合并到约 ``target_buckets``（min/max 包络不丢峰，过滤非有限与错长切片）。"""
     target = max(1, int(target_buckets))
     merged: list[dict] = []
     for item in series:
         clone = dict(item)
         times = list(item.get("t") or [])
-        size = len(times)
+        mins = list(item.get("min") or [])
+        maxs = list(item.get("max") or [])
+        means = list(item.get("mean") or [])
+        size = min(len(times), len(mins), len(maxs), len(means))
         if size > target:
             step = int(math.ceil(size / target))
             out_t: list[float] = []
             out_min: list[float] = []
             out_max: list[float] = []
             out_mean: list[float] = []
-            mins = list(item.get("min") or [])
-            maxs = list(item.get("max") or [])
-            means = list(item.get("mean") or [])
             for start in range(0, size, step):
                 end = min(start + step, size)
-                out_t.append((times[start] + times[end - 1]) / 2.0)
-                out_min.append(min(mins[start:end]))
-                out_max.append(max(maxs[start:end]))
-                chunk = means[start:end]
-                out_mean.append(sum(chunk) / len(chunk) if chunk else 0.0)
+                t_a = _finite_float(times[start])
+                t_b = _finite_float(times[end - 1])
+                c_min = [v for v in (_finite_float(x) for x in mins[start:end]) if v is not None]
+                c_max = [v for v in (_finite_float(x) for x in maxs[start:end]) if v is not None]
+                c_mean = [v for v in (_finite_float(x) for x in means[start:end]) if v is not None]
+                if t_a is None or t_b is None or not c_min or not c_max:
+                    continue
+                out_t.append((t_a + t_b) / 2.0)
+                lo = min(c_min)
+                hi = max(c_max)
+                out_min.append(lo)
+                out_max.append(hi)
+                out_mean.append((sum(c_mean) / len(c_mean)) if c_mean else (lo + hi) / 2.0)
             clone["t"], clone["min"] = out_t, out_min
             clone["max"], clone["mean"] = out_max, out_mean
         merged.append(clone)
@@ -236,7 +271,7 @@ def _merge_series(series: list[dict], target_buckets: int) -> list[dict]:
 def _files_section(meta: dict) -> str:
     files = list(meta.get("files") or [])
     if not files:
-        return "<p class='muted'>（本次未添加 BLF 文件）</p>"
+        return "<p class='muted empty'>（本次未添加 BLF 文件）</p>"
     rows = []
     for info in files:
         path = str(info.get("path") or "")
@@ -245,11 +280,12 @@ def _files_section(meta: dict) -> str:
         size_text = human_size(size) if size is not None else "—"
         note = ""
         if info.get("ok") is False:
-            note = f" <span class='bad'>✗ {_html.escape(str(info.get('error') or '读取失败'))}</span>"
-        rows.append(f"<tr><td>{name}</td><td class='num'>{size_text}</td>"
-                    f"<td>{_html.escape(path)}{note}</td></tr>")
-    return ("<table class='grid'><thead><tr><th>文件名</th><th>大小</th><th>路径 / 状态</th>"
-            "</tr></thead><tbody>" + "".join(rows) + "</tbody></table>")
+            note = f" <span class='pill pill-bad'>✗ {_html.escape(str(info.get('error') or '读取失败'))}</span>"
+        rows.append(f"<tr><td class='strong'>{name}</td><td class='num'>{size_text}</td>"
+                    f"<td class='mono-path'>{_html.escape(path)}{note}</td></tr>")
+    return ("<div class='table-wrap'><table class='grid'><thead><tr>"
+            "<th>文件名</th><th class='num'>大小</th><th>路径 / 状态</th>"
+            "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>")
 
 
 def _dbc_section(meta: dict, dbc_errors: dict) -> str:
@@ -259,7 +295,7 @@ def _dbc_section(meta: dict, dbc_errors: dict) -> str:
     channels = {int(k) for k in list(dbc_by_channel) + list(summary) + list(errors)
                 if str(k).isdigit()}
     if not channels:
-        return "<p class='muted'>（未绑定任何 DBC）</p>"
+        return "<p class='muted empty'>（未绑定任何 DBC）</p>"
     rows = []
     for channel in sorted(channels):
         key = str(channel)
@@ -267,125 +303,350 @@ def _dbc_section(meta: dict, dbc_errors: dict) -> str:
         path = dbc_by_channel.get(key) or info.get("dbc")
         error = errors.get(key) or info.get("dbc_error")
         if error:
-            # 失败通道显式列出（同界面的红字原则）。
-            rows.append(f"<tr class='bad'><td>Ch{channel}</td>"
-                        f"<td>{_html.escape(os.path.basename(str(path)) if path else '—')}</td>"
-                        f"<td>✗ 解析失败：{_html.escape(str(error))}</td></tr>")
+            rows.append(f"<tr class='bad'><td><span class='ch-tag'>Ch{channel}</span></td>"
+                        f"<td class='strong'>{_html.escape(os.path.basename(str(path)) if path else '—')}</td>"
+                        f"<td><span class='pill pill-bad'>✗ 解析失败</span> "
+                        f"{_html.escape(str(error))}</td></tr>")
             continue
         if not path:
-            rows.append(f"<tr class='warn'><td>Ch{channel}</td><td>—</td>"
-                        "<td>未绑定 DBC（该通道报文按原始 ID 处理）</td></tr>")
+            rows.append(f"<tr class='warn'><td><span class='ch-tag'>Ch{channel}</span></td><td>—</td>"
+                        "<td><span class='pill pill-warn'>未绑定 DBC</span> "
+                        "该通道报文按原始 ID 处理</td></tr>")
             continue
         note = info.get("dbc_note")
-        status = "✓ 已解析" if info.get("dbc") else "未解析（可点界面『解析信号』）"
-        extra = f"；规范化说明：{_html.escape(str(note))}" if note else ""
-        rows.append(f"<tr><td>Ch{channel}</td>"
-                    f"<td>{_html.escape(os.path.basename(str(path)))}</td>"
-                    f"<td>{status}（{_html.escape(str(path))}）{extra}</td></tr>")
-    return ("<table class='grid'><thead><tr><th>通道</th><th>DBC</th><th>绑定情况</th>"
-            "</tr></thead><tbody>" + "".join(rows) + "</tbody></table>")
+        pill = ("<span class='pill pill-ok'>✓ 已解析</span>" if info.get("dbc")
+                else "<span class='pill pill-muted'>未解析</span>")
+        extra = f" · 规范化说明：{_html.escape(str(note))}" if note else ""
+        rows.append(f"<tr><td><span class='ch-tag'>Ch{channel}</span></td>"
+                    f"<td class='strong'>{_html.escape(os.path.basename(str(path)))}</td>"
+                    f"<td>{pill} <span class='mono-path'>{_html.escape(str(path))}</span>{extra}</td></tr>")
+    return ("<div class='table-wrap'><table class='grid'><thead><tr>"
+            "<th>通道</th><th>DBC</th><th>绑定情况</th>"
+            "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>")
 
 
 def _stats_table(series: list[dict]) -> str:
     if not series:
-        return "<p class='muted'>（没有可统计的信号）</p>"
+        return "<p class='muted empty'>（没有可统计的信号）</p>"
     rows = []
-    for item in series:
-        means = list(item.get("mean") or [])
-        # §1.3 提供 `mean_all`（全量原始数据的算术平均）→ 优先用它，这是**精确值**。
-        # 只有旧内核缺该字段时才退回"桶均值的算术平均"近似，并在表下显式标注（不静默降级）。
-        raw_mean = item.get("mean_all")
+    for idx, item in enumerate(series):
+        finite_means = [v for v in (_finite_float(x) for x in (item.get("mean") or []))
+                        if v is not None]
+        raw_mean = _finite_float(item.get("mean_all"))
         approx = raw_mean is None
-        mean_text = (_fmt_num(statistics.fmean(means)) if means else "—") if approx \
-            else _fmt_num(raw_mean)
+        mean_val = (statistics.fmean(finite_means) if finite_means else None) if approx else raw_mean
+        mean_text = _fmt_num(mean_val)
+        vmin = _finite_float(item.get("vmin"))
+        vmax = _finite_float(item.get("vmax"))
+        p2p = (vmax - vmin) if (vmin is not None and vmax is not None) else None
         unit = (item.get("unit") or "").strip() or "—"
+        ch_text = _html.escape(str(item.get("channel", "?")))
+        dot = (f"<span class='swatch' data-light='{series_color(idx)}' "
+               f"data-dark='{series_color_dark(idx)}' style='background:{series_color(idx)}'></span>")
+        count = int(item.get("count", 0) or 0)
         rows.append(
             "<tr>"
-            f"<td>Ch{item.get('channel', '?')}</td>"
+            f"<td><span class='ch-tag'>Ch{ch_text}</span></td>"
             f"<td>{_html.escape(str(item.get('message') or ''))}</td>"
-            f"<td>{_html.escape(str(item.get('signal') or ''))}</td>"
-            f"<td>{_html.escape(unit)}</td>"
-            f"<td class='num'>{int(item.get('count', 0) or 0):,}</td>"
-            f"<td class='num'>{_fmt_num(item.get('vmin'))}</td>"
-            f"<td class='num'>{_fmt_num(item.get('vmax'))}</td>"
-            f"<td class='num'>{mean_text}{' *' if approx else ''}</td>"
-            f"<td class='num'>{_fmt_num(item.get('first'))}</td>"
-            f"<td class='num'>{_fmt_num(item.get('last'))}</td>"
+            f"<td class='strong'>{dot}{_html.escape(str(item.get('signal') or ''))}</td>"
+            f"<td class='muted'>{_html.escape(unit)}</td>"
+            f"<td class='num' data-sort='{count}'>{count:,}</td>"
+            f"<td class='num' data-sort='{'' if vmin is None else vmin}'>{_fmt_num(vmin)}</td>"
+            f"<td class='num' data-sort='{'' if vmax is None else vmax}'>{_fmt_num(vmax)}</td>"
+            f"<td class='num' data-sort='{'' if p2p is None else p2p}'>{_fmt_num(p2p)}</td>"
+            f"<td class='num' data-sort='{'' if mean_val is None else mean_val}'>{mean_text}{' *' if approx else ''}</td>"
+            f"<td class='num' data-sort='{'' if _finite_float(item.get('first')) is None else _finite_float(item.get('first'))}'>{_fmt_num(item.get('first'))}</td>"
+            f"<td class='num' data-sort='{'' if _finite_float(item.get('last')) is None else _finite_float(item.get('last'))}'>{_fmt_num(item.get('last'))}</td>"
             "</tr>")
     return (
-        "<table class='grid'><thead><tr>"
-        "<th>通道</th><th>报文</th><th>信号</th><th>单位</th><th>原始点数</th>"
-        "<th>min</th><th>max</th><th>mean</th><th>first</th><th>last</th>"
-        "</tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
-        "<p class='muted'><strong>原始点数 / min / max / mean / first / last 全部来自全量原始数据</strong>，"
-        "不是抽稀后算的（打 * 的 mean 表示该信号缺少全量均值字段，退回桶均值近似）。</p>")
+        "<div class='stats-bar'>"
+        "<input id='statsSearch' class='search-input' type='search' placeholder='搜索通道 / 报文 / 信号 / 单位…'>"
+        "<button id='exportStatsCsv' class='tool-btn' type='button'>导出统计 CSV</button>"
+        "</div>"
+        "<div class='table-wrap'><table id='statsTable' class='grid sortable'><thead><tr>"
+        "<th data-col='0'>通道</th><th data-col='1'>报文</th><th data-col='2'>信号</th>"
+        "<th data-col='3'>单位</th><th class='num' data-col='4' data-num='1'>原始点数</th>"
+        "<th class='num' data-col='5' data-num='1'>min</th><th class='num' data-col='6' data-num='1'>max</th>"
+        "<th class='num' data-col='7' data-num='1'>峰峰值</th>"
+        "<th class='num' data-col='8' data-num='1'>mean</th>"
+        "<th class='num' data-col='9' data-num='1'>first</th><th class='num' data-col='10' data-num='1'>last</th>"
+        "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>"
+        "<p class='muted footnote'><strong>原始点数 / min / max / 峰峰值 / mean / first / last 全部来自全量原始数据</strong>，"
+        "非抽稀估算（标注 * 的 mean 表示缺少全量均值字段，退回桶均值近似；点击列头可排序）。</p>")
 
 
 # ------------------------------------------------------------- HTML 主体 ----
 _TEMPLATE = """<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="@@INIT_THEME@@">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>@@TITLE@@</title>
 <style>
-  :root { color-scheme: dark; }
-  body { margin: 0; padding: 24px 28px 40px; background: #1E1E24; color: #E8E8F0;
-         font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif; }
-  h1 { font-size: 20px; margin: 0 0 6px; }
-  h2 { font-size: 15px; margin: 26px 0 10px; border-left: 3px solid #0078D4; padding-left: 8px; }
-  .muted { color: #9A9AB0; font-size: 12px; }
-  .meta { background: #25252E; border: 1px solid #3A3A46; border-radius: 6px;
-          padding: 10px 14px; margin: 12px 0; font-size: 13px; line-height: 1.9; }
-  .meta b { color: #FFFFFF; }
-  .note { color: #F0A020; }
-  table.grid { width: 100%; border-collapse: collapse; font-size: 12.5px; background: #25252E; }
-  table.grid th, table.grid td { border: 1px solid #3A3A46; padding: 5px 8px;
-                                 text-align: left; vertical-align: top; }
-  table.grid th { background: #2D2D38; color: #C8C8D8; font-weight: 600; }
-  table.grid td.num { text-align: right; font-variant-numeric: tabular-nums; }
-  tr.bad td { color: #E5534B; }
-  tr.warn td { color: #F0A020; }
-  .bad { color: #E5534B; }
-  #chart { width: 100%; height: 660px; background: #1E1E24; border: 1px solid #3A3A46;
-           border-radius: 6px; margin-top: 8px; }
-  footer { margin-top: 28px; padding-top: 12px; border-top: 1px solid #3A3A46;
-           color: #9A9AB0; font-size: 12px; line-height: 1.9; }
+  :root, html[data-theme="light"] {
+    color-scheme: light;
+    --bg: #F3F1EC;
+    --surface: #FFFFFF;
+    --surface-2: #FAF8F4;
+    --border: #E0DCD2;
+    --border-soft: #ECE8DF;
+    --text: #181715;
+    --text-strong: #111110;
+    --text-2: #59554E;
+    --text-3: #6E6960;
+    --accent: #B8381E;
+    --accent-soft: #FDF1EE;
+    --accent-border: #ECC6BC;
+    --accent-text: #9E2F18;
+    --brand: #B8381E;
+    --ok: #1D7F53;
+    --ok-bg: #EAF6F0;
+    --ok-border: #B3DEC9;
+    --warn: #A35F0B;
+    --warn-bg: #FFF7E8;
+    --warn-border: #E8C78A;
+    --bad: #C82841;
+    --bad-bg: #FDF0F2;
+    --bad-border: #EFBAC3;
+    --chart-bg: #FAF9F6;
+    --row-hover: #F4F1EA;
+    --mono: "Cascadia Mono", "Consolas", "Menlo", "SF Mono", ui-monospace, monospace;
+  }
+  html[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #111110;
+    --surface: #181816;
+    --surface-2: #1E1D1B;
+    --border: #2D2C28;
+    --border-soft: #242320;
+    --text: #F2EFE9;
+    --text-strong: #FAF8F4;
+    --text-2: #A6A197;
+    --text-3: #8A857C;
+    --accent: #C8472B;
+    --accent-soft: #2B1B17;
+    --accent-border: #593026;
+    --accent-text: #F0A08B;
+    --brand: #C8472B;
+    --ok: #3EB47E;
+    --ok-bg: rgba(62, 180, 126, 0.14);
+    --ok-border: rgba(62, 180, 126, 0.35);
+    --warn: #E0A030;
+    --warn-bg: rgba(224, 160, 48, 0.14);
+    --warn-border: rgba(224, 160, 48, 0.35);
+    --bad: #F06478;
+    --bad-bg: rgba(240, 100, 120, 0.14);
+    --bad-border: rgba(240, 100, 120, 0.35);
+    --chart-bg: #141412;
+    --row-hover: #22211E;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 13.5px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+  .page { max-width: 1380px; margin: 0 auto; padding: 26px 26px 52px; }
+  .hero {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 20px 24px;
+    margin-bottom: 22px;
+  }
+  .hero-top {
+    display: flex; align-items: center; justify-content: space-between;
+    flex-wrap: wrap; margin-bottom: 16px;
+  }
+  .hero-title { display: flex; align-items: center; flex-wrap: wrap; }
+  .brand-chip {
+    display: inline-flex; align-items: center; justify-content: center;
+    background: var(--brand); color: #FFFFFF; font-weight: 700; font-size: 11px;
+    letter-spacing: 0.9px; padding: 3px 8px; border-radius: 4px; margin-right: 11px;
+  }
+  h1 { font-size: 19px; font-weight: 600; letter-spacing: -0.01em; margin: 0; color: var(--text-strong); }
+  .tool-btn, .theme-btn {
+    appearance: none; background: var(--surface-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px; padding: 5px 11px;
+    font-size: 12px; font-weight: 500; cursor: pointer; margin-left: 6px;
+  }
+  .tool-btn:hover, .theme-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .tool-btn.active { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent-text); }
+  .kpi-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    grid-gap: 10px; gap: 10px;
+  }
+  .kpi {
+    background: var(--surface-2); border: 1px solid var(--border-soft);
+    border-radius: 7px; padding: 10px 13px;
+  }
+  .kpi-label { font-size: 11.5px; color: var(--text-2); margin-bottom: 3px; }
+  .kpi-value { font-size: 13.5px; font-weight: 600; color: var(--text-strong); font-variant-numeric: tabular-nums; }
+  .kpi-value.mono { font-family: var(--mono); font-size: 12.5px; }
+  .alerts { margin-top: 12px; }
+  .alert { padding: 8px 12px; border-radius: 6px; font-size: 12.5px; margin-top: 6px; }
+  .alert-bad { background: var(--bad-bg); border: 1px solid var(--bad-border); color: var(--bad); }
+  .alert-warn { background: var(--warn-bg); border: 1px solid var(--warn-border); color: var(--warn); }
+
+  section { margin-top: 24px; }
+  .sec-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-bottom: 10px; }
+  .chart-controls { display: flex; align-items: center; flex-wrap: wrap; margin-top: 4px; }
+  h2 {
+    font-size: 14.5px; font-weight: 600; margin: 0; color: var(--text-strong);
+    display: inline-flex; align-items: center;
+  }
+  h2::before {
+    content: ""; display: inline-block; width: 3px; height: 14px;
+    border-radius: 2px; background: var(--accent); margin-right: 8px;
+  }
+  .muted { color: var(--text-2); font-size: 12px; }
+  .empty { padding: 14px 16px; background: var(--surface); border: 1px dashed var(--border); border-radius: 8px; }
+  .footnote { margin: 8px 2px 0; }
+  .note { color: var(--warn); }
+
+  .stats-bar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; flex-wrap: wrap; }
+  .search-input {
+    width: 280px; max-width: 100%; padding: 6px 10px; font-size: 12.5px;
+    background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+  }
+  .search-input:focus { outline: none; border-color: var(--accent); }
+
+  .table-wrap {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 8px; overflow-x: auto;
+  }
+  table.grid { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  table.grid th, table.grid td {
+    padding: 9px 12px; text-align: left; vertical-align: middle;
+    border-bottom: 1px solid var(--border-soft);
+  }
+  table.grid tbody tr:last-child td { border-bottom: none; }
+  table.grid tbody tr:hover td { background: var(--row-hover); }
+  table.grid th {
+    background: var(--surface-2); color: var(--text-2); font-weight: 600;
+    font-size: 11.5px; letter-spacing: 0.02em; border-bottom: 1px solid var(--border);
+    user-select: none;
+  }
+  table.sortable th { cursor: pointer; }
+  table.sortable th:hover { color: var(--accent); }
+  table.grid th.num, table.grid td.num {
+    text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums;
+  }
+  td.strong { color: var(--text-strong); font-weight: 500; }
+  .mono-path { font-family: var(--mono); font-size: 11.5px; color: var(--text-2); word-break: break-all; }
+  .swatch {
+    display: inline-block; width: 9px; height: 9px; border-radius: 2.5px;
+    margin-right: 7px; vertical-align: middle;
+  }
+  .ch-tag {
+    display: inline-block; font-family: var(--mono); font-size: 11.5px; font-weight: 600;
+    color: var(--accent-text); background: var(--accent-soft); border: 1px solid var(--accent-border);
+    padding: 1px 8px; border-radius: 999px;
+  }
+  .pill {
+    display: inline-block; font-size: 11px; font-weight: 600;
+    padding: 1px 8px; border-radius: 999px; margin-right: 6px;
+  }
+  .pill-ok { background: var(--ok-bg); color: var(--ok); border: 1px solid var(--ok-border); }
+  .pill-warn { background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn-border); }
+  .pill-bad { background: var(--bad-bg); color: var(--bad); border: 1px solid var(--bad-border); }
+  .pill-muted { background: var(--surface-2); color: var(--text-2); border: 1px solid var(--border); }
+  tr.bad td { color: var(--bad); }
+  tr.warn td { color: var(--warn); }
+  .bad { color: var(--bad); }
+
+  .chart-card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 8px; padding: 14px 14px 10px;
+  }
+  #chart { width: 100%; height: 640px; background: var(--chart-bg); border-radius: 6px; }
+  footer {
+    margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--border);
+    color: var(--text-3); font-size: 12px; line-height: 1.9;
+  }
+  @media print {
+    :root, html[data-theme="dark"], html[data-theme="light"] {
+      color-scheme: light;
+      --bg: #FFFFFF; --surface: #FFFFFF; --surface-2: #F7F7F7;
+      --border: #CCCCCC; --border-soft: #E5E5E5;
+      --text: #111111; --text-strong: #000000; --text-2: #444444; --text-3: #555555;
+      --chart-bg: #FFFFFF;
+    }
+    .theme-btn, .chart-controls, .stats-bar { display: none !important; }
+    .page { padding: 0; max-width: 100%; }
+  }
 </style>
 </head>
 <body>
-<h1>@@TITLE@@</h1>
-<div class="meta">
-  @@HEADER@@
+<div class="page">
+  <header class="hero">
+    <div class="hero-top">
+      <div class="hero-title">
+        <span class="brand-chip">FBC</span>
+        <h1>@@TITLE@@</h1>
+      </div>
+      <button id="themeToggle" class="theme-btn" type="button">切换深色 / 浅色</button>
+    </div>
+    @@HEADER@@
+  </header>
+
+  <section>
+    <div class="sec-head">
+      <h2>曲线（min/max 包络）</h2>
+      <div class="chart-controls">
+        <button id="btnAllOn" class="tool-btn" type="button">全选曲线</button>
+        <button id="btnAllOff" class="tool-btn" type="button">全不选</button>
+        <button id="btnInvert" class="tool-btn" type="button">反选</button>
+        <button id="btnToggleMean" class="tool-btn active" type="button">均值线：开</button>
+      </div>
+    </div>
+    <div class="chart-card">
+      <div id="chart"></div>
+    </div>
+  </section>
+
+  <section>
+    <div class="sec-head"><h2>信号统计（全量原始数据）</h2></div>
+    @@STATS@@
+  </section>
+
+  <section>
+    <div class="sec-head"><h2>通道 / DBC 绑定情况</h2></div>
+    @@DBC@@
+  </section>
+
+  <section>
+    <div class="sec-head"><h2>BLF 文件清单</h2></div>
+    @@FILES@@
+  </section>
+
+  <footer>
+    @@FOOTER@@
+  </footer>
 </div>
-
-<h2>BLF 文件清单</h2>
-@@FILES@@
-
-<h2>通道 / DBC 绑定情况</h2>
-@@DBC@@
-
-<h2>信号统计（全量原始数据）</h2>
-@@STATS@@
-
-<h2>曲线（min/max 包络）</h2>
-<p class="muted">滚轮 / 底部滑块缩放，图例可点击显隐；十字光标悬停读数。</p>
-<div id="chart"></div>
-
-<footer>
-  @@FOOTER@@
-</footer>
 
 <script>@@ECHARTS@@</script>
 <script>
 (function () {
   var DATA = @@DATA_JSON@@;
-  var AXES = DATA.axes;
-  var SERIES = DATA.series;
+  var AXES = DATA.axes || [];
+  var SERIES = DATA.series || [];
   var TIME_FORMAT = DATA.time_format;
-  var T_AXIS = DATA.t_axis || [];
   var T_MIN_STR = DATA.t_min_str;
+  var chart = echarts.init(document.getElementById('chart'), null, { renderer: 'canvas' });
+  var showMean = true;
+  var selectedMap = {};
+  SERIES.forEach(function (s) { selectedMap[s.name] = true; });
 
+  function escHtml(s) {
+    return String(s === null || s === undefined ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
   function fmtNum(v) {
     if (v === null || v === undefined || !isFinite(v)) return '\\u2014';
     var a = Math.abs(v);
@@ -394,21 +655,25 @@ _TEMPLATE = """<!DOCTYPE html>
     return String(r);
   }
   function pad2(n) { return (n < 10 ? '0' : '') + n; }
-  function fmtAbs(t) {
+  function fmtAbs(t, shortLabel) {
     var m = /^(\\d{4})-(\\d{2})-(\\d{2}) (\\d{2}):(\\d{2}):(\\d{2})(?:\\.(\\d+))?$/.exec(T_MIN_STR || '');
-    if (!m) return fmtNum(t) + ' s';
+    if (!m || !isFinite(t)) return fmtNum(t) + ' s';
     var micro = m[7] ? parseInt((m[7] + '000000').slice(0, 6), 10) : 0;
     var base = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6], Math.floor(micro / 1000));
     var d = new Date(base + Math.round(t * 1000));
-    return d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate()) +
-      ' ' + pad2(d.getUTCHours()) + ':' + pad2(d.getUTCMinutes()) + ':' + pad2(d.getUTCSeconds()) +
+    if (!isFinite(d.getTime())) return fmtNum(t) + ' s';
+    var hms = pad2(d.getUTCHours()) + ':' + pad2(d.getUTCMinutes()) + ':' + pad2(d.getUTCSeconds()) +
       '.' + ('00' + d.getUTCMilliseconds()).slice(-3);
+    if (shortLabel) return hms;
+    return d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate()) + ' ' + hms;
   }
   function fmtTime(t) {
-    if (TIME_FORMAT === 'absolute') return fmtAbs(t);
+    if (!isFinite(t)) return '\\u2014';
+    if (TIME_FORMAT === 'absolute') return fmtAbs(t, false);
     if (TIME_FORMAT === 'relative_ms') return fmtNum(t * 1000) + ' ms';
     if (TIME_FORMAT === 'unix_s') {
       var d = new Date(t * 1000);
+      if (!isFinite(d.getTime())) return fmtNum(t) + ' s';
       return d.toISOString().replace('T', ' ').slice(0, 23) + ' UTC';
     }
     return fmtNum(t) + ' s';
@@ -422,105 +687,284 @@ _TEMPLATE = """<!DOCTYPE html>
     return i;
   }
   function axisLabel(v) {
-    if (TIME_FORMAT === 'absolute' && T_AXIS.length) {
-      var best = T_AXIS[0].label, bd = Infinity;
-      for (var i = 0; i < T_AXIS.length; i++) {
-        var d = Math.abs(T_AXIS[i].t - v);
-        if (d < bd) { bd = d; best = T_AXIS[i].label; }
-      }
-      return best;
-    }
+    if (!isFinite(v)) return '';
+    if (TIME_FORMAT === 'absolute') return fmtAbs(v, true);
     if (TIME_FORMAT === 'relative_ms') return fmtNum(v * 1000);
-    if (TIME_FORMAT === 'unix_s') { var d = new Date(v * 1000); return d.toISOString().slice(11, 19); }
+    if (TIME_FORMAT === 'unix_s') {
+      var d = new Date(v * 1000);
+      if (!isFinite(d.getTime())) return fmtNum(v);
+      return d.toISOString().slice(11, 23);
+    }
     return fmtNum(v);
   }
+  function denorm(s, pct) {
+    if (!s.normalized || !s.orig_range || pct === null || pct === undefined || !isFinite(pct)) return pct;
+    var lo = s.orig_range[0], hi = s.orig_range[1];
+    if (!isFinite(lo) || !isFinite(hi)) return pct;
+    if (!(hi > lo)) return lo;
+    return lo + (pct / 100.0) * (hi - lo);
+  }
 
-  var chartSeries = [];
-  var META = {};
-  SERIES.forEach(function (s) {
-    var comb = [];
-    for (var i = 0; i < s.t.length; i++) { comb.push([s.t[i], s.min[i]]); comb.push([s.t[i], s.max[i]]); }
-    chartSeries.push({
-      name: s.name, type: 'line', showSymbol: false, symbol: 'none', sampling: 'none',
-      lineStyle: { width: 1, color: s.color }, itemStyle: { color: s.color },
-      data: comb, yAxisIndex: s.yAxis, z: 2, emphasis: { disabled: true }
-    });
-    var meanData = [];
-    for (var j = 0; j < s.t.length; j++) { meanData.push([s.t[j], s.mean[j]]); }
-    chartSeries.push({
-      name: s.name + '\\u00b7mean', type: 'line', showSymbol: false, symbol: 'none',
-      lineStyle: { width: 1, color: s.color, opacity: 0.45 }, itemStyle: { color: s.color },
-      data: meanData, yAxisIndex: s.yAxis, z: 3, silent: true
-    });
-    META[s.name] = s;
-  });
+  function syncSwatches(dark) {
+    var els = document.querySelectorAll('.swatch[data-light]');
+    for (var i = 0; i < els.length; i++) {
+      els[i].style.background = dark ? els[i].getAttribute('data-dark') : els[i].getAttribute('data-light');
+    }
+  }
 
-  var axDefs = AXES.map(function (a, i) {
-    return {
-      type: 'value', name: a.name, position: 'left', offset: i * 64,
-      min: a.vmin, max: a.vmax,
-      axisLine: { show: true, lineStyle: { color: a.color } },
-      axisTick: { show: true, lineStyle: { color: a.color } },
-      axisLabel: { color: a.color, fontSize: 10, formatter: function (v) { return fmtNum(v); } },
-      nameTextStyle: { color: a.color, fontSize: 11 },
-      splitLine: { show: i === 0, lineStyle: { color: '#2A2A33' } }
-    };
-  });
-  if (!axDefs.length) { axDefs = [{ type: 'value', position: 'left', name: '' }]; }
+  function renderChart(themeMode) {
+    var dark = themeMode === 'dark';
+    syncSwatches(dark);
+    var bg = dark ? '#141412' : '#FAF9F6';
+    var txt = dark ? '#F2EFE9' : '#181715';
+    var muted = dark ? '#A6A197' : '#59554E';
+    var gridLine = dark ? '#2A2925' : '#E3DFD6';
+    var border = dark ? '#383631' : '#D6D1C6';
+    var accent = dark ? '#C8472B' : '#B8381E';
+    var tipBg = dark ? '#1E1D1B' : '#FFFFFF';
 
-  var option = {
-    animation: false,
-    backgroundColor: '#1E1E24',
-    textStyle: { color: '#E8E8F0' },
-    grid: { left: 44 + 64 * AXES.length, right: 24, top: 34, bottom: 80 },
-    legend: {
-      type: 'scroll', top: 0, textStyle: { color: '#E8E8F0' },
-      data: SERIES.map(function (s) { return s.name; })
-    },
-    tooltip: {
-      trigger: 'axis',
-      axisPointer: { type: 'cross', label: { backgroundColor: '#0078D4' } },
-      backgroundColor: '#25252E', borderColor: '#3A3A46', textStyle: { color: '#E8E8F0' },
-      formatter: function (params) {
-        if (!params || !params.length) return '';
-        var t = params[0].value[0];
-        var out = '时间：' + fmtTime(t);
-        var seen = {};
-        params.forEach(function (p) {
-          var s = META[p.seriesName];
-          if (!s || seen[p.seriesName]) return;
-          seen[p.seriesName] = 1;
-          var i = nearestIndex(s.t, t);
-          if (i < 0) return;
-          var unit = s.unit ? ' ' + s.unit : '';
-          out += '<br><span style="color:' + s.color + '">\\u25cf</span> ' + p.seriesName +
-            ': ' + fmtNum(s.min[i]) + ' ~ ' + fmtNum(s.max[i]) +
-            ' (mean ' + fmtNum(s.mean[i]) + ')' + unit;
-          if (s.normalized) {
-            out += ' \\uff5c原量程 ' + fmtNum(s.orig_range[0]) + ' ~ ' + fmtNum(s.orig_range[1]);
-          }
-        });
-        return out;
+    var chartSeries = [];
+    var META = {};
+    var fullSelected = {};
+    SERIES.forEach(function (s) {
+      var col = dark ? (s.color_dark || s.color) : s.color;
+      var vis = selectedMap[s.name] !== false;
+      fullSelected[s.name] = vis;
+      fullSelected[s.name + '\\u00b7mean'] = vis && showMean;
+      var comb = [];
+      for (var i = 0; i < s.t.length; i++) {
+        if (s.min[i] !== null && s.max[i] !== null) {
+          comb.push([s.t[i], s.min[i]]);
+          comb.push([s.t[i], s.max[i]]);
+        }
       }
-    },
-    xAxis: {
-      type: 'value', min: DATA.t_min, max: DATA.t_max, name: '时间',
-      nameTextStyle: { color: '#9A9AB0' },
-      axisLabel: { color: '#9A9AB0', formatter: axisLabel, hideOverlap: true },
-      axisLine: { lineStyle: { color: '#3A3A46' } }, splitLine: { show: false }
-    },
-    yAxis: axDefs,
-    dataZoom: [
-      { type: 'inside', xAxisIndex: 0 },
-      { type: 'slider', xAxisIndex: 0, bottom: 26, height: 22,
-        backgroundColor: '#25252E', borderColor: '#3A3A46', textStyle: { color: '#9A9AB0' },
-        dataBackground: { lineStyle: { color: '#3A3A46' }, areaStyle: { color: '#25252E' } },
-        fillerColor: 'rgba(0,120,212,0.20)', handleStyle: { color: '#0078D4' } }
-    ],
-    series: chartSeries
-  };
-  var chart = echarts.init(document.getElementById('chart'), null, { renderer: 'canvas' });
-  chart.setOption(option);
+      chartSeries.push({
+        name: s.name, type: 'line', showSymbol: false, symbol: 'none', sampling: 'none',
+        large: comb.length > 4000, largeThreshold: 4000,
+        lineStyle: { width: 1.3, color: col }, itemStyle: { color: col },
+        data: comb, yAxisIndex: s.yAxis, z: 2, emphasis: { disabled: true }
+      });
+      var meanData = [];
+      for (var j = 0; j < s.t.length; j++) {
+        if (s.mean[j] !== null) meanData.push([s.t[j], s.mean[j]]);
+      }
+      chartSeries.push({
+        name: s.name + '\\u00b7mean', type: 'line', showSymbol: false, symbol: 'none',
+        large: meanData.length > 4000, largeThreshold: 4000,
+        lineStyle: { width: 1.0, color: col, opacity: 0.45 }, itemStyle: { color: col },
+        data: meanData, yAxisIndex: s.yAxis, z: 3, silent: true
+      });
+      META[s.name] = Object.assign({}, s, { _col: col });
+    });
+
+    var axDefs = AXES.map(function (a, i) {
+      var col = dark ? (a.color_dark || a.color) : a.color;
+      return {
+        type: 'value', name: a.name, position: 'left', offset: i * 64,
+        min: a.vmin, max: a.vmax,
+        axisLine: { show: true, lineStyle: { color: col } },
+        axisTick: { show: true, lineStyle: { color: col } },
+        axisLabel: { color: col, fontSize: 10.5, formatter: function (v) { return fmtNum(v); } },
+        nameTextStyle: { color: col, fontSize: 11 },
+        splitLine: { show: i === 0, lineStyle: { color: gridLine, type: 'dashed' } }
+      };
+    });
+    if (!axDefs.length) { axDefs = [{ type: 'value', position: 'left', name: '' }]; }
+
+    chart.setOption({
+      animation: false,
+      backgroundColor: bg,
+      textStyle: { color: txt },
+      toolbox: {
+        right: 16, top: 2,
+        iconStyle: { borderColor: muted },
+        feature: {
+          dataZoom: { yAxisIndex: 'none', title: { zoom: '框选放大', back: '还原缩放' } },
+          restore: { title: '复位' },
+          saveAsImage: { title: '保存 PNG', pixelRatio: 2, backgroundColor: bg }
+        }
+      },
+      grid: { left: 48 + 64 * AXES.length, right: 24, top: 44, bottom: 82 },
+      legend: {
+        type: 'scroll', top: 6, left: 16, right: 120, textStyle: { color: txt },
+        pageIconColor: muted, pageTextStyle: { color: muted },
+        selected: fullSelected,
+        data: SERIES.map(function (s) { return s.name; })
+      },
+      tooltip: {
+        trigger: 'axis',
+        confine: true,
+        extraCssText: 'max-height:360px;overflow-y:auto;',
+        axisPointer: { type: 'cross', lineStyle: { color: muted }, label: { backgroundColor: accent } },
+        backgroundColor: tipBg, borderColor: border, textStyle: { color: txt, fontSize: 12 },
+        formatter: function (params) {
+          if (!params || !params.length) return '';
+          var t = params[0].value[0];
+          var out = '<div style="margin-bottom:4px;color:' + muted + ';font-family:var(--mono)">时间：' + escHtml(fmtTime(t)) + '</div>';
+          var seen = {};
+          var shown = 0;
+          params.forEach(function (p) {
+            var s = META[p.seriesName];
+            if (!s || seen[p.seriesName]) return;
+            seen[p.seriesName] = 1;
+            var i = nearestIndex(s.t, t);
+            if (i < 0) return;
+            shown += 1;
+            var unit = s.unit ? ' ' + escHtml(s.unit) : '';
+            var vMin = denorm(s, s.min[i]);
+            var vMax = denorm(s, s.max[i]);
+            var vMean = denorm(s, s.mean[i]);
+            out += '<div><span style="color:' + escHtml(s._col) + '">\\u25cf</span> <b>' + escHtml(p.seriesName) +
+              '</b>: <span style="font-family:var(--mono)">' + fmtNum(vMin) + ' ~ ' + fmtNum(vMax) +
+              ' (mean ' + fmtNum(vMean) + ')' + unit + '</span>';
+            if (s.normalized) {
+              out += ' <span style="color:' + muted + '">｜归一化 ' + fmtNum(s.mean[i]) + '%（量程 ' +
+                fmtNum(s.orig_range[0]) + ' ~ ' + fmtNum(s.orig_range[1]) + '）</span>';
+            }
+            out += '</div>';
+          });
+          return shown ? out : '';
+        }
+      },
+      xAxis: {
+        type: 'value', min: DATA.t_min, max: DATA.t_max, name: '时间',
+        nameTextStyle: { color: muted },
+        axisLabel: { color: muted, formatter: axisLabel, hideOverlap: true },
+        axisLine: { lineStyle: { color: border } }, splitLine: { show: false }
+      },
+      yAxis: axDefs,
+      dataZoom: [
+        { type: 'inside', xAxisIndex: 0 },
+        { type: 'slider', xAxisIndex: 0, bottom: 24, height: 24,
+          backgroundColor: dark ? '#1B1A18' : '#EFECE5', borderColor: border, textStyle: { color: muted },
+          dataBackground: { lineStyle: { color: border }, areaStyle: { color: dark ? '#2A2622' : '#E5DFD3' } },
+          fillerColor: dark ? 'rgba(200,71,43,0.22)' : 'rgba(184,56,30,0.16)',
+          handleStyle: { color: accent, borderColor: accent } }
+      ],
+      series: chartSeries
+    }, true);
+  }
+
+  chart.on('legendselectchanged', function (ev) {
+    var nextSel = Object.assign({}, ev.selected || {});
+    SERIES.forEach(function (s) {
+      var vis = nextSel[s.name] !== false;
+      selectedMap[s.name] = vis;
+      nextSel[s.name + '\\u00b7mean'] = vis && showMean;
+    });
+    chart.setOption({ legend: { selected: nextSel } });
+  });
+
+  function applySelectionAll(mode) {
+    var nextSel = {};
+    SERIES.forEach(function (s) {
+      var cur = selectedMap[s.name] !== false;
+      var vis = mode === 'all' ? true : (mode === 'none' ? false : !cur);
+      selectedMap[s.name] = vis;
+      nextSel[s.name] = vis;
+      nextSel[s.name + '\\u00b7mean'] = vis && showMean;
+    });
+    chart.setOption({ legend: { selected: nextSel } });
+  }
+
+  var btnAllOn = document.getElementById('btnAllOn');
+  var btnAllOff = document.getElementById('btnAllOff');
+  var btnInvert = document.getElementById('btnInvert');
+  var btnMean = document.getElementById('btnToggleMean');
+  if (btnAllOn) btnAllOn.addEventListener('click', function () { applySelectionAll('all'); });
+  if (btnAllOff) btnAllOff.addEventListener('click', function () { applySelectionAll('none'); });
+  if (btnInvert) btnInvert.addEventListener('click', function () { applySelectionAll('invert'); });
+  if (btnMean) btnMean.addEventListener('click', function () {
+    showMean = !showMean;
+    btnMean.textContent = showMean ? '均值线：开' : '均值线：关';
+    btnMean.classList.toggle('active', showMean);
+    var nextSel = {};
+    SERIES.forEach(function (s) {
+      var vis = selectedMap[s.name] !== false;
+      nextSel[s.name] = vis;
+      nextSel[s.name + '\\u00b7mean'] = vis && showMean;
+    });
+    chart.setOption({ legend: { selected: nextSel } });
+  });
+
+  // 统计表：实时搜索 + 列头排序 + 一键导出 CSV
+  var statsSearch = document.getElementById('statsSearch');
+  var statsTable = document.getElementById('statsTable');
+  if (statsSearch && statsTable) {
+    statsSearch.addEventListener('input', function () {
+      var q = statsSearch.value.trim().toLowerCase();
+      var rows = statsTable.tBodies[0].rows;
+      for (var i = 0; i < rows.length; i++) {
+        rows[i].style.display = (!q || rows[i].textContent.toLowerCase().indexOf(q) >= 0) ? '' : 'none';
+      }
+    });
+  }
+  if (statsTable) {
+    var sortDir = {};
+    var ths = statsTable.tHead.rows[0].cells;
+    for (var c = 0; c < ths.length; c++) {
+      (function (colIdx, isNum) {
+        ths[colIdx].addEventListener('click', function () {
+          var dir = sortDir[colIdx] === 1 ? -1 : 1;
+          sortDir[colIdx] = dir;
+          var tbody = statsTable.tBodies[0];
+          var arr = Array.prototype.slice.call(tbody.rows);
+          arr.sort(function (a, b) {
+            var ca = a.cells[colIdx], cb = b.cells[colIdx];
+            if (isNum) {
+              var va = parseFloat(ca.getAttribute('data-sort'));
+              var vb = parseFloat(cb.getAttribute('data-sort'));
+              if (isNaN(va) && isNaN(vb)) return 0;
+              if (isNaN(va)) return 1;
+              if (isNaN(vb)) return -1;
+              return (va - vb) * dir;
+            }
+            return ca.textContent.localeCompare(cb.textContent, 'zh-CN') * dir;
+          });
+          arr.forEach(function (tr) { tbody.appendChild(tr); });
+        });
+      })(c, ths[c].getAttribute('data-num') === '1');
+    }
+  }
+  var exportBtn = document.getElementById('exportStatsCsv');
+  if (exportBtn && statsTable) {
+    exportBtn.addEventListener('click', function () {
+      var lines = [];
+      var allRows = [statsTable.tHead.rows[0]].concat(Array.prototype.slice.call(statsTable.tBodies[0].rows));
+      allRows.forEach(function (tr) {
+        if (tr.style.display === 'none') return;
+        var cols = Array.prototype.slice.call(tr.cells).map(function (cell) {
+          var t = cell.textContent.replace(/\\s+/g, ' ').trim();
+          return '"' + t.replace(/"/g, '""') + '"';
+        });
+        lines.push(cols.join(','));
+      });
+      var blob = new Blob(['\\uFEFF' + lines.join('\\r\\n')], { type: 'text/csv;charset=utf-8' });
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'signal_stats.csv';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+    });
+  }
+
+  var root = document.documentElement;
+  var btn = document.getElementById('themeToggle');
+  function syncLabel() {
+    var mode = root.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+    if (btn) btn.textContent = mode === 'dark' ? '切换浅色模式' : '切换深色模式';
+    return mode;
+  }
+  renderChart(syncLabel());
+  if (btn) {
+    btn.addEventListener('click', function () {
+      var next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      root.setAttribute('data-theme', next);
+      renderChart(syncLabel());
+    });
+  }
   window.addEventListener('resize', function () { chart.resize(); });
 })();
 </script>
@@ -530,109 +974,174 @@ _TEMPLATE = """<!DOCTYPE html>
 
 
 def _json_for_script(payload) -> str:
-    """JSON 内嵌进 ``<script>``：转义 ``</`` 防止提前闭合，保留中文。"""
-    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    return text.replace("</", "<\\/")
+    """安全内嵌 JSON 进 ``<script>``：禁止 NaN/Infinity，转义 ``<`` / ``>`` / ``&`` 与行分隔符。"""
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return (
+        text.replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def _header_html(meta: dict, plot_data: dict, series: list[dict]) -> str:
     total_points = sum(int(item.get("count", 0) or 0) for item in series)
     time_format = str(meta.get("time_format") or plot_data.get("time_format") or "relative_s")
+    t_min_f = _finite_float(plot_data.get("t_min"))
+    t_max_f = _finite_float(plot_data.get("t_max"))
     if time_format == "absolute" and plot_data.get("t_min_str"):
-        time_range = (f"{plot_data.get('t_min_str')} → {plot_data.get('t_max_str')}"
-                      "（绝对时间，BLF 头墙钟，未做时区换算）")
+        time_range = f"{plot_data.get('t_min_str')} → {plot_data.get('t_max_str')}（BLF 墙钟）"
+    elif time_format == "relative_ms" and t_min_f is not None and t_max_f is not None:
+        time_range = f"{_fmt_num(t_min_f * 1000.0)} ms → {_fmt_num(t_max_f * 1000.0)} ms"
     else:
-        time_range = f"{_fmt_num(plot_data.get('t_min'))} s → {_fmt_num(plot_data.get('t_max'))} s"
-    title = str(meta.get("title") or "Fast BLF Converter · 数据预览报告")
+        time_range = f"{_fmt_num(t_min_f)} s → {_fmt_num(t_max_f)} s"
     generated = str(meta.get("generated_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     version = str(meta.get("version") or "—")
-    lines = [
-        f"<b>报告标题：</b>{_html.escape(title)}",
-        f"<b>生成时间：</b>{_html.escape(generated)}",
-        f"<b>时间范围：</b>{_html.escape(time_range)}",
-        f"<b>时间口径：</b>{_html.escape(time_format)}",
-        f"<b>信号数：</b>{len(series)} 个　<b>总原始采样点数：</b>{total_points:,}",
-        f"<b>软件版本：</b>{_html.escape(version)}",
+    kpis = [
+        ("时间范围", time_range, True),
+        ("信号数 / 原始采样点", f"{len(series)} 路 · {total_points:,} 点", True),
+        ("时间口径", time_format, True),
+        ("生成时间", generated, True),
+        ("软件版本", version, True),
     ]
+    cards = "".join(
+        f"<div class='kpi'><div class='kpi-label'>{label}</div>"
+        f"<div class='kpi-value{' mono' if mono else ''}'>{_html.escape(val)}</div></div>"
+        for label, val, mono in kpis
+    )
+    alerts = []
     errors = list(plot_data.get("errors") or [])
     if errors:
         detail = "；".join(
             f"{os.path.basename(str(e.get('file') or ''))}: {e.get('code')} {e.get('message')}"
             for e in errors)
-        lines.append(f"<span class='bad'><b>文件错误：</b>{_html.escape(detail)}</span>")
+        alerts.append(f"<div class='alert alert-bad'><b>文件错误：</b>{_html.escape(detail)}</div>")
     warnings = list(plot_data.get("warnings") or [])
     if warnings:
-        lines.append(f"<span class='note'><b>警告：</b>"
-                     f"{_html.escape('；'.join(str(w) for w in warnings))}</span>")
-    return "<br>".join(lines)
+        alerts.append(f"<div class='alert alert-warn'><b>警告：</b>"
+                      f"{_html.escape('；'.join(str(w) for w in warnings))}</div>")
+    alert_html = f"<div class='alerts'>{''.join(alerts)}</div>" if alerts else ""
+    return f"<div class='kpi-grid'>{cards}</div>{alert_html}"
+
+
+def _unique_series_names(series: list[dict]) -> list[str]:
+    """为全部信号生成全局唯一名称（多通道同报文同名信号按 `Ch{ch}:{sig}@{msg}` 区分）。"""
+    sig_counts: dict[str, int] = {}
+    sig_msg_counts: dict[tuple[str, str], int] = {}
+    for item in series:
+        sig = str(item.get("signal") or "?")
+        msg = str(item.get("message") or "")
+        sig_counts[sig] = sig_counts.get(sig, 0) + 1
+        sig_msg_counts[(sig, msg)] = sig_msg_counts.get((sig, msg), 0) + 1
+
+    used: set[str] = set()
+    names: list[str] = []
+    for item in series:
+        sig = str(item.get("signal") or "?")
+        msg = str(item.get("message") or "")
+        ch = item.get("channel", "?")
+        if sig_counts.get(sig, 0) == 1:
+            candidate = sig
+        elif sig_msg_counts.get((sig, msg), 0) == 1:
+            candidate = f"{sig}@{msg}"
+        else:
+            candidate = f"Ch{ch}:{sig}@{msg}"
+        if candidate in used:
+            idx = 2
+            while f"{candidate}#{idx}" in used:
+                idx += 1
+            candidate = f"{candidate}#{idx}"
+        used.add(candidate)
+        names.append(candidate)
+    return names
 
 
 def build_report_html(plot_data: dict, meta: dict | None = None,
                       series: list[dict] | None = None,
-                      buckets: int | None = None, shrink_note: str | None = None) -> str:
-    """把 ``series_for_plot`` 结果渲染成一个完全自包含的 HTML 字符串。
-
-    * ``series`` 允许传入被 :func:`_merge_series` 进一步降采样后的曲线；
-    * ``buckets`` 是页面"抽稀说明"里要显示的桶数；
-    * ``shrink_note`` 非空时在页面上显式说明"为控制体积做了二次降采样"。
-    """
+                      buckets: int | None = None, shrink_note: str | None = None,
+                      echarts_text: str | None = None) -> str:
     meta = dict(meta or {})
     series = list(series if series is not None else (plot_data.get("series") or []))
     dbc_errors = dict(plot_data.get("dbc_errors") or {})
-    buckets = int(buckets or plot_data.get("buckets") or 0) or max(
-        1, max((len(item.get("t") or []) for item in series), default=1))
+    actual_max_len = max((len(item.get("t") or []) for item in series), default=0)
+    buckets = int(buckets or actual_max_len or plot_data.get("buckets") or 1)
     total_points = sum(int(item.get("count", 0) or 0) for item in series)
 
     axes, mapping = _build_axes(series)
-    # 名称唯一化（同名信号不同报文时加报文后缀）。
-    seen_names: dict[str, int] = {}
-    for item in series:
-        base = str(item.get("signal") or "?")
-        seen_names[base] = seen_names.get(base, 0) + 1
+    unique_names = _unique_series_names(series)
 
     data_series = []
     for index, item in enumerate(series):
-        base = str(item.get("signal") or "?")
-        name = base if seen_names.get(base, 0) == 1 else f"{base}@{item.get('message')}"
+        name = unique_names[index]
         unit = (item.get("unit") or "").strip()
         axis_index = mapping[index] if index < len(mapping) else 0
         normalized = bool(axes[axis_index]["normalized"]) if axes else False
-        axis = axes[axis_index] if axes else {"vmin": 0.0, "vmax": 1.0}
+        bounds = _series_bounds(item)
+        lo = bounds[0] if bounds is not None else 0.0
+        hi = bounds[1] if bounds is not None else 0.0
 
         def _scale(values):
-            if not normalized:
-                return [round(float(v), 6) for v in values]
-            lo = float(item.get("vmin", 0.0) or 0.0)
-            hi = float(item.get("vmax", 0.0) or 0.0)
-            if not (hi > lo):
-                return [50.0 for _ in values]
-            return [round((float(v) - lo) / (hi - lo) * 100.0, 4) for v in values]
+            out = []
+            for raw in values:
+                fv = _finite_float(raw)
+                if fv is None:
+                    out.append(None)
+                elif not normalized:
+                    out.append(round(fv, 6))
+                elif hi > lo:
+                    out.append(round((fv - lo) / (hi - lo) * 100.0, 4))
+                else:
+                    out.append(50.0)
+            return out
 
-        t_values = [round(float(v), 6) for v in (item.get("t") or [])]
+        raw_t = list(item.get("t") or [])
+        raw_min = list(item.get("min") or [])
+        raw_max = list(item.get("max") or [])
+        raw_mean = list(item.get("mean") or [])
+        n = min(len(raw_t), len(raw_min), len(raw_max), len(raw_mean))
+        t_values = []
+        s_min = []
+        s_max = []
+        s_mean = []
+        scaled_min = _scale(raw_min[:n])
+        scaled_max = _scale(raw_max[:n])
+        scaled_mean = _scale(raw_mean[:n])
+        for i in range(n):
+            tv = _finite_float(raw_t[i])
+            if tv is None:
+                continue
+            t_values.append(round(tv, 6))
+            s_min.append(scaled_min[i])
+            s_max.append(scaled_max[i])
+            s_mean.append(scaled_mean[i])
+
         data_series.append({
             "name": name,
             "unit": unit,
             "color": series_color(index),
+            "color_dark": series_color_dark(index),
             "count": int(item.get("count", 0) or 0),
             "yAxis": axis_index,
             "normalized": normalized,
-            "orig_range": [item.get("vmin"), item.get("vmax")],
+            "orig_range": [lo, hi],
             "t": t_values,
-            "min": _scale(item.get("min") or []),
-            "max": _scale(item.get("max") or []),
-            "mean": _scale(item.get("mean") or []),
+            "min": s_min,
+            "max": s_max,
+            "mean": s_mean,
         })
 
-    t_min = float(plot_data.get("t_min") or 0.0)
-    t_max = float(plot_data.get("t_max") or 0.0)
-    if not (t_max > t_min):
+    t_min = _finite_float(plot_data.get("t_min"))
+    t_max = _finite_float(plot_data.get("t_max"))
+    if t_min is None:
+        t_min = 0.0
+    if t_max is None or not (t_max > t_min):
         t_max = t_min + 1.0
     t_axis = []
     for tick in plot_data.get("t_axis") or []:
-        try:
-            t_axis.append({"t": float(tick.get("t")), "label": str(tick.get("label"))})
-        except (TypeError, ValueError):
-            continue
+        tv = _finite_float(tick.get("t")) if isinstance(tick, dict) else None
+        if tv is not None:
+            t_axis.append({"t": tv, "label": str(tick.get("label") or "")})
 
     payload = {
         "series": data_series,
@@ -654,63 +1163,73 @@ def build_report_html(plot_data: dict, meta: dict | None = None,
     ]
     if shrink_note:
         footer.insert(0, f"<span class='note'>{_html.escape(shrink_note)}</span>")
-    html_text = _TEMPLATE
-    html_text = html_text.replace("@@TITLE@@", _html.escape(title))
-    html_text = html_text.replace("@@HEADER@@", _header_html(meta, plot_data, series))
-    html_text = html_text.replace("@@FILES@@", _files_section(meta))
-    html_text = html_text.replace("@@DBC@@", _dbc_section(meta, dbc_errors))
-    html_text = html_text.replace("@@STATS@@", _stats_table(series))
-    html_text = html_text.replace("@@FOOTER@@", "<br>".join(footer))
-    html_text = html_text.replace("@@DATA_JSON@@", _json_for_script(payload))
-    html_text = html_text.replace("@@ECHARTS@@", load_echarts_text())
-    return html_text
+    init_theme = "dark" if str(meta.get("theme") or "light").strip().lower() == "dark" else "light"
+    replacements = {
+        "@@INIT_THEME@@": init_theme,
+        "@@TITLE@@": _html.escape(title),
+        "@@HEADER@@": _header_html(meta, plot_data, series),
+        "@@FILES@@": _files_section(meta),
+        "@@DBC@@": _dbc_section(meta, dbc_errors),
+        "@@STATS@@": _stats_table(series),
+        "@@FOOTER@@": "<br>".join(footer),
+        "@@DATA_JSON@@": _json_for_script(payload),
+        "@@ECHARTS@@": echarts_text if echarts_text is not None else load_echarts_text(),
+    }
+    # 单遍正则替换：杜绝标题/路径/错误文案里出现 @@ECHARTS@@ 等字面量导致的二次注入。
+    return _PLACEHOLDER_RE.sub(lambda m: replacements.get(m.group(0), m.group(0)), _TEMPLATE)
 
 
 # --------------------------------------------------------------- 落盘入口 ----
 def generate_report(plot_data: dict, meta: dict | None,
                     out_path: str | os.PathLike[str],
                     max_bytes: int = MAX_REPORT_BYTES) -> dict:
-    """生成并**原子**写入离线 HTML 报告。
-
-    返回 ``{"ok", "path", "bytes", "buckets", "shrunk", "error"}``：
-    * 体积超过 ``max_bytes`` 时按相邻桶合并降采样（最低 :data:`MIN_REPORT_BUCKETS` 桶），
-      并在页面上说明；绝不截断数据；
-    * 写盘失败（权限 / 磁盘）返回 ``ok=False`` + 人话错误，**不留下半截文件**。
-    """
     result = {"ok": False, "path": str(out_path), "bytes": 0, "buckets": 0,
               "shrunk": False, "error": None}
     try:
-        load_echarts_text()
+        echarts_text = load_echarts_text()
     except (OSError, FileNotFoundError) as exc:
         result["error"] = f"缺少内嵌图表库：{exc}"
         return result
 
     series = list(plot_data.get("series") or [])
-    effective = int(plot_data.get("buckets") or 0) or max(
-        (len(item.get("t") or []) for item in series), default=0)
+    actual_max = max((len(item.get("t") or []) for item in series), default=0)
+    effective = actual_max or int(plot_data.get("buckets") or 0)
     shrink_note = None
     html_text = ""
     while True:
         try:
-            html_text = build_report_html(plot_data, meta, series=series,
-                                          buckets=effective, shrink_note=shrink_note)
+            html_text = build_report_html(
+                plot_data, meta, series=series,
+                buckets=effective, shrink_note=shrink_note,
+                echarts_text=echarts_text,
+            )
         except (OSError, FileNotFoundError) as exc:
             result["error"] = f"生成报告失败：{exc}"
             return result
         size = len(html_text.encode("utf-8"))
         if size < max_bytes:
             break
-        target = max(MIN_REPORT_BUCKETS, effective // 2)
-        if target >= effective:
-            # 已到下限仍偏大：如实写出并在页面说明，不截断数据。
+        if effective <= MIN_REPORT_BUCKETS:
             shrink_note = (f"文件体积接近上限（{human_size(size)}）：曲线已降到最低 "
                            f"{effective} 桶；统计表仍基于全量原始数据。")
-            html_text = build_report_html(plot_data, meta, series=series,
-                                          buckets=effective, shrink_note=shrink_note)
+            html_text = build_report_html(
+                plot_data, meta, series=series,
+                buckets=effective, shrink_note=shrink_note,
+                echarts_text=echarts_text,
+            )
             size = len(html_text.encode("utf-8"))
             break
+        # 按实际数据体积占比估算目标桶数（比固定 //2 收敛更快且不会过早腰斩）。
+        overhead = len(echarts_text.encode("utf-8")) + 32_768
+        data_bytes = max(1, size - overhead)
+        budget_data = max(1, int((max_bytes - overhead) * 0.88))
+        ratio = min(0.65, budget_data / data_bytes)
+        target = max(MIN_REPORT_BUCKETS, int(effective * ratio))
+        if target >= effective:
+            target = max(MIN_REPORT_BUCKETS, effective // 2)
         series = _merge_series(series, target)
-        effective = target
+        actual_after = max((len(item.get("t") or []) for item in series), default=target)
+        effective = min(target, actual_after) if actual_after > 0 else target
         result["shrunk"] = True
         shrink_note = (f"为把文件控制在 8MB 以内，曲线已从原始抽稀结果进一步降采样为约 "
                        f"{effective} 桶（min/max 包络仍不丢峰）；统计表不受影响。")
@@ -721,20 +1240,44 @@ def generate_report(plot_data: dict, meta: dict | None,
 
     out = Path(out_path).expanduser()
     temp_path: str | None = None
+    handle: int | None = None
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
         handle, temp_path = tempfile.mkstemp(prefix=".fblf_report_", suffix=".tmp",
                                              dir=str(out.parent))
-        with os.fdopen(handle, "w", encoding="utf-8", newline="") as stream:
+        stream = os.fdopen(handle, "w", encoding="utf-8", newline="")
+        handle = None  # 所有权已移交 stream
+        with stream:
             stream.write(html_text)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp_path, out)
-        temp_path = None
+        if os.name != "nt":
+            try:
+                os.chmod(temp_path, 0o644)
+            except OSError:
+                pass
+        last_err: OSError | None = None
+        for attempt in range(4):
+            try:
+                os.replace(temp_path, out)
+                temp_path = None
+                last_err = None
+                break
+            except OSError as exc:
+                last_err = exc
+                if attempt < 3:
+                    time.sleep(0.05 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
     except OSError as exc:
         result["error"] = f"写入报告失败：{exc}"
         return result
     finally:
+        if handle is not None:
+            try:
+                os.close(handle)
+            except OSError:
+                pass
         if temp_path:
             try:
                 os.unlink(temp_path)

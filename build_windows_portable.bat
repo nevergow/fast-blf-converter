@@ -95,8 +95,8 @@ echo [3/8] 升级 pip（离线时失败可忽略，继续用现有 pip）
 "%VPY%" -m pip install --upgrade pip
 if errorlevel 1 echo [3/8][警告] pip 升级失败（可能无外网），继续尝试使用本地已装依赖/缓存。
 
-echo [3/8] 安装构建期依赖：maturin pyinstaller PySide6 xlsxwriter
-"%VPY%" -m pip install maturin pyinstaller PySide6 xlsxwriter
+echo [3/8] 安装构建期依赖：maturin pyinstaller PySide6
+"%VPY%" -m pip install maturin pyinstaller PySide6
 if errorlevel 1 (
     echo [3/8][提示] 在线安装失败：当前机器可能没有 pip 网络权限。
     echo [3/8][提示] 尝试离线目录：%OFFLINE_DIR%
@@ -104,7 +104,7 @@ if errorlevel 1 (
         set "ERRMSG=在线安装依赖失败，且离线目录不存在：%OFFLINE_DIR%（请预先把 wheel 放进去）。"
         goto :fail
     )
-    "%VPY%" -m pip install --no-index --find-links "%OFFLINE_DIR%" maturin pyinstaller PySide6 xlsxwriter
+    "%VPY%" -m pip install --no-index --find-links "%OFFLINE_DIR%" maturin pyinstaller PySide6
     if errorlevel 1 (
         set "ERRMSG=离线安装构建依赖失败，请检查 %OFFLINE_DIR% 内的 wheel 是否齐全。"
         goto :fail
@@ -189,14 +189,20 @@ if errorlevel 1 (
     set "ERRMSG=复制 gui\theme.qss 失败。"
     goto :fail
 )
+copy /y "%ROOT%gui\theme_light.qss" "%DIST_DIR%\gui\theme_light.qss" >nul
+if errorlevel 1 (
+    set "ERRMSG=复制 gui\theme_light.qss 失败。"
+    goto :fail
+)
 
 rem ============================================================================
-rem [7/8] 打包绿色 zip（PowerShell Compress-Archive，系统自带，无需额外工具）
+rem [7/8] 打包绿色 zip（使用 Python zipfile，保证中文文件名 UTF-8 编码兼容）
 rem ============================================================================
 echo [7/8] 打包 zip：%ZIP_PATH%
-powershell -NoProfile -Command "Compress-Archive -Path 'dist\FastBLFConverter\*' -DestinationPath 'dist\FastBLFConverter-portable.zip' -Force"
+set "PYTHONUTF8=1"
+"%VPY%" -c "import pathlib, zipfile; root=pathlib.Path(r'%DIST_DIR%'); z=zipfile.ZipFile(r'%ZIP_PATH%','w',zipfile.ZIP_DEFLATED); [z.write(p, p.relative_to(root).as_posix()) for p in sorted(root.rglob('*')) if p.is_file()]; z.close()"
 if errorlevel 1 (
-    set "ERRMSG=Compress-Archive 打包 zip 失败。"
+    set "ERRMSG=打包 zip 失败。"
     goto :fail
 )
 

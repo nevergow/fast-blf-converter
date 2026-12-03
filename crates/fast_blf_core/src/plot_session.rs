@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,7 +22,7 @@ use pyo3::types::{PyDict, PyList};
 use serde_json::json;
 
 use crate::decoder::{
-    decode_signal_bytes, DecodePlan, MessagePlan, Progress, Selection, SignalPlan,
+    decode_signal_bytes_opt, DecodePlan, MessagePlan, Progress, Selection, SignalPlan,
 };
 use crate::error::{CoreError, EMPTY_RESULT};
 use crate::exporter::TimeFormat;
@@ -560,15 +561,22 @@ impl SessionInner {
             let i0 = first;
             let i1 = last_exclusive - 1;
             let (level_index, _, _, _) = choose_level(&entries[0].1.pyramid, i0, i1, width_px);
-            let level_index = level_index.min(entries[0].1.pyramid.levels.len().saturating_sub(1));
             let signals: Vec<Arc<SignalPlan>> = entries
                 .iter()
                 .map(|(_, _, signal)| Arc::clone(signal))
                 .collect();
-            let levels = match entries[0].1.pyramid.levels.get(..=level_index) {
-                Some(levels) => levels,
-                None => &entries[0].1.pyramid.levels[..],
-            };
+            // P0 修复：每个信号传入**各自**的包络金字塔切片，绝不用第 0 个信号覆盖同报文其余信号。
+            let signal_levels: Vec<&[Level]> = entries
+                .iter()
+                .map(|(_, entry, _)| {
+                    let cap = level_index.min(entry.pyramid.levels.len().saturating_sub(1));
+                    entry
+                        .pyramid
+                        .levels
+                        .get(..=cap)
+                        .unwrap_or(&entry.pyramid.levels[..])
+                })
+                .collect();
             let mut values: Vec<Vec<Option<BucketAgg>>> =
                 vec![Vec::with_capacity(n_out); entries.len()];
             for bucket in 0..n_out {
@@ -581,9 +589,9 @@ impl SessionInner {
                     }
                     continue;
                 }
-                // 同报文的全部信号共享一次边界帧读取与一次桶遍历。
+                // 同报文的全部信号共享一次边界帧读取与桶对齐，但每个信号各自读取自己的金字塔。
                 let aggs = exact_range_multi(
-                    levels,
+                    &signal_levels,
                     &file,
                     message_meta,
                     &signals,
@@ -738,6 +746,9 @@ impl SessionInner {
             let built = self.build_for_message(message_key, &wanted)?;
             let protect: BTreeSet<String> = wanted.into_iter().collect();
             let mut state = self.lock_state();
+            if state.closed {
+                return Ok((0, 0));
+            }
             for (key, entry) in built {
                 state.insert_pyramid(key, entry, &protect);
             }
@@ -749,12 +760,7 @@ impl SessionInner {
         Ok((added, pending))
     }
 
-    /// 全量统计。
-    ///
-    /// 严格性（A8）：
-    /// * 未知 key → `BAD_CONFIG`，消息里点名每个不存在的 key（绝不静默少一条）；
-    /// * 已知但尚未缓存/金字塔未就绪 → 占位行（`count = 0`, `pending = true`），
-    ///   与入参**等长**且**同序**，调用方按位置对齐不会错位。
+    /// 全量统计（缺失金字塔按 `(channel, frame_id)` 批量构建，避免同报文多信号重读 N 遍缓存）。
     fn stats_impl(&self, keys: &[String]) -> Result<Vec<StatRow>, CoreError> {
         let wanted: Vec<String> = if keys.is_empty() {
             let state = self.lock_state();
@@ -774,56 +780,60 @@ impl SessionInner {
             )));
         }
 
+        // 先按报文分组找出尚未建金字塔的已缓存信号，每条报文只读一遍 .bin。
+        let mut missing_by_msg: BTreeMap<(u32, u32), Vec<String>> = BTreeMap::new();
+        {
+            let mut state = self.lock_state();
+            for key in &wanted {
+                if state.pyramids.contains_key(key) {
+                    state.touch_pyramid(key);
+                } else if let Some(&index) = self.catalog_by_key.get(key) {
+                    let catalog = &self.catalog[index];
+                    missing_by_msg
+                        .entry((catalog.channel, catalog.frame_id))
+                        .or_default()
+                        .push(key.clone());
+                }
+            }
+        }
+        let mut transient_built: HashMap<String, SignalStats> = HashMap::new();
+        for (message_key, batch_keys) in missing_by_msg {
+            let built = self.build_for_message(message_key, &batch_keys)?;
+            let protect: BTreeSet<String> = batch_keys.into_iter().collect();
+            let mut state = self.lock_state();
+            if state.closed {
+                for (built_key, entry) in built {
+                    transient_built.insert(built_key, entry.stats);
+                }
+            } else {
+                for (built_key, entry) in built {
+                    transient_built.insert(built_key.clone(), entry.stats);
+                    state.insert_pyramid(built_key, entry, &protect);
+                }
+            }
+        }
+
+        let state = self.lock_state();
         let mut out = Vec::with_capacity(wanted.len());
         for key in wanted {
-            let entry = {
-                let mut state = self.lock_state();
-                let entry = state.pyramids.get(&key).cloned();
-                // 本次 stats 用到的信号刷新 LRU。
-                state.touch_pyramid(&key);
-                entry
-            };
-            // 未知已在上面拦截，这里的 `else` 理论上不会走到，但绝不允许静默少一条。
-            let Some(&index) = self.catalog_by_key.get(&key) else {
+            if let Some(entry) = state.pyramids.get(&key) {
+                out.push(StatRow {
+                    key,
+                    stats: entry.stats,
+                    pending: false,
+                });
+            } else if let Some(&stats) = transient_built.get(&key) {
+                out.push(StatRow {
+                    key,
+                    stats,
+                    pending: false,
+                });
+            } else {
                 out.push(StatRow {
                     key,
                     stats: SignalStats::default(),
                     pending: true,
                 });
-                continue;
-            };
-            let entry = match entry {
-                Some(entry) => Some(entry),
-                None => {
-                    let catalog = &self.catalog[index];
-                    let built = self
-                        .build_for_message((catalog.channel, catalog.frame_id), &[key.clone()])?;
-                    let protect: BTreeSet<String> = [key.clone()].into_iter().collect();
-                    let mut state = self.lock_state();
-                    let mut found = None;
-                    for (built_key, entry) in built {
-                        let tracked = built_key == key;
-                        state.insert_pyramid(built_key, entry, &protect);
-                        if tracked {
-                            // `key` 在 protect 里，不会被自己这次插入挤掉。
-                            found = state.pyramids.get(&key).cloned();
-                        }
-                    }
-                    found
-                }
-            };
-            match entry {
-                Some(entry) => out.push(StatRow {
-                    key,
-                    stats: entry.stats,
-                    pending: false,
-                }),
-                // 已知 key 但报文段还没缓存 / 金字塔未就绪：占位而不是跳过。
-                None => out.push(StatRow {
-                    key,
-                    stats: SignalStats::default(),
-                    pending: true,
-                }),
             }
         }
         Ok(out)
@@ -907,7 +917,7 @@ pub fn open_session(
             crate::empty_selection_message(&config.selection, &config.dbc_by_channel, &dbc_errors),
         ));
     }
-    let (cache_plan, _, _) = DecodePlan::build_lenient(&config.dbc_by_channel, &config.selection);
+    let cache_plan = catalog_plan.filter(&config.selection);
     if !config.selection.channels.is_empty() && cache_plan.is_empty() {
         return Err(CoreError::new(
             EMPTY_RESULT,
@@ -1069,6 +1079,26 @@ pub struct PlotSession {
     inner: Arc<SessionInner>,
 }
 
+/// 在 PyO3 边界统一拦截内部 panic，转成结构化 `CoreError`（防止 PyO3 `PanicException` 穿透 Python `except Exception:`）。
+fn catch_session_panic<T, F>(stage: &str, f: F) -> Result<T, CoreError>
+where
+    F: FnOnce() -> Result<T, CoreError>,
+{
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(res) => res,
+        Err(payload) => {
+            let reason = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            Err(CoreError::export_internal(format!(
+                "预览会话内部异常（{stage}）：{reason}"
+            )))
+        }
+    }
+}
+
 #[pymethods]
 impl PlotSession {
     /// 打开后立刻可用：时间范围、文件、缓存字节、信号清单。
@@ -1146,7 +1176,8 @@ impl PlotSession {
     ) -> PyResult<Bound<'py, PyDict>> {
         let keys = extract_keys(items)?;
         let inner = Arc::clone(&self.inner);
-        let (added, pending) = py.detach(move || inner.add_signals_with_arc(&keys))?;
+        let (added, pending) =
+            py.detach(move || catch_session_panic("add_signals", || inner.add_signals_with_arc(&keys)))?;
         let out = PyDict::new(py);
         out.set_item("added", added)?;
         out.set_item("pending", pending)?;
@@ -1203,7 +1234,7 @@ impl PlotSession {
         width_px: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
         let inner = Arc::clone(&self.inner);
-        let view = py.detach(move || inner.compute_view(t0, t1, width_px))?;
+        let view = py.detach(move || catch_session_panic("view", || inner.compute_view(t0, t1, width_px)))?;
         let out = PyDict::new(py);
         out.set_item("t", PyList::new(py, view.t.iter().copied())?)?;
         let series = PyList::empty(py);
@@ -1230,7 +1261,7 @@ impl PlotSession {
     ) -> PyResult<Bound<'py, PyList>> {
         let keys = extract_keys(items)?;
         let inner = Arc::clone(&self.inner);
-        let stats = py.detach(move || inner.stats_impl(&keys))?;
+        let stats = py.detach(move || catch_session_panic("stats", || inner.stats_impl(&keys)))?;
         let out = PyList::empty(py);
         for row in stats {
             let dict = PyDict::new(py);
@@ -1255,7 +1286,9 @@ impl PlotSession {
         title: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
         let inner = Arc::clone(&self.inner);
-        let bytes = py.detach(move || export_html_report(&inner, path, title))?;
+        let bytes = py.detach(move || {
+            catch_session_panic("export_html", || export_html_report(&inner, path, title))
+        })?;
         let out = PyDict::new(py);
         out.set_item("ok", true)?;
         out.set_item("bytes", bytes)?;
@@ -1528,12 +1561,12 @@ fn choose_level(
     (chosen, chosen_b0, chosen_b1, chosen_nb)
 }
 
-/// 精确聚合任意帧区间（同一报文的多个信号共享原始帧读取）。
+/// 精确聚合任意帧区间（同一报文的多个信号共享原始帧读取，每个信号独立读取自己的金字塔）。
 ///
 /// 贪心用最粗的“对齐且完整”的桶；两个边界最多各剩 <10 帧才逐帧解码。
 /// 读盘/解码错误写入 `diag`（A6：**不许** `Err(_) => {}` 静默吞掉）。
 fn exact_range_multi(
-    levels: &[Level],
+    signal_levels: &[&[Level]],
     file: &File,
     message: &CachedMessageMeta,
     signals: &[Arc<SignalPlan>],
@@ -1543,43 +1576,50 @@ fn exact_range_multi(
 ) -> Vec<BucketAgg> {
     let mut aggs = vec![BucketAgg::empty(); signals.len()];
     let mut index = start;
+    // 取所有信号共享的最短层数作为对齐尝试基准（同报文所有信号层数相同，防御性取最小）。
+    let shared_levels = signal_levels.iter().map(|lv| lv.len()).min().unwrap_or(0);
     while index <= end {
         let mut consumed = false;
-        for level in levels.iter().rev() {
-            let size = level.bucket_size.max(1);
-            if index % size != 0 {
-                continue;
+        if shared_levels > 0 && signal_levels.len() == signals.len() {
+            for level_idx in (0..shared_levels).rev() {
+                let size = signal_levels[0][level_idx].bucket_size.max(1);
+                if index % size != 0 {
+                    continue;
+                }
+                let bucket_end = index.saturating_add(size).saturating_sub(1);
+                if bucket_end > end {
+                    continue;
+                }
+                let bucket_index = (index / size) as usize;
+                // 确认每个信号的该桶索引都有效，然后各自合并自己的 min/max/sum/count。
+                if signal_levels
+                    .iter()
+                    .all(|lv| lv[level_idx].count.get(bucket_index).is_some())
+                {
+                    for (sig_idx, lv) in signal_levels.iter().enumerate() {
+                        let level = &lv[level_idx];
+                        let count = level.count[bucket_index];
+                        if count == 0 {
+                            continue;
+                        }
+                        let min = level
+                            .min
+                            .get(bucket_index)
+                            .copied()
+                            .unwrap_or(f32::INFINITY);
+                        let max = level
+                            .max
+                            .get(bucket_index)
+                            .copied()
+                            .unwrap_or(f32::NEG_INFINITY);
+                        let sum = level.sum.get(bucket_index).copied().unwrap_or(0.0);
+                        aggs[sig_idx].merge(min, max, sum, count as u64);
+                    }
+                    index = index.saturating_add(size);
+                    consumed = true;
+                    break;
+                }
             }
-            let bucket_end = index.saturating_add(size).saturating_sub(1);
-            if bucket_end > end {
-                continue;
-            }
-            let bucket_index = (index / size) as usize;
-            let Some(&count) = level.count.get(bucket_index) else {
-                continue;
-            };
-            if count == 0 {
-                index = index.saturating_add(size);
-                consumed = true;
-                break;
-            }
-            let min = level
-                .min
-                .get(bucket_index)
-                .copied()
-                .unwrap_or(f32::INFINITY);
-            let max = level
-                .max
-                .get(bucket_index)
-                .copied()
-                .unwrap_or(f32::NEG_INFINITY);
-            let sum = level.sum.get(bucket_index).copied().unwrap_or(0.0);
-            for agg in &mut aggs {
-                agg.merge(min, max, sum, count as u64);
-            }
-            index = index.saturating_add(size);
-            consumed = true;
-            break;
         }
         if consumed {
             continue;
@@ -1590,9 +1630,9 @@ fn exact_range_multi(
             Ok(record) => {
                 let data_len = record.data_len.min(record.dlc as usize);
                 for (signal_index, signal) in signals.iter().enumerate() {
-                    match decode_signal_bytes(signal, record.dlc, &record.payload[..data_len]) {
-                        // A5：与金字塔构建同一个谓词过滤非有限值。
-                        Ok(value) if value.is_finite() => {
+                    match decode_signal_bytes_opt(signal, record.dlc, &record.payload[..data_len]) {
+                        // A5：与金字塔构建同一个谓词过滤非有限值；多路复用未激活分支返回 Ok(None) 静默跳过。
+                        Ok(Some(value)) if value.is_finite() => {
                             if let Some(agg) = aggs.get_mut(signal_index) {
                                 agg.merge(f32_min_cover(value), f32_max_cover(value), value, 1);
                             }
@@ -1612,14 +1652,13 @@ fn exact_range_multi(
     aggs
 }
 
-fn lower_bound_time(
+fn lower_bound_time_in(
     file: &File,
     stride: usize,
-    frames: u64,
+    mut lo: u64,
+    mut hi: u64,
     target: f64,
 ) -> Result<u64, CoreError> {
-    let mut lo = 0u64;
-    let mut hi = frames;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let ts = frame_cache::read_timestamp_at(file, stride, mid)?;
@@ -1632,14 +1671,13 @@ fn lower_bound_time(
     Ok(lo)
 }
 
-fn upper_bound_time(
+fn upper_bound_time_in(
     file: &File,
     stride: usize,
-    frames: u64,
+    mut lo: u64,
+    mut hi: u64,
     target: f64,
 ) -> Result<u64, CoreError> {
-    let mut lo = 0u64;
-    let mut hi = frames;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let ts = frame_cache::read_timestamp_at(file, stride, mid)?;
@@ -1652,6 +1690,13 @@ fn upper_bound_time(
     Ok(lo)
 }
 
+/// 计算窗口内每个像素桶的帧下标边界。
+///
+/// 性能优化：
+/// 1. 先只做 2 次二分定位窗口总范围 `[win_lo, win_hi]`；空窗直接返回；
+/// 2. 窗口帧数 `<= 8192` 时，**一次批量 `read_at` 读取窗口段字节**并在纯内存中单调双指针扫出所有桶边界
+///    （将典型缩放视图的 40,000 次 `pread` 系统调用降至 3 次）；
+/// 3. 大窗口下每桶把二分下界收紧为上一个桶的边界 `prev_lo` 且上界限定为 `win_hi`，显著缩减磁盘随机读。
 fn time_boundaries(
     file: &File,
     stride: usize,
@@ -1660,28 +1705,48 @@ fn time_boundaries(
     raw_t1: f64,
     n_out: usize,
 ) -> Result<Vec<u64>, CoreError> {
-    let span = raw_t1 - raw_t0;
     let mut boundaries = Vec::with_capacity(n_out.saturating_add(1));
-    for bucket in 0..n_out {
-        let target = raw_t0 + span * bucket as f64 / n_out as f64;
-        boundaries.push(lower_bound_time(file, stride, frames, target)?);
+    if frames == 0 || n_out == 0 {
+        boundaries.resize(n_out.saturating_add(1), 0);
+        return Ok(boundaries);
     }
-    boundaries.push(upper_bound_time(file, stride, frames, raw_t1)?);
-    for value in &mut boundaries {
-        *value = (*value).min(frames);
+
+    let win_lo = lower_bound_time_in(file, stride, 0, frames, raw_t0)?;
+    let win_hi = upper_bound_time_in(file, stride, win_lo, frames, raw_t1)?;
+    if win_hi <= win_lo {
+        boundaries.resize(n_out.saturating_add(1), win_lo.min(frames));
+        return Ok(boundaries);
     }
-    for index in 1..boundaries.len() {
-        if let (Some(previous), Some(current)) = (
-            boundaries.get(index - 1).copied(),
-            boundaries.get(index).copied(),
-        ) {
-            if current < previous {
-                if let Some(slot) = boundaries.get_mut(index) {
-                    *slot = previous;
+
+    let span = raw_t1 - raw_t0;
+    let window_frames = win_hi - win_lo;
+    const BATCH_THRESHOLD: u64 = 8192;
+    if window_frames <= BATCH_THRESHOLD {
+        if let Ok(ts_slice) =
+            frame_cache::read_timestamps_range(file, stride, win_lo, window_frames as usize)
+        {
+            let mut cursor = 0usize;
+            boundaries.push(win_lo);
+            for bucket in 1..n_out {
+                let target = raw_t0 + span * bucket as f64 / n_out as f64;
+                while cursor < ts_slice.len() && ts_slice[cursor] < target {
+                    cursor += 1;
                 }
+                boundaries.push(win_lo + cursor as u64);
             }
+            boundaries.push(win_hi.min(frames));
+            return Ok(boundaries);
         }
     }
+
+    let mut cur_lo = win_lo;
+    boundaries.push(win_lo);
+    for bucket in 1..n_out {
+        let target = raw_t0 + span * bucket as f64 / n_out as f64;
+        cur_lo = lower_bound_time_in(file, stride, cur_lo, win_hi, target)?;
+        boundaries.push(cur_lo);
+    }
+    boundaries.push(win_hi.min(frames));
     Ok(boundaries)
 }
 
@@ -1820,7 +1885,7 @@ fn build_pyramids(
         let payload_end = (payload_start + data_len).min(record.len());
         let payload = record.get(payload_start..payload_end).unwrap_or(&[]);
         for (signal_index, (_, signal)) in signals.iter().enumerate() {
-            let Ok(value) = decode_signal_bytes(signal, dlc, payload) else {
+            let Ok(Some(value)) = decode_signal_bytes_opt(signal, dlc, payload) else {
                 continue;
             };
             if !value.is_finite() {
@@ -1931,7 +1996,34 @@ fn start_prefetch(inner: Arc<SessionInner>) {
     }
 }
 
+/// RAII 守卫：无论 `prefetch_worker` 正常结束、提前退出还是发生 panic，都确保 `busy` 复位为 `false`。
+struct PrefetchBusyGuard(Arc<SessionInner>);
+
+impl Drop for PrefetchBusyGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.lock_state();
+        state.prefetch.busy = false;
+    }
+}
+
 fn prefetch_worker(inner: Arc<SessionInner>) {
+    let _busy_guard = PrefetchBusyGuard(Arc::clone(&inner));
+    let outcome = catch_unwind(AssertUnwindSafe(|| prefetch_worker_loop(&inner)));
+    if let Err(payload) = outcome {
+        let reason = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unknown panic");
+        let mut state = inner.lock_state();
+        state.prefetch.busy = false;
+        let msg = format!("后台预取发生内部异常：{reason}");
+        state.prefetch.message = msg.clone();
+        state.warnings.push(msg);
+    }
+}
+
+fn prefetch_worker_loop(inner: &Arc<SessionInner>) {
     loop {
         let batch: Vec<(u32, u32)> = {
             let mut state = inner.lock_state();
@@ -1959,13 +2051,13 @@ fn prefetch_worker(inner: Arc<SessionInner>) {
             .collect();
         let refs: Vec<&MessagePlan> = plans.iter().map(|plan| plan.as_ref()).collect();
         let options = inner.cache_options();
-        let progress_inner = Arc::clone(&inner);
+        let progress_inner = Arc::clone(inner);
         let progress = move |payload: Progress| {
             let mut state = progress_inner.lock_state();
             state.prefetch.message = payload.message;
         };
         // 每个块（≈ 50 ms）检查一次 closed：`close()` 后预取立即收手。
-        let abort_inner = Arc::clone(&inner);
+        let abort_inner = Arc::clone(inner);
         let abort = move || abort_inner.lock_state().closed;
         let result = frame_cache::prefetch_cache(&options, &inner.key, &refs, &progress, &abort);
 
@@ -2023,6 +2115,9 @@ fn prefetch_worker(inner: Arc<SessionInner>) {
                         Ok(built) => {
                             let protect: BTreeSet<String> = wanted.into_iter().collect();
                             let mut state = inner.lock_state();
+                            if state.closed {
+                                return;
+                            }
                             for (key, entry) in built {
                                 state.insert_pyramid(key, entry, &protect);
                             }
@@ -2138,13 +2233,24 @@ fn write_html_report(path: &str, html: &str) -> Result<u64, CoreError> {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("report.html");
-    let tmp = target.with_file_name(format!(".{file_name}.tmp"));
-    std::fs::write(&tmp, html.as_bytes()).map_err(|err| {
-        CoreError::export_failed(format!("写入 HTML 报告失败：{}（{err}）", tmp.display()))
-    })?;
-    std::fs::rename(&tmp, &target).map_err(|err| {
-        CoreError::export_failed(format!("替换 HTML 报告失败：{}（{err}）", target.display()))
-    })?;
+    static HTML_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
+    let pid = std::process::id();
+    let nonce = HTML_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = target.with_file_name(format!(".{file_name}.{pid}.{nonce}.tmp"));
+    if let Err(err) = std::fs::write(&tmp, html.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CoreError::export_failed(format!(
+            "写入 HTML 报告失败：{}（{err}）",
+            tmp.display()
+        )));
+    }
+    if let Err(err) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CoreError::export_failed(format!(
+            "替换 HTML 报告失败：{}（{err}）",
+            target.display()
+        )));
+    }
     Ok(html.len() as u64)
 }
 
@@ -2506,11 +2612,14 @@ mod tests {
             bit_len: 16,
             order: crate::bit_slice::ByteOrder::Intel,
             is_signed: false,
+            value_type: crate::bit_slice::SignalValueType::Integer,
             factor,
             offset: 0.0,
             unit: String::new(),
             min: None,
             max: None,
+            mux_rule: None,
+            enum_values: Vec::new(),
         })
     }
 
@@ -2554,7 +2663,7 @@ mod tests {
         let file = File::open(&path).expect("打开段");
         let mut diag = ViewDiag::default();
         let aggs = exact_range_multi(
-            &[],
+            &[&[], &[], &[]],
             &file,
             &message,
             &[finite, infinite, nan],
@@ -2570,6 +2679,93 @@ mod tests {
             assert_eq!(agg.count, 0, "非有限样本不得进入桶聚合");
             assert!(agg.mean().is_finite(), "桶 mean 不得是 NaN");
         }
+    }
+
+    /// 回归单测（P0）：同报文多信号命中金字塔桶时，每个信号必须读自己的金字塔，绝不互相覆盖。
+    #[test]
+    fn same_message_multi_signal_pyramids_do_not_overwrite() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let n_frames = 200u64;
+        let path = dir.path().join("ch1_id512.bin");
+        let mut bytes = Vec::with_capacity(n_frames as usize * frame_cache::CLASSIC_STRIDE);
+        for idx in 0..n_frames {
+            let mut rec = [0u8; frame_cache::CLASSIC_STRIDE];
+            rec[0..8].copy_from_slice(&(idx as f64 * 0.01).to_le_bytes());
+            rec[8] = 8;
+            // SigA (0..16): 0, 10, 20, ...; SigB (16..32): 恒定 5000
+            rec[9..11].copy_from_slice(&((idx * 10) as u16).to_le_bytes());
+            rec[11..13].copy_from_slice(&5000u16.to_le_bytes());
+            bytes.extend_from_slice(&rec);
+        }
+        std::fs::write(&path, &bytes).expect("写段文件");
+        let message = CachedMessageMeta {
+            channel: 1,
+            frame_id: 512,
+            message: "MultiMsg".to_string(),
+            file: "ch1_id512.bin".to_string(),
+            stride: frame_cache::CLASSIC_STRIDE as u32,
+            frames: n_frames,
+            is_fd: false,
+        };
+        let sig_a = Arc::new(SignalPlan {
+            name: "SigA".to_string(),
+            start_bit: 0,
+            bit_len: 16,
+            order: crate::bit_slice::ByteOrder::Intel,
+            is_signed: false,
+            value_type: crate::bit_slice::SignalValueType::Integer,
+            factor: 1.0,
+            offset: 0.0,
+            unit: String::new(),
+            min: None,
+            max: None,
+            mux_rule: None,
+            enum_values: Vec::new(),
+        });
+        let sig_b = Arc::new(SignalPlan {
+            name: "SigB".to_string(),
+            start_bit: 16,
+            bit_len: 16,
+            order: crate::bit_slice::ByteOrder::Intel,
+            is_signed: false,
+            value_type: crate::bit_slice::SignalValueType::Integer,
+            factor: 1.0,
+            offset: 0.0,
+            unit: String::new(),
+            min: None,
+            max: None,
+            mux_rule: None,
+            enum_values: Vec::new(),
+        });
+        let built = build_pyramids(
+            dir.path(),
+            &message,
+            &[
+                ("ch1/M/SigA".to_string(), Arc::clone(&sig_a)),
+                ("ch1/M/SigB".to_string(), Arc::clone(&sig_b)),
+            ],
+        )
+        .expect("构建双信号金字塔");
+        let levels_a = &built[0].1.pyramid.levels[..];
+        let levels_b = &built[1].1.pyramid.levels[..];
+        let file = File::open(&path).expect("打开段");
+        let mut diag = ViewDiag::default();
+        // 区间 0..99（100 帧，必命中 bucket_size=100 金字塔桶）
+        let aggs = exact_range_multi(
+            &[levels_a, levels_b],
+            &file,
+            &message,
+            &[sig_a, sig_b],
+            0,
+            99,
+            &mut diag,
+        );
+        assert_eq!(diag.errors, 0);
+        assert_eq!(aggs[0].min, 0.0);
+        assert_eq!(aggs[0].max, 990.0);
+        assert_eq!(aggs[1].min, 5000.0, "SigB 绝不能被 SigA 覆盖！");
+        assert_eq!(aggs[1].max, 5000.0, "SigB 绝不能被 SigA 覆盖！");
+        assert!((aggs[1].mean() - 5000.0).abs() < 1e-6);
     }
 
     // -----------------------------------------------------------------------

@@ -40,6 +40,7 @@ a = Analysis(
     # 冻结态缺失该文件时报告会失败，所以必须在打包期就带上。
     datas=[
         (str(ROOT / "gui" / "theme.qss"), "gui"),
+        (str(ROOT / "gui" / "theme_light.qss"), "gui"),
         (str(ROOT / "gui" / "assets"), "gui/assets"),
     ],
     # 内核是延迟导入（运行时 try/except import），静态分析抓不到，必须显式声明。
@@ -94,7 +95,7 @@ exe = EXE(
     strip=False,
     upx=False,  # 不做 UPX 压壳：加壳会明显提高被杀软/EDR 误报的概率
     console=False,  # 等价 --windowed，无控制台窗口
-    disable_windowed_traceback=False,
+    disable_windowed_traceback=True,
     argv_emulation=False,
     target_arch=None,
     codesign_identity=None,

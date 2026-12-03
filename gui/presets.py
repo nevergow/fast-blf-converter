@@ -23,6 +23,11 @@ SCHEMA = 2
 SUPPORTED_SCHEMAS = (1, SCHEMA)
 MAX_NAME_LEN = 60
 ILLEGAL_NAME_CHARS = '/\\:*?"<>|'
+_WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
 DEFAULT_EXPORT = {
     "split_by_message": True,
     "resample_hz": None,
@@ -48,11 +53,14 @@ class PresetError(Exception):
 
 
 def safe_name(name: str) -> str:
-    """清洗配置名：去掉文件系统非法字符、折叠换行、长度 ≤ 60；空名拒绝。"""
-    cleaned = "".join(c for c in str(name or "") if c not in ILLEGAL_NAME_CHARS)
-    cleaned = cleaned.replace("\r", " ").replace("\n", " ").strip()[:MAX_NAME_LEN].strip()
+    """清洗配置名：去掉文件系统非法字符、折叠换行、拦截 Windows 保留设备名、长度 ≤ 60；空名拒绝。"""
+    cleaned = "".join(c for c in str(name or "") if c not in ILLEGAL_NAME_CHARS and ord(c) >= 32)
+    cleaned = cleaned.replace("\r", " ").replace("\n", " ").strip()[:MAX_NAME_LEN].strip(" .")
     if not cleaned:
-        raise PresetError("配置名不能为空，也不能只包含 / \\ : * ? \" < > | 等非法字符")
+        raise PresetError("配置名不能为空，也不能只包含 / \\ : * ? \" < > | 或空格/点号")
+    stem = cleaned.split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        raise PresetError(f"配置名 {cleaned!r} 为 Windows 保留设备名，请换一个名称")
     return cleaned
 
 
@@ -333,6 +341,123 @@ def read_settings() -> dict:
         return dict(DEFAULT_SETTINGS)
     settings, _warnings = _coerce_settings(raw)
     return settings
+
+
+def is_dir_writable(path: Path | str) -> bool:
+    """校验目录是否存在或可创建且具备写入权限。"""
+    return _is_writable(Path(path).expanduser())
+
+
+def default_cache_dir() -> Path:
+    """未配置自定义缓存目录时的默认帧缓存路径。"""
+    return Path(tempfile.gettempdir()) / "fblf_preview_cache"
+
+
+def cache_dir_usage(cache_dir: str | Path | None) -> tuple[int, int]:
+    """统计缓存目录总字节数与条目数（仅统计直接子目录，忽略无法访问项）。"""
+    root = Path(cache_dir).expanduser() if cache_dir else default_cache_dir()
+    if not root.is_dir():
+        return 0, 0
+    total_bytes = 0
+    entries = 0
+    try:
+        for child in root.iterdir():
+            if not child.is_dir():
+                continue
+            entries += 1
+            for dirpath, _dirnames, filenames in os.walk(child):
+                for fname in filenames:
+                    try:
+                        total_bytes += os.path.getsize(os.path.join(dirpath, fname))
+                    except OSError:
+                        continue
+    except OSError:
+        return total_bytes, entries
+    return total_bytes, entries
+
+
+def clear_cache_dir(cache_dir: str | Path | None) -> tuple[int, int, int]:
+    """安全清理未在使用的缓存目录；返回 ``(删除条目数, 释放字节数, 跳过在用条目数)``。"""
+    import shutil
+    root = Path(cache_dir).expanduser() if cache_dir else default_cache_dir()
+    if not root.is_dir():
+        return 0, 0, 0
+    removed = 0
+    freed = 0
+    skipped = 0
+    try:
+        children = list(root.iterdir())
+    except OSError:
+        return 0, 0, 0
+    for child in children:
+        if not child.is_dir():
+            continue
+        # 若存在活跃租约或锁文件则跳过，避免误删正在预览的缓存
+        in_use = False
+        try:
+            for item in child.iterdir():
+                if item.name == ".lock" or item.name.startswith(".inuse-"):
+                    in_use = True
+                    break
+        except OSError:
+            in_use = True
+        if in_use:
+            skipped += 1
+            continue
+        size = 0
+        for dirpath, _dirnames, filenames in os.walk(child):
+            for fname in filenames:
+                try:
+                    size += os.path.getsize(os.path.join(dirpath, fname))
+                except OSError:
+                    continue
+        try:
+            shutil.rmtree(child)
+            removed += 1
+            freed += size
+        except OSError:
+            skipped += 1
+    return removed, freed, skipped
+
+
+def export_preset_file(src_path: str | Path, dest_path: str | Path) -> Path:
+    """把已有预设 JSON 原子导出到指定路径（供团队共享）。"""
+    src = Path(src_path)
+    dst = Path(dest_path)
+    preset = read_preset(src)  # 校验合法性
+    _ = preset
+    raw = src.read_text(encoding="utf-8")
+    tmp = dst.with_name(dst.name + ".tmp")
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(raw, encoding="utf-8")
+        os.replace(tmp, dst)
+    except OSError as exc:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise PresetError(f"导出配置失败：{exc}") from exc
+    return dst
+
+
+def import_preset_file(src_path: str | Path, override_name: str | None = None) -> Preset:
+    """从外部 JSON 文件导入配置到配置目录并返回 :class:`Preset`。"""
+    src = Path(src_path)
+    preset = read_preset(src)
+    target_name = safe_name(override_name or preset.name)
+    raw = json.loads(src.read_text(encoding="utf-8"))
+    saved = save_preset(target_name, preset.dbc_by_channel, preset.selected, preset.export)
+    if isinstance(raw, dict) and isinstance(raw.get("preview"), dict):
+        try:
+            out_data = json.loads(saved.read_text(encoding="utf-8"))
+            out_data["preview"] = raw["preview"]
+            tmp = saved.with_name(saved.name + ".tmp")
+            tmp.write_text(json.dumps(out_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, saved)
+        except (OSError, ValueError):
+            pass
+    return read_preset(saved)
 
 
 def save_settings(settings: dict | None) -> Path:

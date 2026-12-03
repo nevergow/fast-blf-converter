@@ -23,6 +23,8 @@ pub const EXPORT_FAILED: &str = "EXPORT_FAILED";
 pub const EXPORT_INTERNAL: &str = "EXPORT_INTERNAL";
 /// 调用参数非法（config 缺字段、位运算参数越界等）。
 pub const BAD_CONFIG: &str = "BAD_CONFIG";
+/// 用户主动取消任务。
+pub const CANCELLED: &str = "CANCELLED";
 
 /// 统一错误模型：稳定错误码 + 人话说明 + 可选原始细节。
 ///
@@ -103,6 +105,11 @@ impl CoreError {
     /// `BAD_CONFIG`
     pub fn bad_config(message: impl Into<String>) -> Self {
         Self::new(BAD_CONFIG, message)
+    }
+
+    /// `CANCELLED`
+    pub fn cancelled(message: impl Into<String>) -> Self {
+        Self::new(CANCELLED, message)
     }
 }
 

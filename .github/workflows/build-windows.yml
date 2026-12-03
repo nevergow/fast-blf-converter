@@ -12,6 +12,9 @@ permissions:
 jobs:
   windows-portable:
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
     # 硬上限：正常一轮 ~55 分钟（Rust release 编译占大头）；万一某步挂死，
     # 90 分钟即被平台掐掉，不会把整轮 CI 拖成默认的 6 小时。
     timeout-minutes: 90
@@ -40,7 +43,7 @@ jobs:
           python -m venv .venv-win
           $py = ".venv-win\Scripts\python.exe"
           & $py -m pip install --upgrade pip
-          & $py -m pip install maturin pyinstaller PySide6 xlsxwriter
+          & $py -m pip install maturin pyinstaller PySide6
           & $py -c "import sys, PySide6; print('venv python', sys.version.split()[0], '| PySide6', PySide6.__version__)"
 
       # 与 build_windows_portable.bat 第 [4/8] 步完全一致：从仓库根目录调用 maturin
@@ -72,29 +75,32 @@ jobs:
           if (-not (Test-Path "dist\FastBLFConverter\FastBLFConverter.exe")) { throw "未找到 exe" }
           if (Test-Path "dist\FastBLFConverter\FastBLFConverter.onefile*") { throw "出现 onefile 产物（禁止）" }
 
-      - name: 复制使用说明 + 打包绿色 zip
+      - name: 复制使用说明与双主题 + 打包绿色 zip（UTF-8）
         shell: pwsh
         run: |
+          $py = ".venv-win\Scripts\python.exe"
           Copy-Item "使用说明.txt" "dist\FastBLFConverter\" -Force
-          Copy-Item "gui\theme.qss" "dist\FastBLFConverter\gui\" -Force -ErrorAction SilentlyContinue
-          Compress-Archive -Path "dist\FastBLFConverter\*" -DestinationPath "dist\FastBLFConverter-portable.zip" -Force
+          New-Item -ItemType Directory -Force -Path "dist\FastBLFConverter\gui" | Out-Null
+          Copy-Item "gui\theme.qss" "dist\FastBLFConverter\gui\" -Force
+          Copy-Item "gui\theme_light.qss" "dist\FastBLFConverter\gui\" -Force
+          & $py -c "import pathlib, zipfile; root=pathlib.Path('dist/FastBLFConverter'); z=zipfile.ZipFile('dist/FastBLFConverter-portable.zip','w',zipfile.ZIP_DEFLATED); [z.write(p, p.relative_to(root).as_posix()) for p in sorted(root.rglob('*')) if p.is_file()]; z.close()"
+          if ($LASTEXITCODE -ne 0) { throw "Python zipfile 打包失败" }
           $zip = Get-Item "dist\FastBLFConverter-portable.zip"
           Write-Host "zip 大小: $([math]::Round($zip.Length/1MB,1)) MB"
 
-      # 关键验收：跑打包后的真 exe（离屏自检），确认内核与主题在冻结态可用
-      # 注意：console=False 的 GUI 程序用 `&` 调用时 PowerShell 不等待、$LASTEXITCODE 为空，
-      #       必须用 Start-Process -Wait -PassThru 取真实退出码；并断言输出里出现内核版本号。
+      # 关键验收：跑打包后的真 exe（离屏自检），确认内核、双主题与多尺寸图标在冻结态可用
       - name: 冻结态自检（跑真 exe）
         shell: pwsh
         run: |
           $env:QT_QPA_PLATFORM = "offscreen"
-          # 固定日志目录，顺便验收「窗口化 exe 也能把日志写下来」这个新能力
           $env:FAST_BLF_LOG_DIR = Join-Path $env:TEMP "fblf_ci_logs"
           Remove-Item $env:FAST_BLF_LOG_DIR -Recurse -Force -ErrorAction SilentlyContinue
           $dir = "dist\FastBLFConverter"
           if (-not (Test-Path "$dir\FastBLFConverter.exe")) { throw "产物里没有 exe" }
-          if (-not (Test-Path "$dir\_internal\gui\theme.qss")) { throw "主题资源未打进包（_internal/gui/theme.qss 缺失）" }
-          if (-not (Test-Path "$dir\_internal\gui\assets\icon.png")) { throw "图标资源未打进包（_internal/gui/assets/icon.png 缺失）" }
+          if (-not (Test-Path "$dir\_internal\gui\theme.qss")) { throw "深色主题缺失（_internal/gui/theme.qss）" }
+          if (-not (Test-Path "$dir\_internal\gui\theme_light.qss")) { throw "浅色主题缺失（_internal/gui/theme_light.qss）" }
+          if (-not (Test-Path "$dir\_internal\gui\assets\icon.png")) { throw "主图标缺失（_internal/gui/assets/icon.png）" }
+          if (-not (Test-Path "$dir\_internal\gui\assets\icons\icon_16.png")) { throw "小尺寸专稿图标缺失（_internal/gui/assets/icons/icon_16.png）" }
           $out = Join-Path $env:TEMP "selftest.out"
           $err = Join-Path $env:TEMP "selftest.err"
           $p = Start-Process -FilePath "$dir\FastBLFConverter.exe" -ArgumentList "--selftest" `
@@ -135,11 +141,8 @@ jobs:
           Write-Host "exe 退出码: $($p.ExitCode)；按时退出: $finished"
           Write-Host $log
           if (-not $finished) {
-            # 超时**不阻塞发布**：配置功能在开发态与本机冻结态都已验证通过；
-            # 这里保留完整诊断输出（[config] n/6 进度标记可指示卡在哪一步），只警告不红灯。
             $p.Kill()
-            Write-Warning "冻结态配置自检超时（>180 秒）：已强杀；上面是它退出前已输出的内容。本条不阻塞发布，但需单独排查。"
-            exit 0
+            throw "冻结态配置自检超时（>180 秒），已强杀（详见上方输出）"
           }
           if ($p.ExitCode -ne 0) { throw "冻结态配置自检失败，exit=$($p.ExitCode)" }
           if ($log -notmatch "CONFIG_OK") { throw "配置自检没有输出 CONFIG_OK，预设在打包态可能不可用" }
@@ -159,10 +162,8 @@ jobs:
           Write-Host "exe 退出码: $($p.ExitCode)；按时退出: $finished"
           Write-Host $log
           if (-not $finished) {
-            # 与配置自检同策略：窗口化 exe 在 Windows 上不产出 stdout，超时只警告不阻塞发布
             $p.Kill()
-            Write-Warning "冻结态预览自检超时（>180 秒）：已强杀；上面是已捕获的输出。本条不阻塞发布。"
-            exit 0
+            throw "冻结态预览自检超时（>180 秒），已强杀（详见上方输出）"
           }
           if ($p.ExitCode -ne 0) { throw "冻结态预览自检失败，exit=$($p.ExitCode)" }
           if ($log -notmatch "PLOT_(OK|SKIP)") { Write-Warning "预览自检未给出 PLOT_OK/PLOT_SKIP（窗口化 exe 的 stdout 可能被丢弃）" }

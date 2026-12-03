@@ -162,7 +162,15 @@ def setup_logging() -> Path:
             _crash_handle = None
         _crash_handle = None
     try:
-        handle = open(crash_path(), "a", encoding="utf-8")  # noqa: SIM115 - 需长期持有
+        cpath = crash_path()
+        # 限制 crash.log 体积（超过 5 MiB 轮转至 .old，避免长期无限膨胀）
+        if cpath.is_file() and cpath.stat().st_size > 5 * 1024 * 1024:
+            old = cpath.with_name(cpath.name + ".old")
+            try:
+                os.replace(cpath, old)
+            except OSError:
+                pass
+        handle = open(cpath, "a", encoding="utf-8")  # noqa: SIM115 - 需长期持有
     except OSError as exc:
         logging.getLogger(LOGGER_NAME).warning("崩溃日志 %s 不可写：%s", crash_path(), exc)
     else:
@@ -179,7 +187,7 @@ def setup_logging() -> Path:
 
 
 def shutdown_logging() -> None:
-    """关闭日志（补 flush + 停用 faulthandler）；进程硬退出前调用。"""
+    """关闭日志（补 flush + 关闭并移除自建 handler + 停用 faulthandler）；进程退出前调用。"""
     global _crash_handle, _configured_path
     faulthandler.disable()
     if _crash_handle is not None:
@@ -189,4 +197,5 @@ def shutdown_logging() -> None:
             _crash_handle = None
         _crash_handle = None
     _flush_handlers()
+    _drop_own_handlers(logging.getLogger())
     _configured_path = None

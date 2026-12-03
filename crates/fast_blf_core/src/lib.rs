@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use pyo3::prelude::*;
@@ -51,10 +51,18 @@ pub use exporter::{
 // 导出日志 / panic 钩子
 // ---------------------------------------------------------------------------
 
-/// `log_path` 只设置一次（OnceLock）；`None` 时 hook 不写文件，只保留原 stderr 行为。
-static PANIC_LOG_PATH: OnceLock<String> = OnceLock::new();
+/// 运行期可更新的 panic 日志路径（RwLock 支持多次任务切换日志路径）。
+static PANIC_LOG_PATH: OnceLock<RwLock<Option<String>>> = OnceLock::new();
 /// 全局 panic hook 只装一次，避免多次 import / 多次 convert 叠加。
 static PANIC_HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
+
+fn panic_log_slot() -> &'static RwLock<Option<String>> {
+    PANIC_LOG_PATH.get_or_init(|| RwLock::new(None))
+}
+
+fn current_panic_log_path() -> Option<String> {
+    panic_log_slot().read().ok().and_then(|g| g.clone())
+}
 
 /// 追加一行带 ISO8601 时间戳的日志；任何 I/O 失败都静默忽略（日志不能反过来搞崩导出）。
 pub(crate) fn append_log_line(path: &Path, message: &str) {
@@ -73,14 +81,13 @@ pub(crate) fn append_log_line(path: &Path, message: &str) {
     }
 }
 
-/// 记录 `log_path`（仅首次生效）并安装 panic hook。
-///
-/// hook 把 `thread / location / file / line / message` 追加进同一日志文件，然后
-/// 继续调用原 hook（stderr 行为不变）。未设置 `log_path` 时只走原 hook。
+/// 记录 `log_path`（每次调用刷新最新路径）并安装全局 panic hook（只安装一次）。
 fn configure_export_log(log_path: Option<&str>) {
     if let Some(path) = log_path {
         if !path.is_empty() {
-            let _ = PANIC_LOG_PATH.set(path.to_string());
+            if let Ok(mut guard) = panic_log_slot().write() {
+                *guard = Some(path.to_string());
+            }
         }
     }
     if PANIC_HOOK_INSTALLED.set(()).is_err() {
@@ -88,7 +95,7 @@ fn configure_export_log(log_path: Option<&str>) {
     }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if let Some(path) = PANIC_LOG_PATH.get() {
+        if let Some(path) = current_panic_log_path() {
             let thread = std::thread::current()
                 .name()
                 .unwrap_or("<unnamed>")
@@ -105,7 +112,7 @@ fn configure_export_log(log_path: Option<&str>) {
                 .unwrap_or_else(|| ("<unknown>".to_string(), "0".to_string(), "0".to_string()));
             let message = panic_payload_text(info.payload());
             append_log_line(
-                Path::new(path),
+                Path::new(&path),
                 &format!(
                     "panic thread={thread} location={file}:{line}:{column} \
                      file={file} line={line} message={message}"
@@ -168,6 +175,8 @@ pub struct ProgressThrottle {
     cancel: Arc<AtomicBool>,
     /// 已完成的文件数（phase 1）。
     files_done: AtomicU64,
+    /// phase 1 已发给 Python 的最大 done（防止多线程竞争 GIL 造成回调 done 倒退）。
+    max_dispatched_p1: AtomicU64,
     /// 文件总数（phase 1）。
     files_total: u64,
 }
@@ -182,6 +191,7 @@ impl ProgressThrottle {
             warnings: Mutex::new(Vec::new()),
             cancel: Arc::new(AtomicBool::new(false)),
             files_done: AtomicU64::new(0),
+            max_dispatched_p1: AtomicU64::new(0),
             files_total,
         }
     }
@@ -279,11 +289,18 @@ impl ProgressThrottle {
         let Some(callback) = self.callback.as_ref() else {
             return;
         };
+        let done_val = if payload.phase == 1 {
+            self.max_dispatched_p1
+                .fetch_max(payload.done, Ordering::SeqCst)
+                .max(payload.done)
+        } else {
+            payload.done
+        };
         let called = Python::attach(|py| -> PyResult<()> {
             let event = PyDict::new(py);
             event.set_item("phase", payload.phase)?;
             event.set_item("stage", &payload.stage)?;
-            event.set_item("done", payload.done)?;
+            event.set_item("done", done_val)?;
             event.set_item("total", payload.total)?;
             event.set_item("file", payload.file.as_deref())?;
             event.set_item("frames_done", payload.frames_done)?;
@@ -352,18 +369,40 @@ pub fn scan<'py>(
     let paths: Vec<PathBuf> = blf_paths.iter().map(PathBuf::from).collect();
     // 热路径回调统一走节流器：允许来自 rayon 工作线程，GIL 天然串行化。
     let throttle = Arc::new(ProgressThrottle::new(progress_cb, paths.len() as u64));
+    let cancel_flag = throttle.cancel_flag();
     let scans: Vec<FileScan> = py.detach(|| {
         paths
             .par_iter()
             .map(|path| {
                 let throttle = Arc::clone(&throttle);
+                let cancel_flag = Arc::clone(&cancel_flag);
                 let emit = move |payload: Progress| {
                     throttle.emit_decode(payload);
                 };
-                scan_file(path, &plan, &emit)
+                match catch_unwind(AssertUnwindSafe(|| {
+                    decoder::scan_file_cancellable(path, &plan, &cancel_flag, &emit)
+                })) {
+                    Ok(res) => res,
+                    Err(payload) => FileScan {
+                        path: path.to_string_lossy().to_string(),
+                        size: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+                        ok: false,
+                        error: Some(
+                            CoreError::export_internal(format!(
+                                "扫描阶段内部异常：{}",
+                                panic_payload_text(payload.as_ref())
+                            ))
+                            .to_string(),
+                        ),
+                        ..Default::default()
+                    },
+                }
             })
             .collect()
     });
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(CoreError::cancelled("已取消：用户在扫描阶段取消了任务").into());
+    }
 
     // ---------------- files ----------------
     let out = PyDict::new(py);
@@ -474,11 +513,14 @@ pub fn scan<'py>(
             for entry in entries {
                 let message_plan = entry.plan;
                 let message_dict = PyDict::new(py);
+                let is_extended = (entry.id & (1 << 31)) != 0;
+                let masked_id = entry.id & 0x1FFF_FFFF;
                 message_dict.set_item("id", entry.id)?;
-                message_dict.set_item("id_hex", format!("0x{:X}", entry.id))?;
+                message_dict.set_item("id_hex", format!("0x{:X}", masked_id))?;
+                message_dict.set_item("is_extended", is_extended)?;
                 match message_plan {
                     Some(plan_message) => message_dict.set_item("name", &plan_message.name)?,
-                    None => message_dict.set_item("name", format!("ID_0x{:X}", entry.id))?,
+                    None => message_dict.set_item("name", format!("ID_0x{:X}", masked_id))?,
                 }
                 match entry.cycle_ms {
                     Some(cycle_ms) => message_dict.set_item("cycle_ms", cycle_ms)?,
@@ -540,7 +582,7 @@ fn median_of(samples: &Vec<f64>) -> Option<f64> {
         return None;
     }
     let mut sorted = samples.clone();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    sorted.sort_by(f64::total_cmp);
     let mid = sorted.len() / 2;
     Some(if sorted.len() % 2 == 0 {
         (sorted[mid - 1] + sorted[mid]) / 2.0
@@ -826,7 +868,13 @@ pub fn convert<'py>(
 
     let paths: Vec<PathBuf> = blf_paths.iter().map(PathBuf::from).collect();
     let total_files = paths.len() as u64;
-    let mem_budget = (memory_budget_mb as usize).saturating_mul(1024 * 1024);
+    // 按并行线程数切分每文件的 Phase 1 缓冲预算，防止多核×多表并发超出总内存预算。
+    let parallel_files = (paths.len())
+        .min(rayon::current_num_threads().max(1))
+        .max(1);
+    let mem_budget = (memory_budget_mb as usize)
+        .saturating_mul(1024 * 1024)
+        / parallel_files;
 
     // 每文件的头部墙钟：`absolute` 需要它原样格式化；失败文件也照读（wall=None）。
     let file_timings: Vec<FileTiming> = paths.iter().map(|path| read_file_timing(path)).collect();
@@ -864,27 +912,34 @@ pub fn convert<'py>(
 
         // 进度回调节流器：解码/导出期间由工作线程直接调用（GIL 串行化 + 50ms 节流）。
         let throttle = Arc::new(ProgressThrottle::new(progress_cb, total_files));
+        let cancel_flag = throttle.cancel_flag();
         let warnings: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-        // Phase 1：rayon 并行解码；工作线程在解码循环内部直接发进度（不再 no-op）。
-        // 每个文件单独 catch_unwind：panic 记日志并落进 errors[]，绝不让 PyO3 看到
-        // `PanicException` 穿透整个 convert。
+        // Phase 1：rayon 并行解码（支持 AtomicBool 即时取消 + 逐文件 catch_unwind）。
         let results: Vec<Result<FileStat, CoreError>> = paths
             .par_iter()
             .map(|path| {
                 let throttle = Arc::clone(&throttle);
+                let cancel_flag = Arc::clone(&cancel_flag);
                 let emit = move |payload: Progress| {
                     throttle.emit_decode(payload);
                 };
                 match catch_unwind(AssertUnwindSafe(|| {
-                    process_file(path, &plan, &sink, mem_budget, &emit)
+                    decoder::process_file_cancellable(
+                        path,
+                        &plan,
+                        &sink,
+                        mem_budget,
+                        &cancel_flag,
+                        &emit,
+                    )
                 })) {
                     Ok(result) => result,
                     Err(payload) => {
                         let text = panic_payload_text(payload.as_ref());
-                        if let Some(log_path) = PANIC_LOG_PATH.get() {
+                        if let Some(log_path) = current_panic_log_path() {
                             append_log_line(
-                                Path::new(log_path),
+                                Path::new(&log_path),
                                 &format!(
                                     "phase1 panic file={} message={text}",
                                     path.display()
@@ -899,6 +954,11 @@ pub fn convert<'py>(
                 }
             })
             .collect();
+
+        if cancel_flag.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_dir_all(sink.run_dir());
+            return Err(CoreError::cancelled("已取消：用户在解码阶段取消了任务"));
+        }
 
         // 收集错误/告警（进度已在热路径发出，这里不再补发）。
         let mut file_errors: Vec<FileError> = Vec::new();
@@ -937,25 +997,23 @@ pub fn convert<'py>(
             }
         }
 
-        // Phase 2：合并与导出（export 内部用 stage = merge/export 回调）。
+        // Phase 2：合并与导出（宽表临时文件复用本次专属 run_dir，绝不落到慢速 U 盘 out_dir）。
         let tables = sink.tables_snapshot();
         let export_emit = |payload: Progress| {
             throttle.emit(payload);
         };
-        // 全局限在解码期原子统计完成，这里回填后交给 exporter，绝不在导出期重算。
         let mut export_opts = opts.clone();
         export_opts.global_min = sink.global_min();
         let export_runtime = ExportRuntime {
             memory_budget_mb,
             log_path: log_path_raw.as_ref().map(PathBuf::from),
             cancel: Some(throttle.cancel_flag()),
+            temp_dir: Some(sink.run_dir().to_path_buf()),
         };
         let export_result = export_with_runtime(&tables, &export_opts, &export_emit, &export_runtime);
 
-        // 无论导出成功与否，只删自己写出的 *.parquet 分片，绝不 remove_dir_all。
-        for shard in sink.shard_paths() {
-            let _ = std::fs::remove_file(&shard);
-        }
+        // 只删本次任务专属的 run_<pid>_<nonce> 子目录，彻底隔离并清理（绝不影响并发实例或用户外层文件）。
+        let _ = std::fs::remove_dir_all(sink.run_dir());
 
         let report = export_result?;
         let mut warnings = warnings
@@ -1080,8 +1138,16 @@ pub fn series_for_plot<'py>(
         buckets,
     };
 
-    // 重活（两阶段扫描 + 解码入桶）全程 detach：释放 GIL。
-    let out = py.detach(|| series::series_for_plot(&request))?;
+    // 重活（两阶段扫描 + 解码入桶）全程 detach + catch_unwind 防 PanicException 穿透。
+    let out = py.detach(|| {
+        match catch_unwind(AssertUnwindSafe(|| series::series_for_plot(&request))) {
+            Ok(res) => res,
+            Err(payload) => Err(CoreError::export_internal(format!(
+                "画图取数内部异常：{}",
+                panic_payload_text(payload.as_ref())
+            ))),
+        }
+    })?;
 
     // ---------------- 组装返回值（严格按 §1.3）----------------
     let result = PyDict::new(py);
@@ -1204,7 +1270,15 @@ pub fn open_plot_session(
         let emit = move |payload: Progress| {
             throttle.emit_decode(payload);
         };
-        plot_session::open_session(session_config, &emit)
+        match catch_unwind(AssertUnwindSafe(|| {
+            plot_session::open_session(session_config, &emit)
+        })) {
+            Ok(res) => res,
+            Err(payload) => Err(CoreError::export_internal(format!(
+                "打开预览会话内部异常：{}",
+                panic_payload_text(payload.as_ref())
+            ))),
+        }
     })?;
     Ok(session)
 }

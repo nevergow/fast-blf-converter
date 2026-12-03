@@ -44,10 +44,10 @@
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::DateTime;
@@ -206,14 +206,58 @@ pub struct ExportReport {
 /// 这些参数不放进 [`ExportOptions`]，以保持既有 Rust 调用方（含集成测试）的
 /// 结构体字面量兼容；[`export`] 继续使用默认值，`lib.rs` 的 `convert` 走
 /// [`export_with_runtime`] 把 config 里的值透传进来。
+/// Excel 单 Sheet 有效数据行硬上限（1,048,576 总行 - 1 行表头）。
+const EXCEL_MAX_DATA_ROWS: u64 = 1_048_575;
+/// Excel 单 Sheet 列数硬上限。
+const EXCEL_MAX_COLS: usize = 16_384;
+
+/// 原子写临时文件全局计数器。
+static ATOMIC_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// 构造同目录原子写临时文件路径（带 PID + 单调序号，多实例零碰撞）。
+fn atomic_tmp_path(final_path: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let nonce = ATOMIC_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let fname = final_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output");
+    final_path.with_file_name(format!(".{fname}.{pid}.{nonce}.tmp"))
+}
+
+/// 原子替换目标文件（Windows 遇杀软/索引器瞬时占用做短退避重试）。
+fn atomic_commit(tmp_path: &Path, final_path: &Path) -> Result<(), CoreError> {
+    let mut last_err = None;
+    for attempt in 0..4u32 {
+        match std::fs::rename(tmp_path, final_path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                // Windows 上已有只读或瞬时占用时可重试；若仍失败最后尝试清理 tmp 并返回明确原因。
+                last_err = Some(err);
+                if attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(40 * (attempt as u64 + 1)));
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(tmp_path);
+    let err = last_err.unwrap();
+    Err(CoreError::export_failed(format!(
+        "写入最终文件失败（若该文件正被 Excel/WPS 打开请先关闭）：{}（{err}）",
+        final_path.display()
+    )))
+}
+
 #[derive(Debug, Clone)]
 pub struct ExportRuntime {
     /// phase 2 的内存预算（MB），语义与 phase 1 的 `memory_budget_mb` 一致。
     pub memory_budget_mb: u64,
     /// 给出时，phase 2 预检 / 错误会追加到该文件；`None` 完全不写日志。
     pub log_path: Option<PathBuf>,
-    /// 用户取消标志（由 `ProgressThrottle` 在回调抛取消异常时置位）。
+    /// 用户取消标志（由 `ProgressThrottle` 或 GUI 显式取消置位）。
     pub cancel: Option<Arc<AtomicBool>>,
+    /// 宽表流式重采样临时文件存放目录（优先落本地临时目录而非可能较慢的 U 盘/网络输出目录）。
+    pub temp_dir: Option<PathBuf>,
 }
 
 impl Default for ExportRuntime {
@@ -222,6 +266,7 @@ impl Default for ExportRuntime {
             memory_budget_mb: 1536,
             log_path: None,
             cancel: None,
+            temp_dir: None,
         }
     }
 }
@@ -247,21 +292,22 @@ fn cancelled_error() -> CoreError {
     CoreError::export_failed("已取消：用户在导出阶段取消了任务")
 }
 
-/// `timestamp` 列改写器：把分片里的原始 epoch 秒按 `time_format` 口径换算。
+/// `timestamp` 列改写器：统一把内部时间运算锚定在**秒**空间，仅最终 `finalize` 落盘前做单位缩放/墙钟格式化。
 ///
-/// * `relative_s` / `relative_ms` / `unix_s` 只依赖全局最小时间戳，作用在 lazy 表达式上；
-/// * `absolute` 依赖每帧所属文件的墙钟，因此按**分片**取 `file` 对应的 [`FileTiming`]，
-///   用 i64 微秒整数运算避免浮点漂移。
+/// 彻底消除 `relative_ms`（1000×）与 `absolute`（1,000,000×）在重采样网格点数、步长与
+/// `ffill_max_gap_ms` 判定上的单位错配；同时 `absolute` 以全部文件最早墙钟 `abs_base_micros`
+/// 为零点存相对秒，既规避 epoch 量级 `f64` 精度损失，又保持内部与 `hz` / `max_gap_s` 同单位。
 struct TimeTransform {
     format: TimeFormat,
     global_min: f64,
     timings: BTreeMap<PathBuf, FileTiming>,
+    abs_base_micros: i64,
 }
 
 impl TimeTransform {
     fn new(opts: &ExportOptions) -> Result<Self, CoreError> {
+        let mut abs_base_micros = i64::MAX;
         if opts.time_format == TimeFormat::Absolute {
-            // 任一输入文件的墙钟无效都必须点名报错，绝不静默降级。
             if let Some(missing) = opts.file_timings.iter().find(|timing| timing.wall.is_none()) {
                 return Err(CoreError::new(
                     BAD_TIME_HEADER,
@@ -271,6 +317,18 @@ impl TimeTransform {
                     ),
                 ));
             }
+            for timing in &opts.file_timings {
+                if let Some(wall) = &timing.wall {
+                    if let Some(us) = wall.epoch_micros() {
+                        if us < abs_base_micros {
+                            abs_base_micros = us;
+                        }
+                    }
+                }
+            }
+        }
+        if abs_base_micros == i64::MAX {
+            abs_base_micros = 0;
         }
         let timings = opts
             .file_timings
@@ -281,18 +339,49 @@ impl TimeTransform {
             format: opts.time_format,
             global_min: opts.global_min,
             timings,
+            abs_base_micros,
         })
     }
 
-    /// 在 lazy 分片上改写 `timestamp` 列（列名不变、仍是第一列）。
+    /// 计算单个分片对应的秒级偏移量，用于零 I/O 从 `ShardRef.t_min/t_max` 推算时间边界。
+    fn shard_offset_seconds(&self, shard: &ShardRef) -> Result<f64, CoreError> {
+        match self.format {
+            TimeFormat::UnixS => Ok(0.0),
+            TimeFormat::RelativeS | TimeFormat::RelativeMs => Ok(-self.global_min),
+            TimeFormat::Absolute => {
+                let timing = self.timings.get(&shard.file).ok_or_else(|| {
+                    CoreError::new(
+                        BAD_TIME_HEADER,
+                        format!("找不到 {} 的头部时间信息", shard.file.display()),
+                    )
+                })?;
+                let wall = timing.wall.as_ref().ok_or_else(|| {
+                    CoreError::new(
+                        BAD_TIME_HEADER,
+                        format!(
+                            "absolute 时间口径需要 BLF 文件头墙钟，但 {} 的文件头无效",
+                            shard.file.display()
+                        ),
+                    )
+                })?;
+                let wall_micros = wall.epoch_micros().ok_or_else(|| {
+                    CoreError::new(
+                        BAD_TIME_HEADER,
+                        format!("{} 的文件头墙钟无法换算成 epoch 微秒", shard.file.display()),
+                    )
+                })?;
+                let wall_delta_s = (wall_micros - self.abs_base_micros) as f64 / 1_000_000.0;
+                Ok(wall_delta_s - timing.header_epoch)
+            }
+        }
+    }
+
+    /// 在 lazy 分片上改写 `timestamp` 列为统一的**秒**空间（列名不变、仍是第一列）。
     fn apply(&self, lf: LazyFrame, shard: &ShardRef) -> Result<LazyFrame, CoreError> {
         let expr = match self.format {
             TimeFormat::UnixS => return Ok(lf),
-            TimeFormat::RelativeS => {
+            TimeFormat::RelativeS | TimeFormat::RelativeMs => {
                 (col("timestamp") - lit(self.global_min)).alias("timestamp")
-            }
-            TimeFormat::RelativeMs => {
-                ((col("timestamp") - lit(self.global_min)) * lit(1000.0)).alias("timestamp")
             }
             TimeFormat::Absolute => {
                 let timing = self.timings.get(&shard.file).ok_or_else(|| {
@@ -316,86 +405,102 @@ impl TimeTransform {
                         format!("{} 的文件头墙钟无法换算成 epoch 微秒", shard.file.display()),
                     )
                 })?;
-                // 先算与文件头的小偏移（微秒），再加绝对墙钟微秒：
-                // `wall_us + round((raw - header_epoch) * 1e6)`，避免 epoch 级浮点漂移。
-                ((col("timestamp") - lit(timing.header_epoch)) * lit(1_000_000.0)
-                    + lit(wall_micros as f64))
-                .alias("timestamp")
+                // 先减去本文件 header_epoch（消掉 epoch 量级精度噪声），再加相对全局基准墙钟的秒差。
+                let wall_delta_s = (wall_micros - self.abs_base_micros) as f64 / 1_000_000.0;
+                ((col("timestamp") - lit(timing.header_epoch)) + lit(wall_delta_s))
+                    .alias("timestamp")
             }
         };
         Ok(lf.with_columns([expr]))
     }
 
-    /// 落盘前的最后一步（在合并 / 去重 / 重采样**之后**，只作用于输出列）：
-    ///
-    /// * `relative_s` / `relative_ms` 按 **1 微秒** 取整，消掉 epoch 级 f64 减法噪声
-    ///   （`docs/INTERFACE.md` §1.1 的精度条款），使 `0.01 s` / `10 ms` 干净落盘；
-    /// * `absolute` 把数值微秒列格式化成墙钟字符串；
-    /// * `unix_s` 原样返回（绝对 epoch 秒不取整）。
-    ///
-    /// 这里的取整**不会**回流到 [`merge_table`] / [`resample_linear`] 使用的内部时间戳，
-    /// 因此不改变合并、去重与重采样语义。
+    /// 落盘前的最后一步（在合并 / 去重 / 重采样**之后**，将内部秒空间转换为最终输出表示）。
     fn finalize(&self, df: DataFrame) -> Result<DataFrame, CoreError> {
         match self.format {
             TimeFormat::UnixS => Ok(df),
-            // relative_s：1e-6 s（微秒）。
-            TimeFormat::RelativeS => self.round_timestamp(df, 1_000_000.0),
-            // relative_ms：1e-3 ms == 1 微秒。
-            TimeFormat::RelativeMs => self.round_timestamp(df, 1_000.0),
+            // relative_s：按 1e-6 s（微秒）取整。
+            TimeFormat::RelativeS => self.scale_and_round_timestamp(df, 1.0, 1_000_000.0),
+            // relative_ms：内部为秒 → 乘 1000 转毫秒，按 1e-3 ms（= 1 微秒）取整。
+            TimeFormat::RelativeMs => self.scale_and_round_timestamp(df, 1_000.0, 1_000.0),
             TimeFormat::Absolute => {
                 let column = df
                     .column("timestamp")
                     .map_err(|err| CoreError::export_failed(format!("缺少 timestamp 列：{err}")))?;
-                let micros = column
+                let secs = column
                     .f64()
                     .map_err(|err| CoreError::export_failed(format!("timestamp 不是数字列：{err}")))?;
-                let values: Vec<Option<String>> = micros
-                    .iter()
-                    .map(|value| value.map(|us| format_wall_clock_micros(us.round() as i64)))
-                    .collect();
+                let formatted = format_wall_clock_series(secs, self.abs_base_micros);
                 let mut df = df;
-                df.replace("timestamp", Column::from(Series::new("timestamp".into(), values)))
+                df.replace("timestamp", Column::from(formatted))
                     .map_err(|err| CoreError::export_failed(format!("改写 timestamp 列失败：{err}")))?;
                 Ok(df)
             }
         }
     }
 
-    /// 把 `timestamp` 列按 `scale` 取整到微秒：`(v * scale).round() / scale`。
-    ///
-    /// * 使用四舍五入（`f64::round`，half away from zero）；
-    /// * `round` 是单调函数，已升序的时间列取整后仍**单调不减**，不会把相邻帧顺序弄反；
-    /// * 只改写输出列，合并 / 去重 / 重采样用的内部时间戳仍是未取整值。
-    fn round_timestamp(&self, df: DataFrame, scale: f64) -> Result<DataFrame, CoreError> {
+    /// 把内部秒空间 `timestamp` 列乘 `multiplier` 并按 `round_scale` 取整到微秒精度。
+    fn scale_and_round_timestamp(
+        &self,
+        df: DataFrame,
+        multiplier: f64,
+        round_scale: f64,
+    ) -> Result<DataFrame, CoreError> {
         let column = df
             .column("timestamp")
             .map_err(|err| CoreError::export_failed(format!("缺少 timestamp 列：{err}")))?;
         let values = column
             .f64()
             .map_err(|err| CoreError::export_failed(format!("timestamp 不是数字列：{err}")))?;
-        let rounded: Vec<Option<f64>> = values
-            .iter()
-            .map(|value| value.map(|v| (v * scale).round() / scale))
-            .collect();
+        let rounded: Float64Chunked = values
+            .apply_values(|v| ((v * multiplier) * round_scale).round() / round_scale);
         let mut df = df;
-        df.replace("timestamp", Column::from(Series::new("timestamp".into(), rounded)))
+        df.replace("timestamp", Column::from(rounded.into_series()))
             .map_err(|err| CoreError::export_failed(format!("改写 timestamp 列失败：{err}")))?;
         Ok(df)
     }
 }
 
-/// 把 epoch 微秒整数格式化为 `%Y-%m-%d %H:%M:%S.%6f`（**UTC，原样墙钟，不做时区换算**）。
-fn format_wall_clock_micros(micros: i64) -> String {
-    let seconds = micros.div_euclid(1_000_000);
-    let sub_micros = micros.rem_euclid(1_000_000);
-    match DateTime::from_timestamp(seconds, (sub_micros * 1000) as u32) {
-        Some(dt) => format!(
-            "{}.{:06}",
-            dt.format("%Y-%m-%d %H:%M:%S"),
-            sub_micros
-        ),
-        None => String::new(),
+/// 秒级前缀缓存零堆分配批量格式化墙钟字符串（`YYYY-MM-DD HH:MM:SS.ffffff`）。
+///
+/// CAN 日志同秒内常有数百至数千帧，缓存 `(last_sec, 19B prefix)` + 26B 栈缓冲写入
+/// `StringChunkedBuilder`，避免每行 `chrono::format` + `String` 堆分配，提速 10~20×。
+fn format_wall_clock_series(secs: &Float64Chunked, base_micros: i64) -> Series {
+    use std::fmt::Write as _;
+
+    let mut builder = StringChunkedBuilder::new("timestamp".into(), secs.len());
+    let mut cached_sec: i64 = i64::MIN;
+    let mut prefix_buf = String::with_capacity(24);
+    let mut row_buf = String::with_capacity(32);
+
+    for opt in secs.iter() {
+        let Some(sec_val) = opt else {
+            builder.append_null();
+            continue;
+        };
+        if !sec_val.is_finite() {
+            builder.append_value("");
+            continue;
+        }
+        let micros = base_micros.saturating_add((sec_val * 1_000_000.0).round() as i64);
+        let whole_sec = micros.div_euclid(1_000_000);
+        let sub_micros = micros.rem_euclid(1_000_000);
+        if whole_sec != cached_sec {
+            cached_sec = whole_sec;
+            prefix_buf.clear();
+            if let Some(dt) = DateTime::from_timestamp(whole_sec, 0) {
+                let _ = write!(prefix_buf, "{}", dt.format("%Y-%m-%d %H:%M:%S"));
+            }
+        }
+        if prefix_buf.is_empty() {
+            builder.append_value("");
+        } else {
+            row_buf.clear();
+            row_buf.push_str(&prefix_buf);
+            let _ = write!(row_buf, ".{:06}", sub_micros);
+            builder.append_value(&row_buf);
+        }
     }
+    builder.finish().into_series()
 }
 
 /// 导出期间的「当前阶段 / 当前表」记录，供 panic 兜底时定位问题现场。
@@ -525,9 +630,11 @@ fn export_inner(
     // 时间口径改写器：absolute 的头部有效性在这里统一校验，绝不静默降级。
     let transform = TimeTransform::new(opts)?;
 
-    // Excel 防呆：重采样宽表的合并后行数是网格点数 G（而不是去重前的分片行数）。
-    // G 的统计只走 lazy min/max，不 materialize 任何网格；算不出来时按超限处理，
-    // 先降级到 CSV，再由 phase 2 的预算 / 上限闸门给出结构化错误。
+    // Excel 防呆：
+    // 1) 重采样宽表的合并后行数是网格点数 G；
+    // 2) 未重采样宽表虽以单表最大行数做初筛，但合并后在 export_wide_xlsx 还会按真实并集行数与列数再次兜底降级；
+    // 3) 有效上限钳制在 EXCEL_MAX_DATA_ROWS（扣去 1 行表头），同时校验总列数 <= EXCEL_MAX_COLS。
+    let effective_excel_limit = opts.excel_row_limit.min(EXCEL_MAX_DATA_ROWS);
     let max_rows = if !opts.split_by_message && opts.resample_hz.is_some() {
         match resampled_grid_points(tables, opts, &transform) {
             Ok(points) => points,
@@ -536,16 +643,32 @@ fn export_inner(
     } else {
         tables.values().map(|table| table.rows).max().unwrap_or(0)
     };
+    let wide_cols = if !opts.split_by_message {
+        1usize + tables.values().map(|t| t.signal_names.len()).sum::<usize>()
+    } else {
+        tables
+            .values()
+            .map(|t| 1usize + t.signal_names.len())
+            .max()
+            .unwrap_or(1)
+    };
     let mut format_used = opts.format;
     let mut downgraded = false;
     let mut downgrade_reason = None;
-    if opts.format == ExportFormat::Xlsx && max_rows > opts.excel_row_limit {
+    if opts.format == ExportFormat::Xlsx && (max_rows > effective_excel_limit || wide_cols > EXCEL_MAX_COLS) {
         downgraded = true;
         format_used = ExportFormat::Csv;
-        downgrade_reason = Some(format!(
-            "检测到数据量超过 Excel 百万行上限（当前 {max_rows} 行），\
-             为防止文件损坏无法打开，已自动切换为高速 CSV 格式导出"
-        ));
+        downgrade_reason = Some(if wide_cols > EXCEL_MAX_COLS {
+            format!(
+                "检测到列数超过 Excel 上限（当前 {wide_cols} 列 > {EXCEL_MAX_COLS} 列），\
+                 已自动切换为高速 CSV 格式导出"
+            )
+        } else {
+            format!(
+                "检测到数据量超过 Excel 百万行上限（当前 {max_rows} 行），\
+                 为防止文件损坏无法打开，已自动切换为高速 CSV 格式导出"
+            )
+        });
     }
 
     let mut report = ExportReport {
@@ -566,10 +689,10 @@ fn export_inner(
 
     match (opts.split_by_message, format_used) {
         (true, ExportFormat::Xlsx) => {
-            export_split_xlsx(tables, opts, &transform, progress, &mut report)?
+            export_split_xlsx(tables, opts, &transform, progress, &mut report, runtime)?
         }
         (true, _) => {
-            export_split_tabular(tables, format_used, opts, &transform, progress, &mut report)?
+            export_split_tabular(tables, format_used, opts, &transform, progress, &mut report, runtime)?
         }
         (false, ExportFormat::Xlsx) => {
             export_wide_xlsx(tables, opts, &transform, progress, &mut report, runtime)?
@@ -627,7 +750,7 @@ fn prepare_wide(
             runtime,
         ),
         None => {
-            let wide = merge_wide(tables, transform, &names, progress)?;
+            let wide = merge_wide(tables, transform, &names, progress, runtime)?;
             let mut warnings = names.warnings.clone();
             let wide = match opts.fill_policy {
                 FillPolicy::None => wide,
@@ -871,7 +994,7 @@ fn prepare_wide_resampled(
 // 拆表导出
 // ---------------------------------------------------------------------------
 
-/// 拆表 + CSV/Parquet：每张表一个文件。
+/// 拆表 + CSV/Parquet：每张表一个文件（大小写不敏感去重，彻底避免 Windows/中文名同名静默覆盖）。
 fn export_split_tabular(
     tables: &BTreeMap<TableKey, TableShards>,
     format: ExportFormat,
@@ -879,9 +1002,14 @@ fn export_split_tabular(
     transform: &TimeTransform,
     progress: &dyn Fn(Progress),
     report: &mut ExportReport,
+    runtime: &ExportRuntime,
 ) -> Result<(), CoreError> {
     let total = tables.len() as u64;
+    let mut used_stems: BTreeSet<String> = BTreeSet::new();
     for (idx, (key, shards)) in tables.iter().enumerate() {
+        if runtime.is_cancelled() {
+            return Err(cancelled_error());
+        }
         progress(Progress {
             phase: 2,
             stage: "merge".to_string(),
@@ -894,6 +1022,9 @@ fn export_split_tabular(
         let mut df = transform.finalize(prepare_split_table(shards, opts.resample_hz, transform)?)?;
         let rows = df.height() as u64;
 
+        if runtime.is_cancelled() {
+            return Err(cancelled_error());
+        }
         progress(Progress {
             phase: 2,
             stage: "export".to_string(),
@@ -903,7 +1034,14 @@ fn export_split_tabular(
             frames_done: 0,
             message: format!("导出 {}", shards.name),
         });
-        let stem = format!("Merged_{}", shards.name);
+        let base_stem = format!("Merged_{}", shards.name);
+        let stem = unique_file_stem(&base_stem, key.frame_id, &mut used_stems);
+        if stem != base_stem {
+            report.warnings.push(format!(
+                "拆表文件名冲突（含大小写不敏感碰撞）：「{}」已改名为「{}」以防覆盖",
+                base_stem, stem
+            ));
+        }
         let path = write_table(&mut df, &stem, format, &opts.out_dir)?;
 
         report.total_rows += rows;
@@ -919,13 +1057,33 @@ fn export_split_tabular(
     Ok(())
 }
 
-/// 拆表 + xlsx：单个 `Merged_Report.xlsx`，每张表一个 Sheet（常量内存模式）。
+/// 大小写不敏感文件名去重（Windows 文件系统不区分大小写；冲突时优先附 CAN ID）。
+fn unique_file_stem(base: &str, frame_id: u32, used: &mut BTreeSet<String>) -> String {
+    if used.insert(base.to_lowercase()) {
+        return base.to_string();
+    }
+    let with_id = format!("{base}_0x{:X}", frame_id & 0x1FFF_FFFF);
+    if used.insert(with_id.to_lowercase()) {
+        return with_id;
+    }
+    let mut serial = 2u32;
+    loop {
+        let candidate = format!("{base}_{serial}");
+        if used.insert(candidate.to_lowercase()) {
+            return candidate;
+        }
+        serial = serial.saturating_add(1);
+    }
+}
+
+/// 拆表 + xlsx：单个 `Merged_Report.xlsx`，每张表一个 Sheet（常量内存模式 + 原子落盘）。
 fn export_split_xlsx(
     tables: &BTreeMap<TableKey, TableShards>,
     opts: &ExportOptions,
     transform: &TimeTransform,
     progress: &dyn Fn(Progress),
     report: &mut ExportReport,
+    runtime: &ExportRuntime,
 ) -> Result<(), CoreError> {
     let total = tables.len() as u64;
     let path = opts.out_dir.join("Merged_Report.xlsx");
@@ -934,6 +1092,9 @@ fn export_split_xlsx(
     let mut used_names: BTreeSet<String> = BTreeSet::new();
 
     for (idx, (key, shards)) in tables.iter().enumerate() {
+        if runtime.is_cancelled() {
+            return Err(cancelled_error());
+        }
         progress(Progress {
             phase: 2,
             stage: "merge".to_string(),
@@ -952,6 +1113,9 @@ fn export_split_xlsx(
             continue;
         }
 
+        if runtime.is_cancelled() {
+            return Err(cancelled_error());
+        }
         progress(Progress {
             phase: 2,
             stage: "export".to_string(),
@@ -983,9 +1147,14 @@ fn export_split_xlsx(
     if report.tables.is_empty() {
         return Err(CoreError::empty_result("所有子表均为空，无可导出内容"));
     }
+    let tmp_path = atomic_tmp_path(&path);
+    let _tmp_guard = TempValueFile {
+        path: tmp_path.clone(),
+    };
     workbook
-        .save(&path)
+        .save(&tmp_path)
         .map_err(|err| CoreError::export_failed(format!("保存 Excel 失败：{}（{err}）", path.display())))?;
+    atomic_commit(&tmp_path, &path)?;
     Ok(())
 }
 
@@ -1048,12 +1217,13 @@ impl Drop for TempValueFile {
     }
 }
 
-/// 把一段 f64 按本机字节序写入（同一进程内写读，无需转码）。
-fn write_f64_slice(file: &mut File, values: &[f64]) -> Result<usize, CoreError> {
+/// 把一段 f64 按本机字节序写入（支持任意 `Write`，配合 `BufWriter` 降系统调用）。
+fn write_f64_slice<W: Write>(writer: &mut W, values: &[f64]) -> Result<usize, CoreError> {
     // SAFETY: `f64` 是无 padding 的 POD；`u8` 对齐要求为 1，按字节视图读取合法。
     let bytes =
         unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * 8) };
-    file.write_all(bytes)
+    writer
+        .write_all(bytes)
         .map_err(|err| CoreError::export_failed(format!("写入重采样临时值文件失败：{err}")))?;
     Ok(values.len() * 8)
 }
@@ -1127,36 +1297,60 @@ fn export_wide_resampled_tabular(
         _ => ("csv", ExportFormat::Csv),
     };
     let out_path = opts.out_dir.join(format!("Merged_All_Signals.{ext}"));
+    let tmp_out_path = atomic_tmp_path(&out_path);
+    let _tmp_out_guard = TempValueFile {
+        path: tmp_out_path.clone(),
+    };
 
-    // 两个临时文件：重采样后的 f64 值与 1 B/格的 null 掩码；RAII 保证退出时清理。
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
+    // 临时值/掩码文件优先放在本地 temp_dir（而非可能是慢速 U 盘/网络盘的 out_dir）；
+    // Linear 策略永不产生 null，彻底跳过 .u8 掩码文件的创建与读写。
+    let scratch_dir = runtime
+        .temp_dir
+        .as_deref()
+        .filter(|dir| dir.is_dir())
+        .unwrap_or(&opts.out_dir);
+    let unique = ATOMIC_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let value_path = opts.out_dir.join(format!(".fblf_resample_values_{pid}_{unique}.f64"));
-    let mask_path = opts.out_dir.join(format!(".fblf_resample_masks_{pid}_{unique}.u8"));
+    let value_path = scratch_dir.join(format!(".fblf_resample_values_{pid}_{unique}.f64"));
+    let mask_path = scratch_dir.join(format!(".fblf_resample_masks_{pid}_{unique}.u8"));
+    let need_mask = opts.fill_policy != FillPolicy::Linear;
     let _value_guard = TempValueFile { path: value_path.clone() };
     let _mask_guard = TempValueFile { path: mask_path.clone() };
-    let mut value_writer = File::create(&value_path).map_err(|err| {
-        CoreError::export_failed(format!(
-            "创建重采样临时值文件失败：{}（{err}）",
-            value_path.display()
+    let mut value_writer = BufWriter::with_capacity(
+        256 * 1024,
+        File::create(&value_path).map_err(|err| {
+            CoreError::export_failed(format!(
+                "创建重采样临时值文件失败：{}（{err}）",
+                value_path.display()
+            ))
+        })?,
+    );
+    let mut mask_writer = if need_mask {
+        Some(BufWriter::with_capacity(
+            64 * 1024,
+            File::create(&mask_path).map_err(|err| {
+                CoreError::export_failed(format!(
+                    "创建重采样临时掩码文件失败：{}（{err}）",
+                    mask_path.display()
+                ))
+            })?,
         ))
-    })?;
-    let mut mask_writer = File::create(&mask_path).map_err(|err| {
-        CoreError::export_failed(format!(
-            "创建重采样临时掩码文件失败：{}（{err}）",
-            mask_path.display()
-        ))
-    })?;
+    } else {
+        None
+    };
     let mut value_offsets = vec![0u64; total_signals * chunk_count];
-    let mut mask_offsets = vec![0u64; total_signals * chunk_count];
+    let mut mask_offsets = if need_mask {
+        vec![0u64; total_signals * chunk_count]
+    } else {
+        Vec::new()
+    };
     let mut next_value_offset = 0u64;
     let mut next_mask_offset = 0u64;
 
-    // ---------------- 第一遍：逐表 merge，逐 (信号, 行块) 重采样落临时文件 ----------------
+    // ---------------- 第一遍：逐表 merge，同报文共享块网格与切片边界，逐 (信号, 块) 重采样 ----------------
     let total_tables = tables.len() as u64;
+    let mut chunk_grid: Vec<f64> = Vec::with_capacity(CHUNK_ROWS.min(points));
+    let mut mask_bytes_buf: Vec<u8> = Vec::with_capacity(if need_mask { CHUNK_ROWS.min(points) } else { 0 });
     for (idx, (key, shards)) in tables.iter().enumerate() {
         if runtime.is_cancelled() {
             return Err(cancelled_error());
@@ -1176,40 +1370,42 @@ fn export_wide_resampled_tabular(
         let base = bases.get(key).copied().ok_or_else(|| {
             CoreError::export_internal(format!("宽表列名规划缺少表 {}", shards.name))
         })?;
+        // 预先提取本报文各信号列，并将 chunk 网格与 (lo, hi) 切片计算提到信号循环外，消除 K 倍重复二分。
+        let mut sig_cols: Vec<Vec<f64>> = Vec::with_capacity(shards.signal_names.len());
+        for signal in &shards.signal_names {
+            sig_cols.push(f64_column(&df, signal)?);
+        }
 
-        for (signal_idx, signal) in shards.signal_names.iter().enumerate() {
-            let values = f64_column(&df, signal)?;
-            let column = base + signal_idx;
-            for chunk in 0..chunk_count {
-                if runtime.is_cancelled() {
-                    return Err(cancelled_error());
-                }
-                let start = chunk * CHUNK_ROWS;
-                let len = chunk_len(chunk);
-                let chunk_grid: Vec<f64> = (0..len)
-                    .map(|i| t0 + (start + i) as f64 * step)
-                    .collect();
-                let first_point = chunk_grid[0];
-                let last_point = chunk_grid[len - 1];
-                // 只取「块首前驱」到「块末后继」的样本切片；切片内的重采样结果
-                // 与整张 G 网格逐点相同（含 null 位置）。
-                let lo = times
-                    .partition_point(|&timestamp| timestamp <= first_point)
-                    .saturating_sub(1);
-                let hi = times
-                    .partition_point(|&timestamp| timestamp <= last_point)
-                    .saturating_add(1)
-                    .min(times.len());
-                let times_slice = &times[lo..hi];
+        for chunk in 0..chunk_count {
+            if runtime.is_cancelled() {
+                return Err(cancelled_error());
+            }
+            let start = chunk * CHUNK_ROWS;
+            let len = chunk_len(chunk);
+            chunk_grid.clear();
+            chunk_grid.extend((0..len).map(|i| t0 + (start + i) as f64 * step));
+            let first_point = chunk_grid[0];
+            let last_point = chunk_grid[len - 1];
+            let lo = times
+                .partition_point(|&timestamp| timestamp <= first_point)
+                .saturating_sub(1);
+            let hi = times
+                .partition_point(|&timestamp| timestamp <= last_point)
+                .saturating_add(1)
+                .min(times.len());
+            let times_slice = &times[lo..hi];
+
+            for (signal_idx, values) in sig_cols.iter().enumerate() {
                 let values_slice = &values[lo..hi];
+                let column = base + signal_idx;
+                let slot = column * chunk_count + chunk;
+                value_offsets[slot] = next_value_offset;
 
-                let (resampled, nulls) = match opts.fill_policy {
+                match opts.fill_policy {
                     FillPolicy::Linear => {
-                        let resampled =
-                            resample_linear(times_slice, values_slice, &chunk_grid);
-                        (resampled, vec![false; len])
+                        let resampled = resample_linear(times_slice, values_slice, &chunk_grid);
+                        next_value_offset += write_f64_slice(&mut value_writer, &resampled)? as u64;
                     }
-                    // `none` 在网格路径上无意义：由 lib.rs 归一成 `hold`，这里也按 hold 兜底。
                     FillPolicy::None | FillPolicy::Hold => {
                         let (resampled, nulls, _nulled) = resample_hold_masked(
                             times_slice,
@@ -1217,45 +1413,47 @@ fn export_wide_resampled_tabular(
                             &chunk_grid,
                             max_gap_s,
                         );
-                        (resampled, nulls)
+                        next_value_offset += write_f64_slice(&mut value_writer, &resampled)? as u64;
+                        if let Some(mw) = mask_writer.as_mut() {
+                            mask_offsets[slot] = next_mask_offset;
+                            mask_bytes_buf.clear();
+                            mask_bytes_buf.extend(nulls.iter().map(|is_null| u8::from(*is_null)));
+                            mw.write_all(&mask_bytes_buf).map_err(|err| {
+                                CoreError::export_failed(format!("写入重采样临时掩码文件失败：{err}"))
+                            })?;
+                            next_mask_offset += mask_bytes_buf.len() as u64;
+                        }
                     }
-                };
-
-                let slot = column * chunk_count + chunk;
-                value_offsets[slot] = next_value_offset;
-                mask_offsets[slot] = next_mask_offset;
-                next_value_offset += write_f64_slice(&mut value_writer, &resampled)? as u64;
-                let mask_bytes: Vec<u8> =
-                    nulls.iter().map(|is_null| u8::from(*is_null)).collect();
-                mask_writer.write_all(&mask_bytes).map_err(|err| {
-                    CoreError::export_failed(format!("写入重采样临时掩码文件失败：{err}"))
-                })?;
-                next_mask_offset += mask_bytes.len() as u64;
+                }
             }
         }
     }
     value_writer
         .flush()
         .map_err(|err| CoreError::export_failed(format!("刷新重采样临时值文件失败：{err}")))?;
-    mask_writer
-        .flush()
-        .map_err(|err| CoreError::export_failed(format!("刷新重采样临时掩码文件失败：{err}")))?;
+    if let Some(mut mw) = mask_writer {
+        mw.flush()
+            .map_err(|err| CoreError::export_failed(format!("刷新重采样临时掩码文件失败：{err}")))?;
+    }
     drop(value_writer);
-    drop(mask_writer);
     let mut value_reader = File::open(&value_path).map_err(|err| {
         CoreError::export_failed(format!(
             "打开重采样临时值文件失败：{}（{err}）",
             value_path.display()
         ))
     })?;
-    let mut mask_reader = File::open(&mask_path).map_err(|err| {
-        CoreError::export_failed(format!(
-            "打开重采样临时掩码文件失败：{}（{err}）",
-            mask_path.display()
-        ))
-    })?;
+    let mut mask_reader = if need_mask {
+        Some(File::open(&mask_path).map_err(|err| {
+            CoreError::export_failed(format!(
+                "打开重采样临时掩码文件失败：{}（{err}）",
+                mask_path.display()
+            ))
+        })?)
+    } else {
+        None
+    };
 
-    // ---------------- 第二遍：按行块读回 S 列、拼 DataFrame、增量写盘 ----------------
+    // ---------------- 第二遍：按行块读回 S 列、拼 DataFrame、原子增量写盘 ----------------
     let mut gap_totals = vec![0u64; total_signals];
     let mut csv_file: Option<File> = None;
     let mut parquet = None;
@@ -1294,15 +1492,17 @@ fn export_wide_resampled_tabular(
                     )));
                 }
                 FillPolicy::None | FillPolicy::Hold => {
+                    let mr = mask_reader
+                        .as_mut()
+                        .ok_or_else(|| CoreError::export_internal("掩码文件读取器未初始化"))?;
                     let mut mask_bytes = vec![0u8; len];
-                    mask_reader
-                        .seek(SeekFrom::Start(mask_offsets[slot]))
+                    mr.seek(SeekFrom::Start(mask_offsets[slot]))
                         .map_err(|err| {
                             CoreError::export_failed(format!(
                                 "定位重采样临时掩码文件失败：{err}"
                             ))
                         })?;
-                    mask_reader.read_exact(&mut mask_bytes).map_err(|err| {
+                    mr.read_exact(&mut mask_bytes).map_err(|err| {
                         CoreError::export_failed(format!(
                             "读取重采样临时掩码文件失败：{err}"
                         ))
@@ -1341,7 +1541,7 @@ fn export_wide_resampled_tabular(
         match effective {
             ExportFormat::Parquet => {
                 if first_chunk {
-                    let file = File::create(&out_path).map_err(|err| {
+                    let file = File::create(&tmp_out_path).map_err(|err| {
                         CoreError::export_failed(format!(
                             "创建 Parquet 失败：{}（{err}）",
                             out_path.display()
@@ -1371,7 +1571,7 @@ fn export_wide_resampled_tabular(
             }
             _ => {
                 if first_chunk {
-                    csv_file = Some(File::create(&out_path).map_err(|err| {
+                    csv_file = Some(File::create(&tmp_out_path).map_err(|err| {
                         CoreError::export_failed(format!(
                             "创建 CSV 失败：{}（{err}）",
                             out_path.display()
@@ -1381,7 +1581,6 @@ fn export_wide_resampled_tabular(
                 let file = csv_file
                     .as_mut()
                     .ok_or_else(|| CoreError::export_internal("CSV 写入器未初始化"))?;
-                // 首块写表头，后续块只追加数据行；逐字节等价于一次性写出。
                 write_csv_chunk(file, &mut chunk_df, first_chunk, &out_path)?;
             }
         }
@@ -1397,6 +1596,8 @@ fn export_wide_resampled_tabular(
             ))
         })?;
     }
+    drop(csv_file);
+    atomic_commit(&tmp_out_path, &out_path)?;
 
     // ---------------- 汇总 warnings / report ----------------
     let mut warnings = names.warnings.clone();
@@ -1430,7 +1631,7 @@ fn export_wide_resampled_tabular(
     Ok(())
 }
 
-/// 宽表 + xlsx：单个 `Merged_All_Signals.xlsx` 单 Sheet（常量内存模式）。
+/// 宽表 + xlsx：单个 `Merged_All_Signals.xlsx` 单 Sheet（常量内存模式 + 合并后百万行/列兜底降级 + 原子写）。
 fn export_wide_xlsx(
     tables: &BTreeMap<TableKey, TableShards>,
     opts: &ExportOptions,
@@ -1441,10 +1642,40 @@ fn export_wide_xlsx(
 ) -> Result<(), CoreError> {
     let (wide, warnings) = prepare_wide(tables, opts, transform, progress, runtime)?;
     report.warnings.extend(warnings);
-    let wide = transform.finalize(wide)?;
+    let mut wide = transform.finalize(wide)?;
 
     if wide.height() == 0 {
         return Err(CoreError::empty_result("宽表没有任何数据行，无可导出内容"));
+    }
+
+    // 未重采样宽表合并后可能远超单表行数上限：在此做最终百万行与 16,384 列防呆降级。
+    let effective_excel_limit = opts.excel_row_limit.min(EXCEL_MAX_DATA_ROWS);
+    let actual_rows = wide.height() as u64;
+    if actual_rows > effective_excel_limit || wide.width() > EXCEL_MAX_COLS {
+        report.downgraded = true;
+        report.format_used = ExportFormat::Csv;
+        report.downgrade_reason = Some(if wide.width() > EXCEL_MAX_COLS {
+            format!(
+                "宽表合并后列数超过 Excel 上限（当前 {} 列 > {EXCEL_MAX_COLS} 列），已自动切换为高速 CSV 格式导出",
+                wide.width()
+            )
+        } else {
+            format!(
+                "宽表合并后数据量超过 Excel 百万行上限（当前 {actual_rows} 行），\
+                 为防止文件损坏无法打开，已自动切换为高速 CSV 格式导出"
+            )
+        });
+        let path = write_table(&mut wide, "Merged_All_Signals", ExportFormat::Csv, &opts.out_dir)?;
+        report.total_rows = actual_rows;
+        report.tables.push(TableResult {
+            name: "Merged_All_Signals".to_string(),
+            channel: None,
+            message: None,
+            rows: actual_rows,
+            path: path.to_string_lossy().to_string(),
+            sheet: None,
+        });
+        return Ok(());
     }
 
     progress(Progress {
@@ -1469,16 +1700,21 @@ fn export_wide_xlsx(
         })?;
         write_dataframe_to_worksheet(worksheet, &wide)?;
     }
+    let tmp_path = atomic_tmp_path(&path);
+    let _tmp_guard = TempValueFile {
+        path: tmp_path.clone(),
+    };
     workbook
-        .save(&path)
+        .save(&tmp_path)
         .map_err(|err| CoreError::export_failed(format!("保存 Excel 失败：{}（{err}）", path.display())))?;
+    atomic_commit(&tmp_path, &path)?;
 
-    report.total_rows = wide.height() as u64;
+    report.total_rows = actual_rows;
     report.tables.push(TableResult {
         name: "Merged_All_Signals".to_string(),
         channel: None,
         message: None,
-        rows: wide.height() as u64,
+        rows: actual_rows,
         path: path.to_string_lossy().to_string(),
         sheet: Some(sheet),
     });
@@ -1512,21 +1748,54 @@ fn scan_shards(shards: &[ShardRef], transform: &TimeTransform) -> Result<LazyFra
         .map_err(|err| CoreError::export_failed(format!("拼接分片失败：{err}")))
 }
 
-/// 单张表：scan → 按口径改写 timestamp → 升序 → 去重 → 流式 collect。
-fn merge_table(shards: &[ShardRef], transform: &TimeTransform) -> Result<DataFrame, CoreError> {
-    scan_shards(shards, transform)?
-        .sort_by_exprs([col("timestamp")], SortMultipleOptions::default())
-        .unique_stable_generic(Some(vec![col("timestamp")]), UniqueKeepStrategy::First)
-        .with_streaming(true)
-        .collect()
-        .map_err(|err| CoreError::export_failed(format!("合并分片失败：{err}")))
+/// 以 Polars 真实 Streaming 引擎收集 LazyFrame（回退 InMemory 兜底）。
+fn collect_streaming(lf: LazyFrame) -> PolarsResult<DataFrame> {
+    match lf.clone().collect_with_engine(Engine::Streaming) {
+        Ok(res) => Ok(res.unwrap_single()),
+        Err(_) => lf.collect(),
+    }
 }
 
-/// 只用 lazy `min/max` 取一张表（改写口径后）的时间戳区间。
+/// 单张表：scan → 按秒空间统一改写 timestamp → 升序 → 仅对多源完全重复行去重 → 真流式 collect。
+///
+/// 相比旧版按单列 `timestamp` 去重（会静默丢弃同微秒/同 10µs 刻度内不同物理值的合法高频帧），
+/// 改为仅当多于一个输入文件时按全列内容去重（保留同时间戳不同值合法帧，同时去除跨切片重复帧）。
+fn merge_table(shards: &[ShardRef], transform: &TimeTransform) -> Result<DataFrame, CoreError> {
+    let multi_file = shards
+        .first()
+        .map(|first| shards.iter().any(|s| s.file != first.file))
+        .unwrap_or(false);
+    let mut lf = scan_shards(shards, transform)?
+        .sort_by_exprs([col("timestamp")], SortMultipleOptions::default());
+    if multi_file {
+        lf = lf.unique_stable(None, UniqueKeepStrategy::First);
+    }
+    collect_streaming(lf).map_err(|err| CoreError::export_failed(format!("合并分片失败：{err}")))
+}
+
+/// 取一张表（内部秒空间）的时间戳区间：优先 O(1) 使用 `ShardRef` 落盘时记录的 `t_min/t_max`（零 I/O）。
 fn table_time_bounds(
     shards: &[ShardRef],
     transform: &TimeTransform,
 ) -> Result<(f64, f64), CoreError> {
+    if !shards.is_empty() && shards.iter().all(|s| s.t_min.is_some() && s.t_max.is_some()) {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for shard in shards {
+            let offset = transform.shard_offset_seconds(shard)?;
+            let s_lo = shard.t_min.unwrap() + offset;
+            let s_hi = shard.t_max.unwrap() + offset;
+            if s_lo.is_finite() && s_lo < lo {
+                lo = s_lo;
+            }
+            if s_hi.is_finite() && s_hi > hi {
+                hi = s_hi;
+            }
+        }
+        if lo.is_finite() && hi.is_finite() {
+            return Ok((lo, hi));
+        }
+    }
     let out = scan_shards(shards, transform)?
         .select([
             col("timestamp").min().alias("t_min"),
@@ -1587,7 +1856,6 @@ fn plan_wide_names(tables: &BTreeMap<TableKey, TableShards>) -> WideNames {
         }
     }
 
-    // 已被占用的列名；timestamp 是 join key，任何信号都不能叫这个名字。
     let mut used: BTreeSet<String> = BTreeSet::new();
     used.insert("timestamp".to_string());
 
@@ -1599,19 +1867,35 @@ fn plan_wide_names(tables: &BTreeMap<TableKey, TableShards>) -> WideNames {
         for signal in &shards.signal_names {
             let multi = owners.get(signal.as_str()).is_some_and(|set| set.len() > 1);
             let reserved = signal == "timestamp";
-            let mut candidate = if multi || reserved {
-                let prefixed = format!("{prefix}_{signal}");
-                warnings.push(format!(
-                    "宽表列名冲突：`{signal}` 同时出现在多个报文中，已重命名为 `{prefixed}`"
-                ));
-                prefixed
+            let base = if multi || reserved {
+                format!("{prefix}_{signal}")
             } else {
                 signal.clone()
             };
-            let mut serial = 2u32;
-            while used.contains(&candidate) {
-                candidate = format!("{}_{serial}", signal);
-                serial += 1;
+            let mut candidate = base.clone();
+            if used.contains(&candidate) {
+                // 跨通道同名报文+同名信号碰撞时优先加通道号前缀，绝不丢弃报文前缀。
+                let ch_prefixed = format!("Ch{}_{}", key.channel, base);
+                if !used.contains(&ch_prefixed) {
+                    candidate = ch_prefixed;
+                } else {
+                    let mut serial = 2u32;
+                    while used.contains(&candidate) {
+                        candidate = format!("{ch_prefixed}_{serial}");
+                        serial += 1;
+                    }
+                }
+            }
+            if candidate != *signal {
+                if reserved {
+                    warnings.push(format!(
+                        "宽表列名冲突：`timestamp` 为保留时间列名，已重命名为 `{candidate}`"
+                    ));
+                } else {
+                    warnings.push(format!(
+                        "宽表列名冲突：`{signal}` 同时出现在多个报文中，已重命名为 `{candidate}`"
+                    ));
+                }
             }
             used.insert(candidate.clone());
             finals.push(candidate);
@@ -1621,20 +1905,21 @@ fn plan_wide_names(tables: &BTreeMap<TableKey, TableShards>) -> WideNames {
     WideNames { per_table, warnings }
 }
 
-/// 宽表合并：逐表 outer join（列名按 [`WideNames`] 用 lazy alias 投影改写）。
-///
-/// 不用 `DataFrame::rename_many`：实测 Polars 0.55.2 在改名后的 `DataFrame` 上做 lazy
-/// join 会触发投影下推 panic（详见文件头注释）。
+/// 宽表合并：逐表 outer join（列名按 [`WideNames`] 用 lazy alias 投影改写；支持取消）。
 fn merge_wide(
     tables: &BTreeMap<TableKey, TableShards>,
     transform: &TimeTransform,
     names: &WideNames,
     progress: &dyn Fn(Progress),
+    runtime: &ExportRuntime,
 ) -> Result<DataFrame, CoreError> {
     let total = tables.len() as u64;
 
     let mut acc: Option<DataFrame> = None;
     for (idx, (key, shards)) in tables.iter().enumerate() {
+        if runtime.is_cancelled() {
+            return Err(cancelled_error());
+        }
         progress(Progress {
             phase: 2,
             stage: "merge".to_string(),
@@ -1645,7 +1930,12 @@ fn merge_wide(
             message: format!("合并 {}", shards.name),
         });
 
-        let df = merge_table(&shards.shards, transform)?;
+        // 宽表 Full Outer Join 要求每表 timestamp 唯一，避免同时间戳多帧产生笛卡尔积爆炸。
+        let df = merge_table(&shards.shards, transform)?
+            .lazy()
+            .unique_stable_generic(Some(vec![col("timestamp")]), UniqueKeepStrategy::First)
+            .collect()
+            .map_err(|err| CoreError::export_failed(format!("宽表子表去重失败：{err}")))?;
         let finals = names
             .per_table
             .get(key)
@@ -1919,22 +2209,31 @@ pub fn resample_linear(times: &[f64], values: &[f64], grid: &[f64]) -> Vec<f64> 
     let times = &times[..len];
     let values = &values[..len];
 
+    // 双指针单调游标（O(G + N)）：遇到非单调网格自动退回二分保证通用契约。
     let mut out = Vec::with_capacity(grid.len());
+    let mut cursor = 0usize;
+    let mut prev_point = f64::NEG_INFINITY;
     for &point in grid {
-        // 前 `idx` 个样本的时间 <= point。
-        let idx = times.partition_point(|&t| t <= point);
+        let idx = if point >= prev_point {
+            while cursor < len && times[cursor] <= point {
+                cursor += 1;
+            }
+            cursor
+        } else {
+            cursor = times.partition_point(|&t| t <= point);
+            cursor
+        };
+        prev_point = point;
+
         let value = if idx == 0 {
-            // point 早于首样本。
             values[0]
         } else if idx >= len {
-            // point 晚于（或等于）末样本。
             values[len - 1]
         } else {
             let (t_left, v_left) = (times[idx - 1], values[idx - 1]);
             let (t_right, v_right) = (times[idx], values[idx]);
             let span = t_right - t_left;
             if span.abs() <= f64::EPSILON {
-                // 去重后不应出现重复时间戳；保险起见退回左值。
                 v_left
             } else {
                 let ratio = (point - t_left) / span;
@@ -1947,15 +2246,6 @@ pub fn resample_linear(times: &[f64], values: &[f64], grid: &[f64]) -> Vec<f64> 
 }
 
 /// 纯函数：把 `(times, values)`（按时间升序）**阶梯保持**到 `grid`。
-///
-/// 语义：
-/// 1. 网格点取「`≤` 该点的最近一个真实采样」——值严格来自 `values`，绝不插值；
-/// 2. 早于首样本的网格点 → `None`（行首无值可保持，不得用首值回填）；
-/// 3. `max_gap_s = Some(gap)` 时，若 `网格点 - 最近真实采样时间 > gap` → `None`，
-///    并计入返回的超限行数；`None` 表示不限制；
-/// 4. 空输入 → 全部 `None`，绝不 panic。
-///
-/// 返回 `(保持结果, 因超过最大保持时长被置空的行数)`。
 pub fn resample_hold(
     times: &[f64],
     values: &[f64],
@@ -1971,11 +2261,7 @@ pub fn resample_hold(
     (out, nulled)
 }
 
-/// [`resample_hold`] 的零拷贝形态：返回 `(值列, null 掩码, 超限置空行数)`。
-///
-/// 值列是 `Vec<f64>`（8 B/格），null 单独用 `Vec<bool>`（1 B/格）表示，
-/// 供流式行块直接构造 nullable `Float64Chunked`，避免整块 `Vec<Option<f64>>`（16 B/格）
-/// 与 `Series` 的二次分配同时存在。
+/// [`resample_hold`] 的零拷贝双指针形态（O(G + N)）。
 pub fn resample_hold_masked(
     times: &[f64],
     values: &[f64],
@@ -1992,11 +2278,21 @@ pub fn resample_hold_masked(
     let mut out: Vec<f64> = vec![0.0; grid.len()];
     let mut nulls: Vec<bool> = vec![false; grid.len()];
     let mut nulled = 0u64;
+    let mut cursor = 0usize;
+    let mut prev_point = f64::NEG_INFINITY;
     for (slot, &point) in grid.iter().enumerate() {
-        // 前 `idx` 个样本的时间 <= point。
-        let idx = times.partition_point(|&t| t <= point);
+        let idx = if point >= prev_point {
+            while cursor < len && times[cursor] <= point {
+                cursor += 1;
+            }
+            cursor
+        } else {
+            cursor = times.partition_point(|&t| t <= point);
+            cursor
+        };
+        prev_point = point;
+
         if idx == 0 {
-            // point 早于首样本：无值可保持。
             nulls[slot] = true;
             continue;
         }
@@ -2072,24 +2368,34 @@ fn write_table(
     Ok(path)
 }
 
-/// Polars 多线程 CSV 写出：带表头、普通十进制（禁止科学计数法）。
+/// Polars 多线程 CSV 原子写出：带表头、普通十进制（禁止科学计数法）；含非 ASCII 列名时自动写 UTF-8 BOM。
 fn write_csv(df: &mut DataFrame, path: &Path) -> Result<(), CoreError> {
-    let mut file = File::create(path).map_err(|err| {
-        CoreError::export_failed(format!("创建 CSV 失败：{}（{err}）", path.display()))
-    })?;
-    write_csv_chunk(&mut file, df, true, path)
+    let tmp_path = atomic_tmp_path(path);
+    let _guard = TempValueFile {
+        path: tmp_path.clone(),
+    };
+    {
+        let mut file = File::create(&tmp_path).map_err(|err| {
+            CoreError::export_failed(format!("创建 CSV 失败：{}（{err}）", path.display()))
+        })?;
+        write_csv_chunk(&mut file, df, true, path)?;
+    }
+    atomic_commit(&tmp_path, path)
 }
 
 /// CSV 分块追加：`include_header = true` 写表头，后续块只追加数据行。
 ///
-/// 行块首尾直接拼接，字节流与一次性 `CsvWriter::finish` 完全一致（逐字节 golden 验证）。
+/// 当首块表头包含中文等非 ASCII 字符时自动启用 UTF-8 BOM（兼容 Windows Excel 双击打开不乱码），
+/// 纯 ASCII 表头保持无 BOM（与下游脚本和既有 golden sha256 逐字节一致）。
 fn write_csv_chunk(
     file: &mut File,
     df: &mut DataFrame,
     include_header: bool,
     path: &Path,
 ) -> Result<(), CoreError> {
+    let need_bom = include_header && df.get_column_names().iter().any(|n| !n.is_ascii());
     CsvWriter::new(&mut *file)
+        .include_bom(need_bom)
         .include_header(include_header)
         .with_float_scientific(Some(false))
         .finish(df)
@@ -2098,33 +2404,36 @@ fn write_csv_chunk(
         })
 }
 
-/// Zstd（级别 3）Parquet 写出。
+/// Zstd（级别 3）Parquet 原子写出。
 fn write_parquet(df: &mut DataFrame, path: &Path) -> Result<(), CoreError> {
-    let file = File::create(path).map_err(|err| {
-        CoreError::export_failed(format!("创建 Parquet 失败：{}（{err}）", path.display()))
-    })?;
-    ParquetWriter::new(file)
-        .with_compression(ParquetCompression::Zstd(Some(Default::default())))
-        .finish(df)
-        .map_err(|err| {
-            CoreError::export_failed(format!("写入 Parquet 失败：{}（{err}）", path.display()))
+    let tmp_path = atomic_tmp_path(path);
+    let _guard = TempValueFile {
+        path: tmp_path.clone(),
+    };
+    {
+        let file = File::create(&tmp_path).map_err(|err| {
+            CoreError::export_failed(format!("创建 Parquet 失败：{}（{err}）", path.display()))
         })?;
-    Ok(())
+        ParquetWriter::new(file)
+            .with_compression(ParquetCompression::Zstd(Some(Default::default())))
+            .finish(df)
+            .map_err(|err| {
+                CoreError::export_failed(format!("写入 Parquet 失败：{}（{err}）", path.display()))
+            })?;
+    }
+    atomic_commit(&tmp_path, path)
 }
 
 // ---------------------------------------------------------------------------
 // 落盘：Excel
 // ---------------------------------------------------------------------------
 
-/// Sheet 名规范化：只保留 `[A-Za-z0-9_]`，截断到 31 字符，同一 workbook 内去重。
-///
-/// 去重按 Excel 的大小写不敏感规则处理（内部用小写 key），重名依次加 `_2`、`_3`…，
-/// 加后缀时同步回退基名长度，保证结果仍在 31 字符内。
+/// Sheet 名规范化：保留安全字母数字（含中文）与 `_`，过滤 Excel 非法字符，截断 31 字符并大小写不敏感去重。
 fn normalize_sheet_name(raw: &str, used: &mut BTreeSet<String>) -> String {
     let sanitized: String = raw
         .chars()
         .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '_' {
+            if ch.is_ascii_alphanumeric() || ch == '_' || (!ch.is_ascii() && ch.is_alphanumeric()) {
                 ch
             } else {
                 '_'
@@ -2135,7 +2444,7 @@ fn normalize_sheet_name(raw: &str, used: &mut BTreeSet<String>) -> String {
     if base.is_empty() {
         base.push('_');
     }
-    if used.insert(base.to_ascii_lowercase()) {
+    if used.insert(base.to_lowercase()) {
         return base;
     }
 
@@ -2145,52 +2454,81 @@ fn normalize_sheet_name(raw: &str, used: &mut BTreeSet<String>) -> String {
         let keep = 31usize.saturating_sub(suffix.len());
         let mut candidate: String = base.chars().take(keep).collect();
         candidate.push_str(&suffix);
-        if used.insert(candidate.to_ascii_lowercase()) {
+        if used.insert(candidate.to_lowercase()) {
             return candidate;
         }
         serial = serial.saturating_add(1);
     }
 }
 
-/// 把一张表写进工作表：第 0 行表头，数据从第 1 行起；常量内存模式要求逐行递增写入。
+/// 预解包后的 Excel 列视图，供常量内存模式按「行优先（外层行、内层列）」严格递增写出。
+enum ExcelCol<'a> {
+    F64(&'a Float64Chunked),
+    Str(&'a StringChunked),
+}
+
+/// 把一张表写进工作表：第 0 行表头，数据从第 1 行起；**严格逐行递增写入**。
 ///
-/// 支持 Float64（信号列 / 数值时间列）与 Utf8（`absolute` 的 `timestamp` 列）。
+/// 契约关键点：`rust_xlsxwriter` 的 `constant_memory` 模式要求行号单调不减，否则回写前序行会被静默忽略；
+/// 这里预解包全部列视图，外层按行 `0..height`、内层按列 `0..width` 写入，彻底杜绝丢列。
 fn write_dataframe_to_worksheet(
     worksheet: &mut Worksheet,
     df: &DataFrame,
 ) -> Result<(), CoreError> {
     let names = df.get_column_names();
+    if names.len() > EXCEL_MAX_COLS {
+        return Err(CoreError::export_failed(format!(
+            "列数 {} 超过 Excel 上限 {EXCEL_MAX_COLS}",
+            names.len()
+        )));
+    }
+    if df.height() as u64 > EXCEL_MAX_DATA_ROWS {
+        return Err(CoreError::export_failed(format!(
+            "数据行数 {} 超过 Excel 单 Sheet 上限 {EXCEL_MAX_DATA_ROWS}",
+            df.height()
+        )));
+    }
+
+    let mut cols: Vec<ExcelCol<'_>> = Vec::with_capacity(names.len());
     for (col_idx, name) in names.iter().enumerate() {
         worksheet
             .write_string(0, col_idx as u16, name.as_str())
             .map_err(|err| xlsx_error("表头", err))?;
-    }
-
-    for (col_idx, name) in names.iter().enumerate() {
         let series = df.column(name.as_str()).map_err(|err| {
             CoreError::export_failed(format!("读取列 `{name}` 失败：{err}"))
         })?;
         if let Ok(ca) = series.f64() {
-            for row in 0..df.height() {
-                // 空值（宽表未重采样时的前导空段）留空单元格，不写入。
-                if let Some(value) = ca.get(row) {
-                    worksheet
-                        .write_number((row + 1) as u32, col_idx as u16, value)
-                        .map_err(|err| xlsx_error("数据", err))?;
-                }
-            }
+            cols.push(ExcelCol::F64(ca));
         } else if let Ok(ca) = series.str() {
-            for row in 0..df.height() {
-                if let Some(value) = ca.get(row) {
-                    worksheet
-                        .write_string((row + 1) as u32, col_idx as u16, value)
-                        .map_err(|err| xlsx_error("数据", err))?;
-                }
-            }
+            cols.push(ExcelCol::Str(ca));
         } else {
             return Err(CoreError::export_failed(format!(
                 "列 `{name}` 的类型不支持写入 Excel"
             )));
+        }
+    }
+
+    for row in 0..df.height() {
+        let excel_row = (row + 1) as u32;
+        for (col_idx, col) in cols.iter().enumerate() {
+            match col {
+                ExcelCol::F64(ca) => {
+                    if let Some(value) = ca.get(row) {
+                        if value.is_finite() {
+                            worksheet
+                                .write_number(excel_row, col_idx as u16, value)
+                                .map_err(|err| xlsx_error("数据", err))?;
+                        }
+                    }
+                }
+                ExcelCol::Str(ca) => {
+                    if let Some(value) = ca.get(row) {
+                        worksheet
+                            .write_string(excel_row, col_idx as u16, value)
+                            .map_err(|err| xlsx_error("数据", err))?;
+                    }
+                }
+            }
         }
     }
     Ok(())

@@ -46,6 +46,7 @@ fn table(
     let key = TableKey {
         channel,
         message: message.to_string(),
+        frame_id: 0,
     };
     let table = TableShards {
         name: format!("Ch{channel}_{message}"),
@@ -55,6 +56,8 @@ fn table(
         shards: vec![ShardRef {
             path: shard,
             file: PathBuf::from("synthetic.blf"),
+            t_min: None,
+            t_max: None,
         }],
         rows,
     };

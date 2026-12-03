@@ -1,63 +1,82 @@
-//! BLF 扫描与 DBC 解码计划（Step 2a）。
+//! BLF 扫描与 DBC 解码计划（Step 2a + 深度加固版）。
 //!
-//! 本模块负责两件事：
+//! 本模块负责：
 //! 1. 把若干通道的 DBC 预编译成 `DecodePlan`（`(channel_1based, frame_id) -> MessagePlan` 的
-//!    O(1) 查表），供 convert 阶段"即时过滤"用；
-//! 2. `scan_file` 只读 BLF 帧头，统计**全部**出现的 `(channel, id)` 计数与时间戳中位数间隔，
-//!    不做任何信号位提取。
+//!    O(1) 查表，支持进程级 DBC 缓存、多路复用信号 `M`/`mN`、IEEE 754 `SIG_VALTYPE_` 浮点、
+//!    `VAL_` 枚举值表与保留名/重复名预消歧）；
+//! 2. `scan_file` / `scan_file_cancellable` 只读 BLF 帧头，跳过错误帧/远程帧与非有限时间戳，
+//!    按抽样上限统计中位数周期（防亿帧 OOM），完整汇总 `is_fd`；
+//! 3. `process_file` / `process_file_cancellable` 零分配热路径解码并按独立 `run_<pid>_<nonce>`
+//!    子目录落盘 LZ4Raw Parquet 分片，同步记录每分片 `t_min / t_max` 与总缓冲内存预算。
 //!
 //! 两条不可动摇的铁律（见 `docs/DEPS.md` §1）：
 //! * **通道号**：`blf_asc` 给 0-based（Ch1 → 0），本模块在入口处**只转换一次**
 //!   `let ch = msg.channel as u32 + 1;`，之后全用 1-based。
 //! * **帧 ID 归一化**：`id | if is_extended { 1<<31 }`，与 `can_dbc::MessageId::raw()` 对齐，
 //!   标准帧 `0x123` 绝不能命中扩展帧 key。
-//!
-//! 契约：`docs/INTERFACE.md` §1/§2/§3，任务书 `docs/tasks/step2a_decoder.md`。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use blf_asc::BlfReader;
 use can_dbc::{
-    ByteOrder as DbcByteOrder, Dbc, NumericValue, Signal as DbcSignal, ValueType as DbcValueType,
+    ByteOrder as DbcByteOrder, Dbc, MultiplexIndicator, NumericValue, Signal as DbcSignal,
+    SignalExtendedValueType, ValueType as DbcValueType,
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use polars::prelude::*;
 
-use crate::bit_slice::{decode_physical, extract_bits, ByteOrder};
+use crate::bit_slice::{decode_physical_typed, extract_bits, ByteOrder, SignalValueType};
 use crate::dbc_norm::normalize_dbc_bytes;
 use crate::error::CoreError;
 
 /// 绝对时间口径要求 BLF 文件头携带可用墙钟，但文件头无效（Step 7b）。
 pub const BAD_TIME_HEADER: &str = "BAD_TIME_HEADER";
 
+/// `scan_file` 每个 `(channel, frame_id)` 保留的间隔样本上限（防大文件 OOM）。
+const MAX_CYCLE_SAMPLES: usize = 2048;
+
+/// 热路径检查时钟与取消标志的帧步长（2 的幂，位与零开销）。
+const HOT_LOOP_POLL_MASK: u64 = 0x0FFF;
+
+/// 进程级 DBC 解析缓存条目上限。
+const MAX_DBC_CACHE_ENTRIES: usize = 64;
+
 /// 进度回调载荷（字段与 `docs/INTERFACE.md` §2 一一对应）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Progress {
-    /// 1 = 并行解码/扫描，2 = 合并与导出。
     pub phase: u8,
-    /// `"scan"` / `"decode"` / `"merge"` / `"export"`。
     pub stage: String,
-    /// 已完成计数（phase 1 = 已完成文件数，由 `lib.rs` 汇总；phase 2 = 已完成步数）。
     pub done: u64,
-    /// 总数（phase 1 = 文件总数；phase 2 = 总步数）。
     pub total: u64,
-    /// 当前文件（decode/scan 阶段）。
     pub file: Option<String>,
-    /// 当前文件内已解码/已读取的帧数（单调递增；phase 2 恒为 0）。
     pub frames_done: u64,
-    /// 可直接显示的短句。
     pub message: String,
 }
 
+/// 统一格式化 BLF 解析错误，对已知不支持的压缩容器（如 LZMA）追加中文人话指引。
+pub fn format_blf_parse_error(raw: impl std::fmt::Display) -> String {
+    let text = raw.to_string();
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("compression")
+        || lower.contains("lzma")
+        || lower.contains("unsupported")
+        || lower.contains("method")
+    {
+        format!(
+            "解析 BLF 时出错：{text}（提示：该文件可能使用了当前版本不支持的压缩容器，如 LZMA；请先在 CANoe/CANalyzer 中另存为标准 zlib 压缩或未压缩 BLF 后重试）"
+        )
+    } else {
+        format!("解析 BLF 时出错：{text}")
+    }
+}
+
 /// BLF 文件头里的录制机墙钟时间（`SYSTEMTIME`，**不含时区**）。
-///
-/// 字段顺序与 `docs/DEPS.md` §8 一致；`day_of_week` 被刻意丢弃（不参与任何计算）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WallClock {
     pub year: u16,
@@ -70,10 +89,7 @@ pub struct WallClock {
 }
 
 impl WallClock {
-    /// 字段范围校验：magic 之外的无效判定全部收敛在这里。
-    ///
-    /// 只按任务书列出的 `year < 1601` 与 `month/day/hour/minute/second` 越界判定；
-    /// `millis` 不参与判定（0..=999 之外也接受，原样格式化）。
+    /// 字段范围校验：magic 之外的无效判定全部收敛在这里（含 `millis <= 999`）。
     pub fn is_valid(&self) -> bool {
         self.year >= 1601
             && (1..=12).contains(&self.month)
@@ -81,18 +97,15 @@ impl WallClock {
             && self.hour <= 23
             && self.minute <= 59
             && self.second <= 59
+            && self.millis <= 999
     }
 
-    /// 按 **UTC** 把墙钟解释成 epoch 秒（精度到毫秒）；字段本身非法（如 2 月 30 日）返回 `None`。
-    ///
-    /// 这里刻意只做"解释"，绝不做本地时区换算：`absolute` 口径要求原样输出墙钟。
     pub fn epoch_seconds(&self) -> Option<f64> {
         let naive = self.naive_datetime()?;
         let dt: DateTime<Utc> = DateTime::from_naive_utc_and_offset(naive, Utc);
         Some(dt.timestamp() as f64 + self.millis as f64 / 1000.0)
     }
 
-    /// 墙钟的微秒级整数 epoch（`secs * 1e6 + millis * 1000`），供 `absolute` 整数运算使用。
     pub fn epoch_micros(&self) -> Option<i64> {
         let naive = self.naive_datetime()?;
         let dt: DateTime<Utc> = DateTime::from_naive_utc_and_offset(naive, Utc);
@@ -106,10 +119,6 @@ impl WallClock {
 }
 
 /// 单个输入文件的头部时间基准。
-///
-/// * `wall`：文件头墙钟；头部无效（magic 不符 / 读不到 16 字节 / 字段越界）时为 `None`；
-/// * `header_epoch`：墙钟按 **UTC** 解释的 epoch 秒；`wall = None` 时用该文件第一帧的
-///   `msg.timestamp` 兜底（保证 `unix_s` / `relative_*` 不受影响）。
 #[derive(Debug, Clone)]
 pub struct FileTiming {
     pub path: PathBuf,
@@ -118,16 +127,11 @@ pub struct FileTiming {
 }
 
 /// 读 BLF 文件头的墙钟时间（`docs/DEPS.md` §8）。
-///
-/// 读前 144 字节并校验 magic `LOGG`；从**偏移 40** 起读 8 个 LE u16：
-/// `(year, month, dow, day, hour, minute, second, millis)`，`dow` 丢弃。
-/// 任一无效条件成立都只把 `wall` 置 `None`，绝不报错（调用方按口径决定是否失败）。
 pub fn read_file_timing(path: &Path) -> FileTiming {
     let mut wall = None;
     let mut header_epoch = 0.0;
 
     if let Some(bytes) = read_header_bytes(path) {
-        // "读不到 16 字节" ⇒ 文件不足 56 字节；magic 也必须在。
         if bytes.len() >= 56 && &bytes[0..4] == b"LOGG" {
             let mut arr = [0u16; 8];
             for i in 0..8 {
@@ -152,10 +156,12 @@ pub fn read_file_timing(path: &Path) -> FileTiming {
     }
 
     if wall.is_none() {
-        // 兜底：用该文件第一帧的时间戳，保证相对/绝对秒口径仍可用。
         if let Ok(mut reader) = BlfReader::open(path) {
-            if let Some(msg) = reader.next() {
-                header_epoch = msg.timestamp;
+            for msg in reader.by_ref() {
+                if !msg.is_error_frame && !msg.is_remote_frame && msg.timestamp.is_finite() {
+                    header_epoch = msg.timestamp;
+                    break;
+                }
             }
         }
     }
@@ -167,7 +173,6 @@ pub fn read_file_timing(path: &Path) -> FileTiming {
     }
 }
 
-/// 读取文件前 144 字节（不足则返回已读部分）；打不开返回 `None`。
 fn read_header_bytes(path: &Path) -> Option<Vec<u8>> {
     let mut file = File::open(path).ok()?;
     let mut buf = vec![0u8; 144];
@@ -184,9 +189,6 @@ fn read_header_bytes(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// 全局限：本次任务**全部输入文件全部帧**的最小 `msg.timestamp`。
-///
-/// 解码期由 rayon 工作线程并发更新，用 CAS 循环对 `f64` 的位模式取最小；
-/// 导出期只读一次，绝不在导出阶段重算。
 #[derive(Debug)]
 pub struct GlobalMin {
     bits: AtomicU64,
@@ -199,7 +201,6 @@ impl GlobalMin {
         }
     }
 
-    /// 观测一个时间戳并原子地更新最小值；非有限值直接忽略。
     pub fn observe(&self, timestamp: f64) {
         if !timestamp.is_finite() {
             return;
@@ -222,7 +223,6 @@ impl GlobalMin {
         }
     }
 
-    /// 当前全局最小；一帧都没观测到时返回 `f64::INFINITY`。
     pub fn get(&self) -> f64 {
         f64::from_bits(self.bits.load(Ordering::Acquire))
     }
@@ -234,7 +234,30 @@ impl Default for GlobalMin {
     }
 }
 
-/// 一个已编译的信号：位序、位宽、符号与线性换算参数全部预计算，热路径不做字符串比较。
+/// 多路复用开关匹配规则（当信号属于 `m<N>` 分支时挂载）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuxRule {
+    pub switch_start_bit: u32,
+    pub switch_bit_len: u32,
+    pub switch_order: ByteOrder,
+    /// 允许激活该信号的复用开关取值集合（普通 `m<N>` 为单值；`SG_MUL_VAL_` 可带多个区间）。
+    pub ranges: Vec<(u64, u64)>,
+}
+
+impl MuxRule {
+    #[inline]
+    pub fn matches(&self, data: &[u8]) -> Result<bool, CoreError> {
+        let raw = extract_bits(
+            data,
+            self.switch_start_bit,
+            self.switch_bit_len,
+            self.switch_order,
+        )?;
+        Ok(self.ranges.iter().any(|&(lo, hi)| raw >= lo && raw <= hi))
+    }
+}
+
+/// 一个已编译的信号：位序、位宽、符号、数值类型、多路复用规则与线性换算参数全部预计算。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SignalPlan {
     pub name: String,
@@ -242,35 +265,46 @@ pub struct SignalPlan {
     pub bit_len: u32,
     pub order: ByteOrder,
     pub is_signed: bool,
+    pub value_type: SignalValueType,
     pub factor: f64,
     pub offset: f64,
     pub unit: String,
     pub min: Option<f64>,
     pub max: Option<f64>,
+    /// 多路复用激活条件；普通信号与复用开关本身为 `None`。
+    pub mux_rule: Option<MuxRule>,
+    /// DBC `VAL_` 枚举值描述表（按值升序，供前端/报告可选展示）。
+    pub enum_values: Vec<(i64, String)>,
 }
 
 impl SignalPlan {
-    /// 从一帧数据解出物理量：`raw * factor + offset`。
-    ///
-    /// 位提取复用 `bit_slice::extract_bits`（Intel/Motorola 位序与二补码已由单元测试锁死），
-    /// 本方法只做组合，绝不重复实现位运算。
+    /// 从一帧数据解出物理量（不检查多路复用，适合单元测试与非复用信号）。
+    #[inline]
     pub fn decode(&self, data: &[u8]) -> Result<f64, CoreError> {
         let raw = extract_bits(data, self.start_bit, self.bit_len, self.order)?;
-        Ok(decode_physical(
+        Ok(decode_physical_typed(
             raw,
             self.bit_len,
             self.is_signed,
+            self.value_type,
             self.factor,
             self.offset,
         ))
     }
+
+    /// 完整解码（含多路复用判定）：复用分支未命中时返回 `Ok(None)`，绝不串台解码。
+    #[inline]
+    pub fn decode_opt(&self, data: &[u8]) -> Result<Option<f64>, CoreError> {
+        if let Some(ref mux) = self.mux_rule {
+            if !mux.matches(data)? {
+                return Ok(None);
+            }
+        }
+        self.decode(data).map(Some)
+    }
 }
 
-/// Step 17：从一帧字节解出**单个信号**的纯函数。
-///
-/// 只有位提取与线性换算，无全局状态、无 I/O；帧缓存 / 包络金字塔复用同一条解码路径，
-/// 保证“缓存解码 == 直接解码”。`data` 只取前 `dlc.min(data.len())` 字节，避免把
-/// 缓存里的零填充误当成真实数据。
+/// Step 17：从一帧字节解出**单个信号**的纯函数（向后兼容接口）。
 pub fn decode_signal_bytes(
     signal: &SignalPlan,
     dlc: u8,
@@ -280,27 +314,105 @@ pub fn decode_signal_bytes(
     signal.decode(&data[..len])
 }
 
+/// 完整单信号解码：按 `dlc.min(data.len())` 切片并遵循多路复用规则（未激活分支返回 `Ok(None)`）。
+#[inline]
+pub fn decode_signal_bytes_opt(
+    signal: &SignalPlan,
+    dlc: u8,
+    data: &[u8],
+) -> Result<Option<f64>, CoreError> {
+    let len = (dlc as usize).min(data.len());
+    signal.decode_opt(&data[..len])
+}
+
 /// 一个已编译的报文：`channel` 恒为 1-based，`frame_id` 恒为归一化 raw id。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MessagePlan {
-    /// 1-based 通道号！入口处已转换。
     pub channel: u32,
-    /// 归一化：`id | (is_extended ? 1<<31 : 0)`，与 `can_dbc::MessageId::raw()` 对齐。
     pub frame_id: u32,
     pub name: String,
-    /// DBC 不携带 FD 标志，这里用 `size > 8` 推断（>8 字节必为 CAN FD）。
     pub is_fd: bool,
     pub signals: Vec<SignalPlan>,
 }
 
+/// 进程级 DBC 解析缓存条目：跨 `scan` / `open_plot_session` / `convert` 零重复解析。
+struct CachedDbc {
+    dbc: Dbc,
+    notes: Vec<String>,
+}
+
+type DbcCacheKey = (PathBuf, u64, u128);
+
+fn dbc_cache() -> &'static Mutex<HashMap<DbcCacheKey, Arc<CachedDbc>>> {
+    static CACHE: OnceLock<Mutex<HashMap<DbcCacheKey, Arc<CachedDbc>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_or_parse_dbc(path: &Path) -> Result<Arc<CachedDbc>, (CoreError, Vec<String>)> {
+    let cache_key = std::fs::metadata(path).ok().map(|meta| {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        (path.to_path_buf(), meta.len(), mtime)
+    });
+
+    if let Some(ref key) = cache_key {
+        let guard = dbc_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.get(key) {
+            return Ok(Arc::clone(hit));
+        }
+    }
+
+    let raw = std::fs::read(path).map_err(|err| {
+        (
+            CoreError::dbc_parse(format!("读取 DBC 失败：{}（{err}）", path.display())),
+            Vec::new(),
+        )
+    })?;
+
+    let label = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| path.display().to_string());
+
+    let outcome = normalize_dbc_bytes(&raw, &label).map_err(|reason| {
+        (
+            CoreError::dbc_parse(format!("解析 DBC 失败：{}（{reason}）", path.display())),
+            Vec::new(),
+        )
+    })?;
+    let notes = outcome.notes;
+
+    let dbc = Dbc::try_from(outcome.text.as_str()).map_err(|err| {
+        let mut message = format!("解析 DBC 失败：{}（{err}）", path.display());
+        if !notes.is_empty() {
+            message.push_str(&format!("；规范化说明：{}", notes.join("；")));
+        }
+        (CoreError::dbc_parse(message), notes.clone())
+    })?;
+
+    let entry = Arc::new(CachedDbc { dbc, notes });
+    if let Some(key) = cache_key {
+        let mut guard = dbc_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_DBC_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&entry));
+    }
+    Ok(entry)
+}
+
 /// 预编译解码计划：`(channel_1based, frame_id)` → `MessagePlan`，O(1) 查找。
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct DecodePlan {
     map: HashMap<(u32, u32), MessagePlan>,
 }
 
 impl DecodePlan {
-    /// 构建计划；任一通道的 DBC 读不到/解析失败即整体失败（供 convert 使用）。
     pub fn build(
         dbc_by_channel: &BTreeMap<u32, PathBuf>,
         selected: &Selection,
@@ -316,16 +428,7 @@ impl DecodePlan {
         Ok(plan)
     }
 
-    /// 宽松构建：解析失败的通道记入返回的 `errors`，但不影响其它通道（供 scan / convert 使用）。
-    ///
-    /// 返回值：
-    /// * `.0` = 解码计划；
-    /// * `.1` 的 key 是 1-based 通道号，`CoreError` 的 `Display` 即 `"{code}: {message}"`；
-    /// * `.2` = 每个通道的 **DBC 规范化 notes**（去 BOM / GB18030 解码 / 忽略语句），
-    ///   由调用方加 `DBC「<文件名>」：` 前缀后并入 `warnings`；解析失败的通道也会带上，
-    ///   且同样的 notes 已写进 `.1` 的错误消息里，便于用户定位。
-    ///
-    /// 编码与不支持段的预规范化统一走 [`normalize_dbc_bytes`]，scan 与 convert 共用同一条路径。
+    /// 宽松构建：解析失败的通道记入返回的 `errors`，但不影响其它通道。
     pub fn build_lenient(
         dbc_by_channel: &BTreeMap<u32, PathBuf>,
         selected: &Selection,
@@ -339,71 +442,62 @@ impl DecodePlan {
         let mut notes_by_channel: BTreeMap<u32, Vec<String>> = BTreeMap::new();
 
         for (&channel, path) in dbc_by_channel {
-            // 读原始字节（不要 read_to_string：GBK/ANSI 文件在严格 UTF-8 下会直接失败）。
-            let raw = match std::fs::read(path) {
-                Ok(raw) => raw,
-                Err(err) => {
-                    errors.insert(
-                        channel,
-                        CoreError::dbc_parse(format!(
-                            "读取 DBC 失败：{}（{err}）",
-                            path.display()
-                        )),
-                    );
-                    continue;
-                }
-            };
-
-            // 文件名用于 warning/错误前缀；没有文件名时退回完整路径。
-            let label = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_string)
-                .unwrap_or_else(|| path.display().to_string());
-
-            let outcome = match normalize_dbc_bytes(&raw, &label) {
-                Ok(outcome) => outcome,
-                Err(reason) => {
-                    errors.insert(
-                        channel,
-                        CoreError::dbc_parse(format!("解析 DBC 失败：{}（{reason}）", path.display())),
-                    );
-                    continue;
-                }
-            };
-            let notes = outcome.notes;
-
-            let dbc = match Dbc::try_from(outcome.text.as_str()) {
-                Ok(dbc) => dbc,
-                Err(err) => {
-                    let mut message = format!("解析 DBC 失败：{}（{err}）", path.display());
-                    if !notes.is_empty() {
-                        message.push_str(&format!("；规范化说明：{}", notes.join("；")));
-                    }
-                    errors.insert(channel, CoreError::dbc_parse(message));
+            let cached = match load_or_parse_dbc(path) {
+                Ok(cached) => cached,
+                Err((err, notes)) => {
+                    errors.insert(channel, err);
                     if !notes.is_empty() {
                         notes_by_channel.insert(channel, notes);
                     }
                     continue;
                 }
             };
-            if !notes.is_empty() {
-                notes_by_channel.insert(channel, notes);
-            }
+            let mut ch_notes = cached.notes.clone();
+            let dbc = &cached.dbc;
 
             for msg in &dbc.messages {
-                // 只收录被选中的报文；未命中即跳过，convert 阶段也就零信号解码开销。
                 let Some(filter) = selected.resolve(channel, &msg.name) else {
                     continue;
                 };
-                let signals = msg
+
+                // 查找该报文的复用开关信号（若存在），供所有 `m<N>` 信号共享判断。
+                let mux_switch = msg
                     .signals
                     .iter()
-                    .filter(|sig| filter.is_empty() || filter.iter().any(|n| n == &sig.name))
-                    .map(convert_signal)
-                    .collect();
+                    .find(|s| s.multiplexer_indicator == MultiplexIndicator::Multiplexor);
+
+                let mut used_sig_names: HashSet<String> = HashSet::new();
+                let mut signals = Vec::new();
+                for sig in &msg.signals {
+                    if !filter.is_empty() && !filter.iter().any(|n| n == &sig.name) {
+                        continue;
+                    }
+                    let mut plan = convert_signal(dbc, msg.id, sig, mux_switch);
+                    // 预消歧：避免信号名为保留字 "timestamp" 或同报文内重名导致 Polars DuplicateError。
+                    if plan.name == "timestamp" || used_sig_names.contains(&plan.name) {
+                        let base = if plan.name == "timestamp" {
+                            format!("{}_timestamp", msg.name)
+                        } else {
+                            plan.name.clone()
+                        };
+                        let mut candidate = base.clone();
+                        let mut serial = 2u32;
+                        while candidate == "timestamp" || used_sig_names.contains(&candidate) {
+                            candidate = format!("{base}_{serial}");
+                            serial += 1;
+                        }
+                        ch_notes.push(format!(
+                            "报文「{}」内信号「{}」与保留名/同名冲突，已重命名为「{}」",
+                            msg.name, plan.name, candidate
+                        ));
+                        plan.name = candidate;
+                    }
+                    used_sig_names.insert(plan.name.clone());
+                    signals.push(plan);
+                }
+
                 let frame_id = msg.id.raw();
-                map.insert(
+                if let Some(prev) = map.insert(
                     (channel, frame_id),
                     MessagePlan {
                         channel,
@@ -412,14 +506,55 @@ impl DecodePlan {
                         is_fd: msg.size > 8,
                         signals,
                     },
-                );
+                ) {
+                    ch_notes.push(format!(
+                        "DBC 内重复定义了 CAN ID 0x{:X}（「{}」覆盖了「{}」）",
+                        frame_id & 0x1FFF_FFFF,
+                        msg.name,
+                        prev.name
+                    ));
+                }
+            }
+
+            if !ch_notes.is_empty() {
+                notes_by_channel.insert(channel, ch_notes);
             }
         }
 
         (Self { map }, errors, notes_by_channel)
     }
 
-    /// O(1) 查找：`channel` 为 1-based，`frame_id` 为归一化 raw id。
+    /// 零 I/O 内存过滤：直接从全量 `DecodePlan` 按 `Selection` 裁剪，避免重复解析 DBC。
+    pub fn filter(&self, selected: &Selection) -> Self {
+        if selected.channels.is_empty() {
+            return self.clone();
+        }
+        let mut map = HashMap::new();
+        for (&(channel, frame_id), msg) in &self.map {
+            let Some(filter) = selected.resolve(channel, &msg.name) else {
+                continue;
+            };
+            let signals: Vec<SignalPlan> = msg
+                .signals
+                .iter()
+                .filter(|sig| filter.is_empty() || filter.iter().any(|n| n == &sig.name))
+                .cloned()
+                .collect();
+            map.insert(
+                (channel, frame_id),
+                MessagePlan {
+                    channel: msg.channel,
+                    frame_id: msg.frame_id,
+                    name: msg.name.clone(),
+                    is_fd: msg.is_fd,
+                    signals,
+                },
+            );
+        }
+        Self { map }
+    }
+
+    #[inline]
     pub fn lookup(&self, channel: u32, frame_id: u32) -> Option<&MessagePlan> {
         self.map.get(&(channel, frame_id))
     }
@@ -434,11 +569,6 @@ impl DecodePlan {
 }
 
 /// 信号勾选结果：通道号(1-based) → 报文名 → 勾选的信号名列表。
-///
-/// 语义与 `docs/INTERFACE.md` §1.1 的 `selected` 一致：
-/// * 外层为空 ⇒ **全部选中**（convert 的默认行为）；
-/// * 外层非空时，只有出现在表里的 `(通道, 报文)` 才被收录；
-/// * 某报文的信号列表为空 ⇒ 该报文的全部信号。
 #[derive(Debug, Clone, Default)]
 pub struct Selection {
     pub channels: HashMap<u32, HashMap<String, Vec<String>>>,
@@ -449,11 +579,6 @@ impl Selection {
         Self::default()
     }
 
-    /// 判别 `(channel, message)` 是否入选，并返回信号白名单。
-    ///
-    /// * `Some(空切片)` ⇒ 入选且全选信号；
-    /// * `Some(名单)` ⇒ 入选且只解名单内信号；
-    /// * `None` ⇒ 不入选，convert 阶段就地跳过。
     pub fn resolve<'a>(&'a self, channel: u32, message: &str) -> Option<&'a [String]> {
         if self.channels.is_empty() {
             return Some(&[]);
@@ -464,26 +589,18 @@ impl Selection {
     }
 }
 
-/// 单个 BLF 文件的只读扫描结果（全部为观测值，包含未绑定 DBC 的通道/报文）。
+/// 单个 BLF 文件的只读扫描结果。
 #[derive(Debug, Clone, Default)]
 pub struct FileScan {
     pub path: String,
     pub size: u64,
     pub ok: bool,
     pub error: Option<String>,
-    /// 该文件里出现的**全部** `(channel_1based, frame_id)` 计数，未命中 DBC 也要统计。
     pub frame_counts: HashMap<(u32, u32), u64>,
-    /// 中位数帧间隔（ms），时间戳样本 < 3 则缺省。
     pub cycle_estimate: HashMap<(u32, u32), f64>,
-    /// 观测到的 FD 标志：只要该 `(channel, id)` 有一帧 `is_fd` 即为 true。
-    ///
-    /// 任务书给出的 `FileScan` 清单未包含此字段，但 Python 返回值（INTERFACE §1）要求
-    /// 每个报文带 `is_fd`，且 scan 是"观测阶段"，因此这里如实记录帧头里的 FD 标志；
-    /// 相比从 DBC `size > 8` 猜测，观测值才是正确来源。
     pub frame_is_fd: HashMap<(u32, u32), bool>,
 }
 
-/// 文件显示名（消息里用人话短句）：取 `file_name`，拿不到就退回完整路径。
 fn file_label(path: &Path) -> String {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -491,16 +608,19 @@ fn file_label(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().to_string())
 }
 
-/// 扫描一个 BLF 文件：只读帧头，统计全部 `(channel, id)` 计数与中位数周期。
-///
-/// * 不做任何信号位提取（零反序列化开销），也不按 DBC 过滤——未绑 DBC 的报文同样入账。
-/// * 单文件打不开/解析失败只写进 `error`（`BLF_OPEN` / `BLF_PARSE`），不向上传播，
-///   以免拖垮整批任务。
-/// * `progress` 在循环内按 ≥50ms 节流触发；文件开始/首个命中帧/文件结束各额外发一次。
-///   调用方需保证回调线程安全（`lib.rs` 用 `ProgressThrottle` 再统一节流）。
-///
-/// `_plan` 保留参数以与 convert 的 `process_file` 同构；scan 刻意不读它（全部报文都要统计）。
-pub fn scan_file(path: &Path, _plan: &DecodePlan, progress: &dyn Fn(Progress)) -> FileScan {
+/// 扫描一个 BLF 文件（兼容旧签名，不可取消版）。
+pub fn scan_file(path: &Path, plan: &DecodePlan, progress: &dyn Fn(Progress)) -> FileScan {
+    let never = AtomicBool::new(false);
+    scan_file_cancellable(path, plan, &never, progress)
+}
+
+/// 扫描一个 BLF 文件（支持显式 `AtomicBool` 取消、过滤错误/远程帧与非有限时间戳、O(1) 内存周期抽样）。
+pub fn scan_file_cancellable(
+    path: &Path,
+    _plan: &DecodePlan,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(Progress),
+) -> FileScan {
     let path_str = path.to_string_lossy().to_string();
     let label = file_label(path);
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -510,8 +630,6 @@ pub fn scan_file(path: &Path, _plan: &DecodePlan, progress: &dyn Fn(Progress)) -
     let mut last_ts: HashMap<(u32, u32), f64> = HashMap::new();
     let mut intervals: HashMap<(u32, u32), Vec<f64>> = HashMap::new();
 
-    // 文件开始：done=0 表示本文件尚未完成；`lib.rs` 会把 done/total 映射成全局文件计数。
-    // 先于 open 发出：即使打开失败，也保证文件计数最终到达 total。
     progress(Progress {
         phase: 1,
         stage: "scan".to_string(),
@@ -522,10 +640,21 @@ pub fn scan_file(path: &Path, _plan: &DecodePlan, progress: &dyn Fn(Progress)) -
         message: format!("正在扫描 {label}"),
     });
 
+    if cancel.load(Ordering::Relaxed) {
+        return FileScan {
+            path: path_str,
+            size,
+            ok: false,
+            error: Some(CoreError::cancelled("扫描已取消").to_string()),
+            frame_counts,
+            cycle_estimate: HashMap::new(),
+            frame_is_fd,
+        };
+    }
+
     let mut reader = match BlfReader::open(path) {
         Ok(reader) => reader,
         Err(err) => {
-            // 结束回调：done=1 ⇒ 文件计数递增，避免失败文件让进度永远差一格。
             progress(Progress {
                 phase: 1,
                 stage: "scan".to_string(),
@@ -551,51 +680,69 @@ pub fn scan_file(path: &Path, _plan: &DecodePlan, progress: &dyn Fn(Progress)) -
     let mut last_emit = Instant::now();
     let mut frames: u64 = 0;
     let mut emitted_first = false;
+    let mut cancelled = false;
 
-    // 用 Iterator 而非手写 `next_message()?`：blf_asc 只在 Iterator 路径把解析错误存进
-    // `reader.error`，之后 `take_error()` 才能取到（DEPS §1 要求的"非致命错误不中断"）。
     for msg in reader.by_ref() {
-        // 通道 0-based → 1-based，全模块唯一一次转换。
+        // 跳过错误帧、远程帧与非有限时间戳。
+        if msg.is_error_frame || msg.is_remote_frame || !msg.timestamp.is_finite() {
+            continue;
+        }
+
         let channel = msg.channel as u32 + 1;
         let frame_id = normalize_frame_id(&msg);
         let key = (channel, frame_id);
 
         *frame_counts.entry(key).or_insert(0) += 1;
-        frame_is_fd.entry(key).or_insert(msg.is_fd);
+        // 修复：只要有一帧 is_fd 即为 true（不能只记首帧）。
+        *frame_is_fd.entry(key).or_insert(false) |= msg.is_fd;
+
         if let Some(&prev) = last_ts.get(&key) {
-            intervals.entry(key).or_default().push(msg.timestamp - prev);
+            let dt = msg.timestamp - prev;
+            if dt.is_finite() {
+                let bucket = intervals.entry(key).or_default();
+                if bucket.len() < MAX_CYCLE_SAMPLES {
+                    bucket.push(dt);
+                }
+            }
         }
         last_ts.insert(key, msg.timestamp);
 
         frames += 1;
 
-        // 首个命中帧立即上报一次（让界面"动起来"），之后按 50ms 节流。
-        let due = !emitted_first || last_emit.elapsed() >= throttle;
-        if due {
-            emitted_first = true;
-            last_emit = Instant::now();
-            progress(Progress {
-                phase: 1,
-                stage: "scan".to_string(),
-                done: 0,
-                total: 1,
-                file: Some(path_str.clone()),
-                frames_done: frames,
-                message: format!("扫描中 {label}"),
-            });
+        if !emitted_first || (frames & HOT_LOOP_POLL_MASK) == 0 {
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
+            if !emitted_first || last_emit.elapsed() >= throttle {
+                emitted_first = true;
+                last_emit = Instant::now();
+                progress(Progress {
+                    phase: 1,
+                    stage: "scan".to_string(),
+                    done: 0,
+                    total: 1,
+                    file: Some(path_str.clone()),
+                    frames_done: frames,
+                    message: format!("扫描中 {label}"),
+                });
+            }
         }
     }
 
-    let error = reader
-        .take_error()
-        .map(|err| CoreError::blf_parse(format!("解析 BLF 时出错：{err}")).to_string());
+    let error = if cancelled {
+        Some(CoreError::cancelled("扫描已取消").to_string())
+    } else {
+        reader
+            .take_error()
+            .map(|err| CoreError::blf_parse(format_blf_parse_error(err)).to_string())
+    };
 
     let cycle_estimate = intervals
         .into_iter()
         .filter_map(|(key, mut diffs)| median(&mut diffs).map(|median_s| (key, median_s * 1000.0)))
         .collect();
 
-    // 收尾回调：即使 0 帧也要让调用方看到该文件已处理完毕（done=1 ⇒ 本文件完成）。
     progress(Progress {
         phase: 1,
         stage: "scan".to_string(),
@@ -603,7 +750,11 @@ pub fn scan_file(path: &Path, _plan: &DecodePlan, progress: &dyn Fn(Progress)) -
         total: 1,
         file: Some(path_str.clone()),
         frames_done: frames,
-        message: format!("已扫描 {label}"),
+        message: if cancelled {
+            format!("已取消扫描 {label}")
+        } else {
+            format!("已扫描 {label}")
+        },
     });
 
     FileScan {
@@ -619,16 +770,16 @@ pub fn scan_file(path: &Path, _plan: &DecodePlan, progress: &dyn Fn(Progress)) -
 
 /// 帧 ID 归一化：`id | if is_extended_id { 1<<31 }`（与 `can_dbc::MessageId::raw()` 对齐）。
 #[inline]
-fn normalize_frame_id(msg: &blf_asc::Message) -> u32 {
+pub fn normalize_frame_id(msg: &blf_asc::Message) -> u32 {
     msg.arbitration_id.0 | if msg.is_extended_id { 1 << 31 } else { 0 }
 }
 
-/// 中位数；空切片返回 `None`。时间戳样本 < 3（即间隔数 < 2）时调用方据此缺省。
+/// 中位数（严格使用 `f64::total_cmp` 防止 NaN 触发 driftsort 总序 panic）。
 fn median(samples: &mut [f64]) -> Option<f64> {
     if samples.len() < 2 {
         return None;
     }
-    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    samples.sort_by(f64::total_cmp);
     let mid = samples.len() / 2;
     Some(if samples.len() % 2 == 0 {
         (samples[mid - 1] + samples[mid]) / 2.0
@@ -637,36 +788,102 @@ fn median(samples: &mut [f64]) -> Option<f64> {
     })
 }
 
-/// DBC 信号 → 预编译信号计划。
-fn convert_signal(sig: &DbcSignal) -> SignalPlan {
+/// DBC 信号 → 预编译信号计划（含 `SIG_VALTYPE_` 浮点、多路复用规则与 `VAL_` 枚举值）。
+fn convert_signal(
+    dbc: &Dbc,
+    message_id: can_dbc::MessageId,
+    sig: &DbcSignal,
+    mux_switch: Option<&DbcSignal>,
+) -> SignalPlan {
     let order = match sig.byte_order {
         DbcByteOrder::LittleEndian => ByteOrder::Intel,
         DbcByteOrder::BigEndian => ByteOrder::Motorola,
     };
     let is_signed = matches!(sig.value_type, DbcValueType::Signed);
+    let value_type = match dbc.extended_value_type_for_signal(message_id, &sig.name) {
+        Some(SignalExtendedValueType::IEEEfloat32Bit) => SignalValueType::IeeeFloat32,
+        Some(SignalExtendedValueType::IEEEdouble64bit) => SignalValueType::IeeeDouble64,
+        _ => SignalValueType::Integer,
+    };
+
     let min = numeric_to_f64(sig.min);
     let max = numeric_to_f64(sig.max);
-    // DBC 里 `[0|0]` 是"未指定"的常见写法，映射为 None；否则如实给出。
     let (min, max) = if min == 0.0 && max == 0.0 {
         (None, None)
     } else {
         (Some(min), Some(max))
     };
+
+    // 构建多路复用匹配规则（支持普通 `m<N>` 以及 `SG_MUL_VAL_` 扩展多区间）。
+    let mux_rule = match sig.multiplexer_indicator {
+        MultiplexIndicator::MultiplexedSignal(v)
+        | MultiplexIndicator::MultiplexorAndMultiplexedSignal(v) => {
+            // 优先查 SG_MUL_VAL_ 扩展多路复用定义，回退到标准单复用开关。
+            let ext_entry = dbc
+                .extended_multiplex
+                .iter()
+                .find(|em| em.message_id == message_id && em.signal_name == sig.name);
+            let switch_sig = ext_entry
+                .and_then(|em| {
+                    dbc.messages
+                        .iter()
+                        .find(|m| m.id == message_id)
+                        .and_then(|m| m.signals.iter().find(|s| s.name == em.multiplexor_signal_name))
+                })
+                .or(mux_switch);
+            switch_sig.map(|sw| {
+                let sw_order = match sw.byte_order {
+                    DbcByteOrder::LittleEndian => ByteOrder::Intel,
+                    DbcByteOrder::BigEndian => ByteOrder::Motorola,
+                };
+                let ranges = if let Some(em) = ext_entry {
+                    if !em.mappings.is_empty() {
+                        em.mappings.iter().map(|m| (m.min_value, m.max_value)).collect()
+                    } else {
+                        vec![(v, v)]
+                    }
+                } else {
+                    vec![(v, v)]
+                };
+                MuxRule {
+                    switch_start_bit: sw.start_bit as u32,
+                    switch_bit_len: sw.size as u32,
+                    switch_order: sw_order,
+                    ranges,
+                }
+            })
+        }
+        MultiplexIndicator::Plain | MultiplexIndicator::Multiplexor => None,
+    };
+
+    let mut enum_values: Vec<(i64, String)> = dbc
+        .value_descriptions_for_signal(message_id, &sig.name)
+        .map(|descs| {
+            descs
+                .iter()
+                .map(|d| (d.id as i64, d.description.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    enum_values.sort_by_key(|(k, _)| *k);
+
     SignalPlan {
         name: sig.name.clone(),
         start_bit: sig.start_bit as u32,
         bit_len: sig.size as u32,
         order,
         is_signed,
+        value_type,
         factor: sig.factor,
         offset: sig.offset,
         unit: sig.unit.clone(),
         min,
         max,
+        mux_rule,
+        enum_values,
     }
 }
 
-/// `can_dbc::NumericValue` 没有公开的 f64 转换方法，按变体显式转换。
 fn numeric_to_f64(value: NumericValue) -> f64 {
     match value {
         NumericValue::Uint(v) => v as f64,
@@ -682,42 +899,35 @@ fn numeric_to_f64(value: NumericValue) -> f64 {
 /// 单个表缓冲达到的行数上限：先到者触发 flush。
 const FLUSH_ROWS: usize = 200_000;
 
-/// 一张输出表的唯一标识：1-based 通道 + 报文名。
+/// 一张输出表的唯一标识：1-based 通道 + 归一化 `frame_id` + 报文名。
 ///
-/// `Ord` 让 `BTreeMap` 天然按 `(channel, message)` 排序，保证输出顺序稳定。
+/// 引入 `frame_id` 彻底隔离同通道同名不同 ID 报文，防止列缓冲数组越界 panic。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TableKey {
-    /// 1-based 通道号。
     pub channel: u32,
-    /// DBC 报文名。
     pub message: String,
+    pub frame_id: u32,
 }
 
-/// 一个已落盘的 Parquet 分片：路径 + 它所属的输入 BLF 文件。
-///
-/// 一个分片内的所有行都来自同一个输入文件（分片按 `(file, channel, message)` 写），
-/// 因此导出期可以**按分片**取该文件的 [`FileTiming`] 来改写 `timestamp` 列。
+/// 一个已落盘的 Parquet 分片：路径 + 所属输入 BLF 文件 + 落盘时顺带记录的时间范围。
 #[derive(Debug, Clone)]
 pub struct ShardRef {
     pub path: PathBuf,
-    /// 写出该分片的输入 BLF 文件路径。
     pub file: PathBuf,
+    /// 分片内原始时间戳最小值（秒），Phase 2 可零 I/O 直接估算边界。
+    pub t_min: Option<f64>,
+    /// 分片内原始时间戳最大值（秒）。
+    pub t_max: Option<f64>,
 }
 
 /// 一张表在临时目录里的全部分片及其元信息。
 #[derive(Debug, Clone)]
 pub struct TableShards {
-    /// 清洗后的子表名，如 `Ch1_VehSpd`。
     pub name: String,
-    /// 1-based 通道号。
     pub channel: u32,
-    /// DBC 报文名。
     pub message: String,
-    /// 信号名，顺序严格等于 DBC 里信号出现顺序（也是输出列顺序）。
     pub signal_names: Vec<String>,
-    /// 该表已落盘的全部 Parquet 分片。
     pub shards: Vec<ShardRef>,
-    /// 分片里的原始行数之和（去重前的上界，供 Excel 防呆估计用）。
     pub rows: u64,
 }
 
@@ -725,19 +935,21 @@ pub struct TableShards {
 #[derive(Debug, Clone)]
 pub struct FileStat {
     pub path: String,
-    /// 成功落盘的帧数（值已进分片）。
     pub rows: u64,
-    /// 非致命解析错误（`BLF_PARSE`），不中断整批任务。
     pub error: Option<String>,
-    /// 因信号位提取失败而跳过的帧数。
     pub decode_errors: u64,
 }
 
-/// 文件名/表名清洗：只保留 `[A-Za-z0-9_]`，其余字符替换成 `_`。
+/// 文件名/表名清洗：保留安全字母数字（含中文等 Unicode 字母数字）与 `_`，其余替换成 `_`。
+///
+/// 相比旧版只留 ASCII（导致所有等长中文报文名变成 `____` 互相覆盖），保留安全 Unicode
+/// 字母数字同时过滤全部 Windows 非法文件名字符（`<>:"/\|?*` 及控制字符）。
 pub fn sanitize_identifier(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else if !ch.is_ascii() && ch.is_alphanumeric() {
             out.push(ch);
         } else {
             out.push('_');
@@ -754,15 +966,12 @@ pub fn table_name(channel: u32, message: &str) -> String {
     format!("Ch{}_{}", channel, sanitize_identifier(message))
 }
 
-/// 线程安全的分片登记处。
-///
-/// `convert` 用 rayon 并行处理多个文件，每个文件在本地维护自己的列缓冲，
-/// 只有「写入分片 + 登记路径」这一步需要跨线程串行化，因此把登记表放在 `Mutex` 里。
-/// 文件名里的 part 序号由全局计数器分配，保证唯一（即使清洗后表名撞车也不会覆盖）。
+static RUN_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// 线程安全的分片登记处（每次任务在 `temp_dir` 下建独立 `run_<pid>_<nonce>` 子目录，多实例零踩踏）。
 pub struct ShardSink {
-    temp_dir: PathBuf,
+    run_dir: PathBuf,
     inner: Mutex<ShardRegistry>,
-    /// 本次任务全部输入文件全部帧的最小时间戳（解码期原子更新）。
     global_min: GlobalMin,
 }
 
@@ -772,17 +981,19 @@ struct ShardRegistry {
 }
 
 impl ShardSink {
-    /// 创建 sink；`temp_dir` 不存在则创建。
     pub fn new(temp_dir: impl Into<PathBuf>) -> Result<Self, CoreError> {
-        let temp_dir = temp_dir.into();
-        std::fs::create_dir_all(&temp_dir).map_err(|err| {
+        let base = temp_dir.into();
+        let pid = std::process::id();
+        let nonce = RUN_NONCE.fetch_add(1, Ordering::Relaxed);
+        let run_dir = base.join(format!("run_{pid}_{nonce}"));
+        std::fs::create_dir_all(&run_dir).map_err(|err| {
             CoreError::export_failed(format!(
                 "创建分片临时目录失败：{}（{err}）",
-                temp_dir.display()
+                run_dir.display()
             ))
         })?;
         Ok(Self {
-            temp_dir,
+            run_dir,
             inner: Mutex::new(ShardRegistry {
                 tables: BTreeMap::new(),
                 next_part: 0,
@@ -791,27 +1002,30 @@ impl ShardSink {
         })
     }
 
-    /// 观测一个原始 `msg.timestamp`，原子维护全局限（解码热路径调用）。
+    /// 返回本次任务专属的独立运行临时目录（任务结束可直接整目录删除）。
+    pub fn run_dir(&self) -> &Path {
+        &self.run_dir
+    }
+
     pub fn observe_timestamp(&self, timestamp: f64) {
         self.global_min.observe(timestamp);
     }
 
-    /// 取本次任务的全局最小时间戳（导出期只读一次）。
     pub fn global_min(&self) -> f64 {
         self.global_min.get()
     }
 
-    /// 分配一个全局唯一的分片路径（此时尚未登记，写盘成功后由 `commit` 登记）。
     fn reserve(&self, key: &TableKey) -> (PathBuf, String) {
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         let part = guard.next_part;
         guard.next_part += 1;
         let name = table_name(key.channel, &key.message);
-        let path = self.temp_dir.join(format!("{name}__{part}.parquet"));
+        let path = self
+            .run_dir
+            .join(format!("s{part:06}_ch{}_{:X}.parquet", key.channel, key.frame_id));
         (path, name)
     }
 
-    /// 写盘成功后登记分片（含所属文件）与行数。
     fn commit(
         &self,
         key: TableKey,
@@ -820,6 +1034,8 @@ impl ShardSink {
         signal_names: Vec<String>,
         path: PathBuf,
         rows: u64,
+        t_min: Option<f64>,
+        t_max: Option<f64>,
     ) {
         let channel = key.channel;
         let message = key.message.clone();
@@ -832,17 +1048,20 @@ impl ShardSink {
             shards: Vec::new(),
             rows: 0,
         });
-        entry.shards.push(ShardRef { path, file });
+        entry.shards.push(ShardRef {
+            path,
+            file,
+            t_min,
+            t_max,
+        });
         entry.rows += rows;
     }
 
-    /// 取一份登记表快照（深拷贝分片路径清单，供导出阶段消费）。
     pub fn tables_snapshot(&self) -> BTreeMap<TableKey, TableShards> {
         let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         guard.tables.clone()
     }
 
-    /// 消费 sink，取出最终登记表。
     pub fn into_tables(self) -> BTreeMap<TableKey, TableShards> {
         self.inner
             .into_inner()
@@ -850,7 +1069,6 @@ impl ShardSink {
             .tables
     }
 
-    /// 已登记的**全部**分片路径（用于任务结束后只删自己写出的 parquet）。
     pub fn shard_paths(&self) -> Vec<PathBuf> {
         let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         guard
@@ -860,10 +1078,7 @@ impl ShardSink {
             .collect()
     }
 
-    /// 把一张表的列缓冲落成 Zstd Parquet 分片并登记；空缓冲直接跳过。
-    ///
-    /// 这里用 `Series::from_vec` **接管** `Vec<f64>` 的所有权（而不是 `Column::new` 拷贝），
-    /// 避免「缓冲 + DataFrame」同时存在导致内存峰值翻倍。`file` 是这些行所属的输入 BLF。
+    /// 兼容版非空列 flush。
     pub fn flush_table(
         &self,
         key: &TableKey,
@@ -876,9 +1091,9 @@ impl ShardSink {
             return Ok(());
         }
         let rows = timestamps.len() as u64;
+        let (t_min, t_max) = slice_min_max(timestamps);
         let (path, name) = self.reserve(key);
 
-        // 用 take 把数据搬进 DataFrame，避免拷贝。
         let ts = std::mem::take(timestamps);
         let mut cols: Vec<Column> = Vec::with_capacity(1 + signal_names.len());
         cols.push(Column::from(Series::from_vec("timestamp".into(), ts)));
@@ -893,7 +1108,10 @@ impl ShardSink {
             CoreError::export_failed(format!("组装分片 DataFrame 失败（{name}）：{err}"))
         })?;
 
-        write_parquet(&mut df, &path)?;
+        if let Err(err) = write_parquet(&mut df, &path) {
+            let _ = std::fs::remove_file(&path);
+            return Err(err);
+        }
         self.commit(
             key.clone(),
             file.to_path_buf(),
@@ -901,24 +1119,94 @@ impl ShardSink {
             signal_names.to_vec(),
             path,
             rows,
+            t_min,
+            t_max,
         );
 
-        // 数据已交给 Polars，释放本地缓冲。
         timestamps.clear();
         for column in columns {
             column.clear();
         }
         Ok(())
     }
+
+    /// 支持可空列（多路复用分支未命中 / 合法短帧高字节信号）的 flush。
+    fn flush_buffer(&self, file: &Path, buffer: &mut TableBuffer) -> Result<(), CoreError> {
+        if buffer.timestamps.is_empty() {
+            return Ok(());
+        }
+        let rows = buffer.timestamps.len() as u64;
+        let (t_min, t_max) = slice_min_max(&buffer.timestamps);
+        let (path, name) = self.reserve(&buffer.key);
+
+        let ts = std::mem::take(&mut buffer.timestamps);
+        let mut cols: Vec<Column> = Vec::with_capacity(1 + buffer.signal_names.len());
+        cols.push(Column::from(Series::from_vec("timestamp".into(), ts)));
+        for (idx, col_name) in buffer.signal_names.iter().enumerate() {
+            let series = match &mut buffer.columns[idx] {
+                ColBuf::Dense(vec) => {
+                    let values = std::mem::take(vec);
+                    Series::from_vec(col_name.as_str().into(), values)
+                }
+                ColBuf::Nullable(vec) => {
+                    let values = std::mem::take(vec);
+                    Series::new(col_name.as_str().into(), values)
+                }
+            };
+            cols.push(Column::from(series));
+        }
+
+        let mut df = DataFrame::new_infer_height(cols).map_err(|err| {
+            CoreError::export_failed(format!("组装分片 DataFrame 失败（{name}）：{err}"))
+        })?;
+
+        if let Err(err) = write_parquet(&mut df, &path) {
+            let _ = std::fs::remove_file(&path);
+            return Err(err);
+        }
+        self.commit(
+            buffer.key.clone(),
+            file.to_path_buf(),
+            name,
+            buffer.signal_names.clone(),
+            path,
+            rows,
+            t_min,
+            t_max,
+        );
+        Ok(())
+    }
 }
 
-/// 把 DataFrame 写成 Zstd（级别 3）Parquet。
+fn slice_min_max(ts: &[f64]) -> (Option<f64>, Option<f64>) {
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for &v in ts {
+        if v.is_finite() {
+            if v < lo {
+                lo = v;
+            }
+            if v > hi {
+                hi = v;
+            }
+        }
+    }
+    if lo.is_finite() && hi.is_finite() {
+        (Some(lo), Some(hi))
+    } else {
+        (None, None)
+    }
+}
+
+/// 短命临时分片写盘：LZ4Raw（比 Zstd 3 快数倍）+ 关闭内部并行（消除双 rayon 池超订）+ 关闭无用统计信息。
 fn write_parquet(df: &mut DataFrame, path: &Path) -> Result<(), CoreError> {
     let file = File::create(path).map_err(|err| {
         CoreError::export_failed(format!("创建 Parquet 分片失败：{}（{err}）", path.display()))
     })?;
     ParquetWriter::new(file)
-        .with_compression(ParquetCompression::Zstd(Some(Default::default())))
+        .with_compression(ParquetCompression::Lz4Raw)
+        .set_parallel(false)
+        .with_statistics(StatisticsOptions::empty())
         .finish(df)
         .map_err(|err| {
             CoreError::export_failed(format!("写入 Parquet 分片失败：{}（{err}）", path.display()))
@@ -926,42 +1214,87 @@ fn write_parquet(df: &mut DataFrame, path: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// 单文件内的列缓冲。
+/// 列缓冲：常规报文走紧凑 `Dense(Vec<f64>)`，遇多路复用未命中或合法短帧自动无缝升级 `Nullable`。
+enum ColBuf {
+    Dense(Vec<f64>),
+    Nullable(Vec<Option<f64>>),
+}
+
+impl ColBuf {
+    #[inline]
+    fn push(&mut self, value: Option<f64>) {
+        match self {
+            ColBuf::Dense(vec) => {
+                if let Some(v) = value {
+                    vec.push(v);
+                } else {
+                    let mut nullable: Vec<Option<f64>> = Vec::with_capacity(vec.len() + 1);
+                    nullable.extend(vec.iter().copied().map(Some));
+                    nullable.push(None);
+                    *self = ColBuf::Nullable(nullable);
+                }
+            }
+            ColBuf::Nullable(vec) => vec.push(value),
+        }
+    }
+
+    #[inline]
+    fn estimated_bytes(&self) -> usize {
+        match self {
+            ColBuf::Dense(vec) => vec.capacity().saturating_mul(std::mem::size_of::<f64>()),
+            ColBuf::Nullable(vec) => vec
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Option<f64>>()),
+        }
+    }
+}
+
+/// 单文件内的列缓冲（缓存 `TableKey`，热路径零 String 分配）。
 struct TableBuffer {
+    key: TableKey,
     signal_names: Vec<String>,
     timestamps: Vec<f64>,
-    columns: Vec<Vec<f64>>,
+    columns: Vec<ColBuf>,
 }
 
 impl TableBuffer {
     fn new(plan: &MessagePlan) -> Self {
+        let key = TableKey {
+            channel: plan.channel,
+            message: plan.name.clone(),
+            frame_id: plan.frame_id,
+        };
         let signal_names = plan.signals.iter().map(|sig| sig.name.clone()).collect();
-        let columns = plan.signals.iter().map(|_| Vec::new()).collect();
+        let columns = plan
+            .signals
+            .iter()
+            .map(|sig| {
+                if sig.mux_rule.is_some() {
+                    ColBuf::Nullable(Vec::new())
+                } else {
+                    ColBuf::Dense(Vec::new())
+                }
+            })
+            .collect();
         Self {
+            key,
             signal_names,
             timestamps: Vec::new(),
             columns,
         }
     }
 
-    /// 估算内存占用（字节）：每行 1 个 timestamp + 每信号一列，均为 f64。
     fn estimated_bytes(&self) -> usize {
-        self.timestamps
-            .len()
-            .saturating_mul(1 + self.columns.len())
-            .saturating_mul(std::mem::size_of::<f64>())
+        let ts_bytes = self
+            .timestamps
+            .capacity()
+            .saturating_mul(std::mem::size_of::<f64>());
+        let col_bytes: usize = self.columns.iter().map(ColBuf::estimated_bytes).sum();
+        ts_bytes.saturating_add(col_bytes)
     }
 }
 
-/// 解码一个 BLF 文件：命中 `plan` 的帧即时解出信号，按 `(channel, message)` 落 Parquet 分片。
-///
-/// * 未命中 `plan` 的 `(channel, id)` 立刻跳过，不访问数据、不做任何拷贝。
-/// * 每个表缓冲达到 `FLUSH_ROWS` 行或 `mem_budget` 字节即 flush；文件结束再 flush 一次，
-///   从而保证「多个文件的全量数据不会同时留在内存里」。
-/// * 单文件打不开返回 `Err(BLF_OPEN)`；解析告警写进 [`FileStat::error`]，不中断整批任务。
-/// * `progress` 在解码循环内部按 ≥50ms 节流触发，`frames_done` 为当前文件已解码帧数；
-///   文件开始/首个解码帧/文件结束各额外发一次（`done/total` 是本文件维度，`lib.rs`
-///   会把它映射成全局文件计数）。
+/// 解码一个 BLF 文件（兼容旧签名，不可取消版）。
 pub fn process_file(
     path: &Path,
     plan: &DecodePlan,
@@ -969,11 +1302,22 @@ pub fn process_file(
     mem_budget: usize,
     progress: &dyn Fn(Progress),
 ) -> Result<FileStat, CoreError> {
+    let never = AtomicBool::new(false);
+    process_file_cancellable(path, plan, sink, mem_budget, &never, progress)
+}
+
+/// 解码一个 BLF 文件（支持显式 `AtomicBool` 取消、多路复用/IEEE 浮点/短帧统一、总预算控制与零分配热路径）。
+pub fn process_file_cancellable(
+    path: &Path,
+    plan: &DecodePlan,
+    sink: &ShardSink,
+    mem_budget: usize,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(Progress),
+) -> Result<FileStat, CoreError> {
     let path_str = path.to_string_lossy().to_string();
     let label = file_label(path);
 
-    // 文件开始：done=0 表示本文件尚未完成（映射见 `lib.rs::ProgressThrottle`）。
-    // 先于 open 发出：即使打开失败，也保证文件计数最终到达 total。
     progress(Progress {
         phase: 1,
         stage: "decode".to_string(),
@@ -984,10 +1328,13 @@ pub fn process_file(
         message: format!("正在解码 {label}"),
     });
 
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CoreError::cancelled("转换已取消"));
+    }
+
     let mut reader = match BlfReader::open(path) {
         Ok(reader) => reader,
         Err(err) => {
-            // 结束回调：done=1 ⇒ 文件计数递增，避免失败文件让进度永远差一格。
             progress(Progress {
                 phase: 1,
                 stage: "decode".to_string(),
@@ -1004,100 +1351,131 @@ pub fn process_file(
         }
     };
 
-    let mut buffers: BTreeMap<TableKey, TableBuffer> = BTreeMap::new();
+    let mut buffers: HashMap<(u32, u32), TableBuffer> = HashMap::new();
+    let mut decoded_scratch: Vec<Option<f64>> = Vec::with_capacity(32);
     let throttle = Duration::from_millis(50);
     let mut last_emit = Instant::now();
     let mut rows: u64 = 0;
+    let mut seen_frames: u64 = 0;
     let mut decode_errors: u64 = 0;
     let mut emitted_first = false;
+    let mut local_min = f64::INFINITY;
+    let effective_budget = mem_budget.max(1);
 
     for msg in reader.by_ref() {
-        // 通道 0-based → 1-based，全模块唯一一次转换。
+        seen_frames += 1;
+        if (seen_frames & HOT_LOOP_POLL_MASK) == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(CoreError::cancelled("转换已取消"));
+        }
+
+        // 跳过错误帧、远程帧与非有限时间戳。
+        if msg.is_error_frame || msg.is_remote_frame || !msg.timestamp.is_finite() {
+            continue;
+        }
+
+        if msg.timestamp < local_min {
+            local_min = msg.timestamp;
+        }
+
         let channel = msg.channel as u32 + 1;
         let frame_id = normalize_frame_id(&msg);
 
-        // 全局限覆盖**全部输入文件全部帧**（含未命中 DBC 的帧），与口径定义一致。
-        sink.observe_timestamp(msg.timestamp);
-
-        // 即时过滤：未命中的报文零解码开销。
         let Some(message_plan) = plan.lookup(channel, frame_id) else {
             continue;
         };
 
-        // 先把整帧解成临时 Vec，只有全部信号都成功才整帧追加，
-        // 保证「行数一致、列不产生空值」。
-        let mut decoded: Vec<f64> = Vec::with_capacity(message_plan.signals.len());
-        let mut failed = false;
+        // 与预览层统一：只读取 min(dlc, data.len()) 有效字节，避免尾部残留字节被误解。
+        let payload_len = (msg.dlc as usize).min(msg.data.len());
+        let payload = &msg.data[..payload_len];
+
+        decoded_scratch.clear();
+        let mut any_decoded = false;
+        let mut any_error = false;
         for signal in &message_plan.signals {
-            match signal.decode(msg.data.as_slice()) {
-                Ok(value) => decoded.push(value),
+            match signal.decode_opt(payload) {
+                Ok(Some(value)) => {
+                    decoded_scratch.push(Some(value));
+                    any_decoded = true;
+                }
+                Ok(None) => {
+                    // 多路复用非激活分支：该列留空，不算解码错误。
+                    decoded_scratch.push(None);
+                }
                 Err(_) => {
-                    failed = true;
-                    break;
+                    // 合法短包导致某高字节信号越界：单信号留空（与预览语义一致），记一次解码异常。
+                    decoded_scratch.push(None);
+                    any_error = true;
                 }
             }
         }
-        if failed {
+        if any_error {
             decode_errors += 1;
-            continue;
+            if !any_decoded {
+                // 整帧没有任何一个有效信号可解出 → 丢弃本帧。
+                continue;
+            }
         }
 
-        let key = TableKey {
-            channel,
-            message: message_plan.name.clone(),
-        };
+        let map_key = (channel, frame_id);
         let buffer = buffers
-            .entry(key.clone())
+            .entry(map_key)
             .or_insert_with(|| TableBuffer::new(message_plan));
         buffer.timestamps.push(msg.timestamp);
-        for (idx, value) in decoded.into_iter().enumerate() {
+        for (idx, value) in decoded_scratch.iter().copied().enumerate() {
             buffer.columns[idx].push(value);
         }
         rows += 1;
 
-        let need_flush = buffer.timestamps.len() >= FLUSH_ROWS
-            || buffer.estimated_bytes() >= mem_budget.max(1);
-        if need_flush {
-            let TableBuffer {
-                signal_names,
-                timestamps,
-                columns,
-            } = buffer;
-            sink.flush_table(&key, path, signal_names, timestamps, columns)?;
+        if buffer.timestamps.len() >= FLUSH_ROWS {
+            sink.flush_buffer(path, buffer)?;
+        } else if (rows & 0x3FF) == 0 {
+            // 每 1024 命中帧检查一次本文件全部活跃缓冲总字节数，超限时优先刷出最大缓冲。
+            let total_bytes: usize = buffers.values().map(TableBuffer::estimated_bytes).sum();
+            if total_bytes >= effective_budget {
+                if let Some((&largest_key, _)) = buffers
+                    .iter()
+                    .filter(|(_, b)| !b.timestamps.is_empty())
+                    .max_by_key(|(_, b)| b.estimated_bytes())
+                {
+                    if let Some(largest) = buffers.get_mut(&largest_key) {
+                        sink.flush_buffer(path, largest)?;
+                    }
+                }
+            }
         }
 
-        // 首个解码帧立即上报一次（让界面"动起来"），之后按 50ms 节流。
-        let due = !emitted_first || last_emit.elapsed() >= throttle;
-        if due {
-            emitted_first = true;
-            last_emit = Instant::now();
-            progress(Progress {
-                phase: 1,
-                stage: "decode".to_string(),
-                done: 0,
-                total: 1,
-                file: Some(path_str.clone()),
-                frames_done: rows,
-                message: format!("解码中 {label}"),
-            });
+        if !emitted_first || (rows & HOT_LOOP_POLL_MASK) == 0 {
+            if !emitted_first || last_emit.elapsed() >= throttle {
+                emitted_first = true;
+                last_emit = Instant::now();
+                progress(Progress {
+                    phase: 1,
+                    stage: "decode".to_string(),
+                    done: 0,
+                    total: 1,
+                    file: Some(path_str.clone()),
+                    frames_done: rows,
+                    message: format!("解码中 {label}"),
+                });
+            }
         }
     }
 
-    // 文件结束：flush 所有剩余缓冲，确保本文件数据全部落盘后再处理下一个文件。
-    for (key, buffer) in buffers.iter_mut() {
-        let TableBuffer {
-            signal_names,
-            timestamps,
-            columns,
-        } = buffer;
-        sink.flush_table(key, path, signal_names, timestamps, columns)?;
+    if local_min.is_finite() {
+        sink.observe_timestamp(local_min);
+    }
+
+    for buffer in buffers.values_mut() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CoreError::cancelled("转换已取消"));
+        }
+        sink.flush_buffer(path, buffer)?;
     }
 
     let error = reader
         .take_error()
-        .map(|err| CoreError::blf_parse(format!("解析 BLF 时出错：{err}")).to_string());
+        .map(|err| CoreError::blf_parse(format_blf_parse_error(err)).to_string());
 
-    // 文件结束：done=1 ⇒ 本文件完成，`lib.rs` 借此把全局已完成文件数 +1。
     progress(Progress {
         phase: 1,
         stage: "decode".to_string(),
@@ -1122,7 +1500,6 @@ mod tests {
     use blf_asc::{BlfWriter, Message};
     use std::fs;
 
-    /// Ch1 的 DBC：VehSpd(0x123) + BattTemp(0x1A2)。
     const DBC_CH1: &str = r#"VERSION ""
 
 BO_ 291 VehSpd: 8 Vector__XXX
@@ -1134,7 +1511,6 @@ BO_ 418 BattTemp: 8 Vector__XXX
  SG_ Temp2 : 4|12@0+ (1,0) [0|0] "" Vector__XXX
 "#;
 
-    /// Ch2 的 DBC：Insulation(0x200)。
     const DBC_CH2: &str = r#"VERSION ""
 
 BO_ 512 Insulation: 8 Vector__XXX
@@ -1147,14 +1523,12 @@ BO_ 512 Insulation: 8 Vector__XXX
         path
     }
 
-    /// 只给 Ch1 绑定 DBC（用于验证未绑 DBC 的 Ch2 也会被 scan 统计）。
     fn ch1_map(dir: &Path) -> BTreeMap<u32, PathBuf> {
         let mut map = BTreeMap::new();
         map.insert(1, write_dbc(dir, "ch1.dbc", DBC_CH1));
         map
     }
 
-    /// Ch1 + Ch2 都绑定 DBC（用于验证 3 个报文都能 O(1) 命中）。
     fn both_map(dir: &Path) -> BTreeMap<u32, PathBuf> {
         let mut map = ch1_map(dir);
         map.insert(2, write_dbc(dir, "ch2.dbc", DBC_CH2));
@@ -1179,7 +1553,6 @@ BO_ 512 Insulation: 8 Vector__XXX
         writer.on_message_received(&msg).expect("写入合成帧");
     }
 
-    /// 生成 5 秒合成 BLF：Ch1 VehSpd@10ms×500、Ch1 BattTemp@100ms×50、Ch2 Insulation@1s×5。
     fn make_blf(path: &Path) {
         let mut writer = BlfWriter::create(path).expect("创建合成 BLF");
         for i in 0..500 {
@@ -1207,10 +1580,7 @@ BO_ 512 Insulation: 8 Vector__XXX
         assert!(plan.lookup(1, 0x123).is_some());
         assert!(plan.lookup(1, 0x1A2).is_some());
         assert!(plan.lookup(2, 0x200).is_some());
-
-        // 标准帧 0x123 绝不能命中扩展帧 key。
         assert!(plan.lookup(1, 0x123 | (1 << 31)).is_none());
-        // 同一 frame_id 在不同通道必须各自独立命中。
         assert!(plan.lookup(2, 0x123).is_none());
     }
 
@@ -1227,11 +1597,6 @@ BO_ 512 Insulation: 8 Vector__XXX
         assert_eq!(scanned.frame_counts.get(&(1, 0x123)).copied(), Some(500));
         assert_eq!(scanned.frame_counts.get(&(1, 0x1A2)).copied(), Some(50));
         assert_eq!(scanned.frame_counts.get(&(2, 0x200)).copied(), Some(5));
-        // 防通道号 off-by-one：0-based 还原成 1-based 后必须非 0。
-        assert_ne!(
-            scanned.frame_counts.get(&(1, 0x123)).copied().unwrap_or(0),
-            0
-        );
     }
 
     #[test]
@@ -1258,8 +1623,6 @@ BO_ 512 Insulation: 8 Vector__XXX
         let plan = DecodePlan::build(&map, &Selection::default()).expect("构建解码计划");
         let batt = plan.lookup(1, 0x1A2).expect("BattTemp 计划");
         let temp1 = batt.signals.iter().find(|s| s.name == "Temp1").expect("Temp1 信号");
-
-        // start=7 → i0=0，整字节恒等；0xF6 的 8 位补码 = -10。
         let value = temp1.decode(&[0xF6, 0x00, 0, 0, 0, 0, 0, 0]).expect("解码 Temp1");
         assert!((value - (-10.0)).abs() < 1e-9, "Temp1={value}");
     }
@@ -1267,13 +1630,12 @@ BO_ 512 Insulation: 8 Vector__XXX
     #[test]
     fn case05a_scan_counts_frames_even_without_dbc_binding() {
         let dir = tempfile::tempdir().expect("临时目录");
-        let map = ch1_map(dir.path()); // 只给 Ch1 绑 DBC
+        let map = ch1_map(dir.path());
         let plan = DecodePlan::build(&map, &Selection::default()).expect("构建解码计划");
         let blf = dir.path().join("synthetic.blf");
         make_blf(&blf);
 
         let scanned = scan_file(&blf, &plan, &|_p| {});
-        // 全部出现的 (ch,id) 都要在，未绑 DBC 的 Ch2 也不例外，否则 GUI 树里看不到它。
         assert!(scanned.frame_counts.contains_key(&(1, 0x123)));
         assert!(scanned.frame_counts.contains_key(&(1, 0x1A2)));
         assert!(scanned.frame_counts.contains_key(&(2, 0x200)));
@@ -1313,7 +1675,47 @@ BO_ 512 Insulation: 8 Vector__XXX
         });
         assert!(scanned.ok);
         let n = calls.load(Ordering::Relaxed);
-        // 555 帧若逐帧回调会有 555 次；节流后只应是极少数（至少收尾一次）。
         assert!((1..100).contains(&n), "回调次数应被节流，实际 {n}");
+    }
+
+    #[test]
+    fn case07_multiplexed_and_ieee_float_signals_decode_accurately() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let dbc_text = r#"VERSION ""
+
+BO_ 300 BmsMux: 8 Vector__XXX
+ SG_ MuxSel M : 0|8@1+ (1,0) [0|255] "" Vector__XXX
+ SG_ CellA m0 : 8|16@1+ (0.01,0) [0|655] "V" Vector__XXX
+ SG_ CellB m1 : 8|16@1+ (0.01,0) [0|655] "V" Vector__XXX
+ SG_ TempF : 32|32@1- (1,0) [0|0] "C" Vector__XXX
+
+SIG_VALTYPE_ 300 TempF : 1;
+"#;
+        let mut map = BTreeMap::new();
+        map.insert(1, write_dbc(dir.path(), "mux_float.dbc", dbc_text));
+        let plan = DecodePlan::build(&map, &Selection::default()).expect("构建复用+浮点计划");
+        let msg = plan.lookup(1, 300).expect("BmsMux");
+
+        let cell_a = msg.signals.iter().find(|s| s.name == "CellA").unwrap();
+        let cell_b = msg.signals.iter().find(|s| s.name == "CellB").unwrap();
+        let temp_f = msg.signals.iter().find(|s| s.name == "TempF").unwrap();
+        assert_eq!(temp_f.value_type, SignalValueType::IeeeFloat32);
+
+        // mux=0, payload[1..3]=350 (3.50V), payload[4..8]=25.5f32
+        let mut frame0 = [0u8; 8];
+        frame0[0] = 0;
+        frame0[1..3].copy_from_slice(&350u16.to_le_bytes());
+        frame0[4..8].copy_from_slice(&25.5f32.to_le_bytes());
+
+        assert_eq!(cell_a.decode_opt(&frame0).unwrap(), Some(3.5));
+        assert_eq!(cell_b.decode_opt(&frame0).unwrap(), None);
+        assert!((temp_f.decode_opt(&frame0).unwrap().unwrap() - 25.5).abs() < 1e-6);
+
+        // mux=1, payload[1..3]=412 (4.12V)
+        let mut frame1 = frame0;
+        frame1[0] = 1;
+        frame1[1..3].copy_from_slice(&412u16.to_le_bytes());
+        assert_eq!(cell_a.decode_opt(&frame1).unwrap(), None);
+        assert_eq!(cell_b.decode_opt(&frame1).unwrap(), Some(4.12));
     }
 }

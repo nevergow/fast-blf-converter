@@ -6408,3 +6408,333 @@ fn fixb_b1_sort_failure_keeps_original_segment_and_cleans_temps() {
     let leftovers = fixb_b1_leftovers(&key_dir);
     assert!(leftovers.is_empty(), "失败路径也必须清干净临时文件：{leftovers:?}");
 }
+
+/// 回归 P0：Excel constant_memory 必须按行优先写出，第 1..N 列数据绝不可被静默丢弃。
+#[test]
+fn regression_xlsx_row_major_preserves_all_columns() {
+    let fx = setup();
+    let (split_rep, _) = run_export_full(
+        &fx.blf,
+        &fx.dbc_map,
+        &fx.out_root,
+        "xlsx_split_check",
+        true,
+        ExportFormat::Xlsx,
+        1_000_000,
+        None,
+        false,
+    );
+    assert!(!split_rep.downgraded);
+    let split_xlsx = split_rep.tables[0].path.clone();
+    let (wide_rep, _) = run_export_full(
+        &fx.blf,
+        &fx.dbc_map,
+        &fx.out_root,
+        "xlsx_wide_check",
+        false,
+        ExportFormat::Xlsx,
+        1_000_000,
+        Some(10.0),
+        true,
+    );
+    assert!(!wide_rep.downgraded);
+    let wide_xlsx = wide_rep.tables[0].path.clone();
+
+    with_python(|py| -> PyResult<()> {
+        let code = std::ffi::CString::new(
+            r#"
+import zipfile, xml.etree.ElementTree as ET
+NS = {'s': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+
+def inspect_xlsx(path):
+    with zipfile.ZipFile(path, 'r') as zf:
+        sheets = sorted(n for n in zf.namelist() if n.startswith('xl/worksheets/sheet') and n.endswith('.xml'))
+        assert sheets, f'no sheets in {path}'
+        summary = []
+        for s in sheets:
+            root = ET.fromstring(zf.read(s))
+            rows = root.findall('.//s:sheetData/s:row', NS)
+            assert len(rows) >= 2, f'sheet {s} has <2 rows'
+            header_cells = rows[0].findall('s:c', NS)
+            data_cells = rows[1].findall('s:c', NS)
+            assert len(header_cells) >= 2, f'sheet {s} header cols={len(header_cells)}'
+            assert len(data_cells) >= 2, f'sheet {s} data row 1 missing columns 1..N (got {len(data_cells)})'
+            vals = [c.findtext('s:v', default='', namespaces=NS) for c in data_cells]
+            assert any(v != '' for v in vals[1:]), f'sheet {s} columns 1..N all empty: {vals}'
+            summary.append((s, len(rows), len(data_cells)))
+        return summary
+
+s1 = inspect_xlsx(split_path)
+s2 = inspect_xlsx(wide_path)
+assert len(s1) == 3, f'expected 3 split sheets, got {s1}'
+assert len(s2) == 1 and s2[0][2] >= 4, f'expected wide sheet with >=4 cols, got {s2}'
+"#,
+        )
+        .unwrap();
+        let locals = PyDict::new(py);
+        locals.set_item("split_path", split_xlsx.as_str())?;
+        locals.set_item("wide_path", wide_xlsx.as_str())?;
+        py.run(code.as_c_str(), Some(&locals), Some(&locals))?;
+        Ok(())
+    })
+    .expect("Excel 行优先读回断言失败");
+}
+
+/// 回归 P0：relative_ms / absolute + resample_hz + ffill_max_gap_ms 内部保持秒空间不发生 1000× 膨胀。
+#[test]
+fn regression_relative_ms_and_absolute_resample_unit_consistency() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let blf = dir.path().join("wallclock.blf");
+    let dbc = dir.path().join("wallclock.dbc");
+    std::fs::write(
+        &dbc,
+        "VERSION \"\"\n\nBO_ 256 Fast: 8 ECU\n SG_ A : 0|16@1+ (1,0) [0|65535] \"\" ECU\n\n\
+         BO_ 512 Slow: 8 ECU\n SG_ B : 0|16@1+ (1,0) [0|65535] \"\" ECU\n",
+    )
+    .expect("写 DBC");
+    // 使用有效 Unix 墙钟起点（2025-10-16 14:10:00.123 UTC，与 make_fixtures::TIME_FMT_START 一致）
+    let t_base = make_fixtures::TIME_FMT_START;
+    {
+        let mut writer = blf_asc::BlfWriter::create(&blf).expect("创建 BLF");
+        // 2 秒数据：Fast @100ms (21帧), Slow @1000ms (3帧)
+        for i in 0..=20u64 {
+            let mut data = [0u8; 8];
+            data[0..2].copy_from_slice(&((i * 10) as u16).to_le_bytes());
+            writer
+                .on_message_received(&blf_asc::Message {
+                    timestamp: t_base + i as f64 * 0.1,
+                    arbitration_id: 256u32.into(),
+                    channel: 0,
+                    dlc: 8,
+                    data: data.to_vec().into(),
+                    ..Default::default()
+                })
+                .expect("写 Fast");
+        }
+        for i in 0..=2u64 {
+            let mut data = [0u8; 8];
+            data[0..2].copy_from_slice(&((i + 1) as u16 * 100).to_le_bytes());
+            writer
+                .on_message_received(&blf_asc::Message {
+                    timestamp: t_base + i as f64,
+                    arbitration_id: 512u32.into(),
+                    channel: 0,
+                    dlc: 8,
+                    data: data.to_vec().into(),
+                    ..Default::default()
+                })
+                .expect("写 Slow");
+        }
+        writer.finish().expect("完成 BLF");
+    }
+
+    let mut dbc_map = BTreeMap::new();
+    dbc_map.insert(1, dbc);
+    let plan = DecodePlan::build(&dbc_map, &Selection::default()).expect("plan");
+
+    for (tag, tf) in [
+        ("ms", TimeFormat::RelativeMs),
+        ("abs", TimeFormat::Absolute),
+    ] {
+        let out_dir = dir.path().join(format!("out_{tag}"));
+        let tmp_dir = dir.path().join(format!("tmp_{tag}"));
+        let sink = ShardSink::new(&tmp_dir).expect("sink");
+        let timing = read_file_timing(&blf);
+        let noop = |_p: Progress| {};
+        process_file(&blf, &plan, &sink, 64 * 1024 * 1024, &noop).expect("decode");
+        let shards = sink.tables_snapshot();
+        let opts = ExportOptions {
+            split_by_message: false,
+            resample_hz: Some(10.0),
+            format: ExportFormat::Csv,
+            out_dir,
+            excel_row_limit: 1_000_000,
+            fill_policy: FillPolicy::Hold,
+            ffill_max_gap_ms: Some(250.0),
+            time_format: tf,
+            global_min: sink.global_min(),
+            file_timings: vec![timing],
+        };
+        let rep = export(&shards, &opts, &noop).expect("export");
+        assert_eq!(rep.tables.len(), 1);
+        // 2 秒 @ 10 Hz = 21 行（绝对不会因为毫秒/微秒单位错乱膨胀到 20001 行！）
+        assert_eq!(rep.tables[0].rows, 21, "time_format={tag} 重采样行数必须为 21");
+        let csv_text = std::fs::read_to_string(&rep.tables[0].path).expect("读 CSV");
+        let lines: Vec<&str> = csv_text.lines().collect();
+        assert_eq!(lines.len(), 22);
+        if tag == "ms" {
+            assert!(lines[21].starts_with("2000"), "末行应为 2000ms: {}", lines[21]);
+            let row5: Vec<&str> = lines[5].split(',').collect(); // t=400ms
+            assert_eq!(row5[2], "", "t=400ms 距 t=0ms 超过 250ms 必须留空: {:?}", row5);
+        } else {
+            assert!(
+                lines[1].starts_with("2025-10-16 14:10:00.123"),
+                "首行应为墙钟: {}",
+                lines[1]
+            );
+            assert!(
+                lines[21].starts_with("2025-10-16 14:10:02.123"),
+                "末行应为 +2s 墙钟: {}",
+                lines[21]
+            );
+        }
+    }
+}
+
+/// 回归 P0：无重采样宽表 Excel 导出超出 `excel_row_limit` 必须自动降级为 CSV，绝不截断。
+#[test]
+fn regression_unsampled_wide_xlsx_auto_downgrades() {
+    let fx = setup();
+    let (rep, _) = run_export_full(
+        &fx.blf,
+        &fx.dbc_map,
+        &fx.out_root,
+        "wide_unsampled_downgrade",
+        false,
+        ExportFormat::Xlsx,
+        10, // 远小于 multi_channel.blf 的 ~500 行
+        None,
+        false,
+    );
+    assert!(rep.downgraded, "无重采样宽表超限必须降级为 CSV");
+    assert_eq!(rep.format_used, ExportFormat::Csv);
+    assert!(rep.tables[0].rows >= 500, "降级后全部行必须保留");
+    assert!(Path::new(&rep.tables[0].path).extension().and_then(|s| s.to_str()) == Some("csv"));
+}
+
+/// 回归 P0：拆表模式在大小写不敏感文件名冲突时必须生成互不覆盖的两个独立文件。
+#[test]
+fn regression_split_case_insensitive_filename_collision() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let blf = dir.path().join("case.blf");
+    let dbc = dir.path().join("case.dbc");
+    std::fs::write(
+        &dbc,
+        "VERSION \"\"\n\nBO_ 256 Foo: 8 ECU\n SG_ S1 : 0|8@1+ (1,0) [0|255] \"\" ECU\n\n\
+         BO_ 257 foo: 8 ECU\n SG_ S2 : 0|8@1+ (1,0) [0|255] \"\" ECU\n",
+    )
+    .expect("写 DBC");
+    {
+        let mut writer = blf_asc::BlfWriter::create(&blf).expect("建 BLF");
+        writer
+            .on_message_received(&blf_asc::Message {
+                timestamp: 1.0,
+                arbitration_id: 256u32.into(),
+                channel: 0,
+                dlc: 8,
+                data: vec![11u8; 8].into(),
+                ..Default::default()
+            })
+            .expect("写 Foo");
+        writer
+            .on_message_received(&blf_asc::Message {
+                timestamp: 1.1,
+                arbitration_id: 257u32.into(),
+                channel: 0,
+                dlc: 8,
+                data: vec![22u8; 8].into(),
+                ..Default::default()
+            })
+            .expect("写 foo");
+        writer.finish().expect("完成");
+    }
+    let mut dbc_map = BTreeMap::new();
+    dbc_map.insert(1, dbc);
+    let (rep, _) = run_export_full(
+        &blf,
+        &dbc_map,
+        dir.path(),
+        "case_out",
+        true,
+        ExportFormat::Csv,
+        1_000_000,
+        None,
+        false,
+    );
+    assert_eq!(rep.tables.len(), 2);
+    let p0 = Path::new(&rep.tables[0].path)
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let p1 = Path::new(&rep.tables[1].path)
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    assert_ne!(p0, p1, "大小写冲突的拆表文件名必须互异：{p0} vs {p1}");
+    assert!(Path::new(&rep.tables[0].path).is_file() && Path::new(&rep.tables[1].path).is_file());
+}
+
+/// 回归 P0：同报文多信号在 PlotSession 金字塔命中路径下互不覆盖各自包络。
+#[test]
+fn regression_plot_session_same_message_multi_signal_pyramid() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let blf = dir.path().join("multi_sig.blf");
+    let dbc = dir.path().join("multi_sig.dbc");
+    std::fs::write(
+        &dbc,
+        "VERSION \"\"\n\nBO_ 512 MultiSig: 8 ECU\n\
+         SG_ Ramp : 0|16@1+ (1,0) [0|65535] \"\" ECU\n\
+         SG_ ConstVal : 16|16@1+ (1,0) [0|65535] \"\" ECU\n",
+    )
+    .expect("写 DBC");
+    {
+        let mut writer = blf_asc::BlfWriter::create(&blf).expect("建 BLF");
+        for i in 0..16_384u32 {
+            let mut data = [0u8; 8];
+            data[0..2].copy_from_slice(&(i as u16).to_le_bytes());
+            data[2..4].copy_from_slice(&4242u16.to_le_bytes());
+            writer
+                .on_message_received(&blf_asc::Message {
+                    timestamp: i as f64 * 0.001,
+                    arbitration_id: 512u32.into(),
+                    channel: 0,
+                    dlc: 8,
+                    data: data.to_vec().into(),
+                    ..Default::default()
+                })
+                .expect("写帧");
+        }
+        writer.finish().expect("完成");
+    }
+    let cache_dir = dir.path().join("cache");
+    with_python(|py| -> PyResult<()> {
+        let config = step17_config_multi(
+            py,
+            &blf,
+            &dbc,
+            &[("MultiSig", "Ramp"), ("MultiSig", "ConstVal")],
+            &cache_dir,
+            200,
+            "relative_s",
+        )?;
+        let session = fast_blf_core::open_plot_session(py, &config, None)?;
+        let keys_py = PyList::new(py, ["ch1/MultiSig/Ramp", "ch1/MultiSig/ConstVal"])?;
+        session.add_signals(py, keys_py.as_any())?;
+        let view = session.view(py, 0.0, 16.384, 200)?;
+        let series_list: Bound<'_, PyList> = view.get_item("series")?.unwrap().cast_into()?;
+        assert_eq!(series_list.len(), 2);
+        let mut by_key: HashMap<String, (Vec<Option<f64>>, Vec<Option<f64>>)> = HashMap::new();
+        for item in series_list.iter() {
+            let d: Bound<'_, PyDict> = item.cast_into()?;
+            let key: String = d.get_item("key")?.unwrap().extract()?;
+            let mins: Vec<Option<f64>> = d.get_item("min")?.unwrap().extract()?;
+            let maxs: Vec<Option<f64>> = d.get_item("max")?.unwrap().extract()?;
+            by_key.insert(key, (mins, maxs));
+        }
+        let (ramp_min, ramp_max) = &by_key["ch1/MultiSig/Ramp"];
+        let (const_min, const_max) = &by_key["ch1/MultiSig/ConstVal"];
+        let r_lo = ramp_min.iter().flatten().copied().fold(f64::INFINITY, f64::min);
+        let r_hi = ramp_max.iter().flatten().copied().fold(f64::NEG_INFINITY, f64::max);
+        let c_lo = const_min.iter().flatten().copied().fold(f64::INFINITY, f64::min);
+        let c_hi = const_max.iter().flatten().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert_eq!(r_lo, 0.0, "Ramp 最小值应为 0");
+        assert_eq!(r_hi, 16383.0, "Ramp 最大值应为 16383");
+        assert_eq!(c_lo, 4242.0, "ConstVal 最小值应为 4242（不能被 Ramp 覆盖）");
+        assert_eq!(c_hi, 4242.0, "ConstVal 最大值应为 4242（不能被 Ramp 覆盖）");
+        session.close();
+        Ok(())
+    })
+    .expect("PlotSession 同报文多信号金字塔回归断言失败");
+}

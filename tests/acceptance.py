@@ -47,8 +47,11 @@ def count_csv_rows(path: Path) -> tuple[int, bool]:
     return len(body), not has_empty
 
 
-def xlsx_sheets(path: Path) -> tuple[list[str], list[int]]:
-    """从 xlsx（zip）里读出 Sheet 名与各自的行数（数据行）。"""
+def xlsx_sheets(path: Path) -> tuple[list[str], list[int], bool]:
+    """从 xlsx（zip）里读出 Sheet 名、各自的行数，并校验第 1..N 列数据非空。"""
+    import xml.etree.ElementTree as ET
+
+    ns = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
     with zipfile.ZipFile(path) as zf:
         wb = zf.read("xl/workbook.xml").decode("utf-8", "replace")
         names: list[str] = []
@@ -56,11 +59,23 @@ def xlsx_sheets(path: Path) -> tuple[list[str], list[int]]:
         for m in re.finditer(r"<sheet[^>]*name=\"([^\"]+)\"", wb):
             names.append(m.group(1))
         counts: list[int] = []
+        all_cols_ok = True
         for i in sorted(zf.namelist()):
             if i.startswith("xl/worksheets/sheet") and i.endswith(".xml"):
-                xml = zf.read(i).decode("utf-8", "replace")
-                counts.append(xml.count("<row "))
-    return names, counts
+                root = ET.fromstring(zf.read(i))
+                rows = root.findall(".//s:sheetData/s:row", ns)
+                counts.append(len(rows))
+                if len(rows) < 2:
+                    all_cols_ok = False
+                    continue
+                data_cells = rows[1].findall("s:c", ns)
+                if len(data_cells) < 2:
+                    all_cols_ok = False
+                    continue
+                vals = [c.findtext("s:v", default="", namespaces=ns) for c in data_cells]
+                if not any(v != "" for v in vals[1:]):
+                    all_cols_ok = False
+    return names, counts, all_cols_ok
 
 
 def main() -> int:
@@ -170,11 +185,12 @@ def main() -> int:
           f"downgraded={rep_x.get('downgraded')} paths={xlsx_paths}")
     if len(xlsx_paths) == 1:
         xp = Path(next(iter(xlsx_paths)))
-        names, counts = xlsx_sheets(xp)
+        names, counts, cols_ok = xlsx_sheets(xp)
         check("A4 Excel：三个 Sheet 且名字 ≤31 字符",
               len(names) == 3 and all(len(n) <= 31 for n in names), f"sheets={names}")
         check("A4 Excel：Sheet 行数（含表头行 +1）",
               sorted(counts) == sorted(v + 1 for v in EXPECT_ROWS.values()), f"counts={counts}")
+        check("A4 Excel：所有 Sheet 第 1..N 列数据非空（行优先写出）", cols_ok)
 
     # ---------------- 宽表 + 重采样 ----------------
     wide_dir = out_root / "wide_raw"

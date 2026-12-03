@@ -474,8 +474,11 @@ fn decode_and_bucket(
             }
         };
         let mut file_decode_errors: u64 = 0;
+        let mut values: Vec<Option<f64>> = Vec::with_capacity(32);
         for msg in reader.by_ref() {
-            // 通道 0-based → 1-based，与 decoder 全模块一致。
+            if msg.is_error_frame || msg.is_remote_frame || !msg.timestamp.is_finite() {
+                continue;
+            }
             let channel = msg.channel as u32 + 1;
             let frame_id = normalize_frame_id(&msg);
             let Some(message_plan) = plan.lookup(channel, frame_id) else {
@@ -485,26 +488,34 @@ fn decode_and_bucket(
                 continue;
             };
 
-            // 先整帧解出临时 Vec，只有全部信号成功才入桶（与 process_file 的"行一致"口径一致）。
-            let mut values: Vec<f64> = Vec::with_capacity(message_plan.signals.len());
-            let mut failed_decode = false;
+            let payload_len = (msg.dlc as usize).min(msg.data.len());
+            let payload = &msg.data[..payload_len];
+            values.clear();
+            let mut any_decoded = false;
+            let mut any_error = false;
             for signal in &message_plan.signals {
-                match signal.decode(msg.data.as_slice()) {
-                    Ok(value) => values.push(value),
+                match signal.decode_opt(payload) {
+                    Ok(Some(value)) => {
+                        values.push(Some(value));
+                        any_decoded = true;
+                    }
+                    Ok(None) => values.push(None),
                     Err(_) => {
-                        failed_decode = true;
-                        break;
+                        values.push(None);
+                        any_error = true;
                     }
                 }
             }
-            if failed_decode {
+            if any_error {
                 file_decode_errors += 1;
-                continue;
+                if !any_decoded {
+                    continue;
+                }
             }
 
             let t = to_plot_seconds(msg.timestamp, raw_min, format);
             for (i, &slot_idx) in indices.iter().enumerate() {
-                if let Some(value) = values.get(i) {
+                if let Some(Some(value)) = values.get(i) {
                     accs[slot_idx].push(t, *value);
                 }
             }
@@ -514,7 +525,7 @@ fn decode_and_bucket(
             errors.push(SeriesFileError {
                 file: path.to_string_lossy().to_string(),
                 code: BLF_PARSE.to_string(),
-                message: format!("解析 BLF 时出错：{err}"),
+                message: crate::decoder::format_blf_parse_error(err),
             });
         }
         if file_decode_errors > 0 {
