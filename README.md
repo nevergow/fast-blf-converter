@@ -281,7 +281,9 @@ build_windows_portable.bat
 ## 变更历史
 
 <details>
-<summary><b>main 最新增强（未打 tag）</b> —— 核心协议与性能深度升级、方案 A 多尺寸图标、双主题工作台、A/B 游标与报告交互重构</summary>
+<summary><b>v0.5.0</b> —— 核心协议与性能深度升级、方案 A 多尺寸图标、双主题工作台、A/B 游标与低频曲线修复</summary>
+
+> 完整发布说明见 [`docs/releases/v0.5.0.md`](docs/releases/v0.5.0.md)。
 
 - **Rust 核心正确性与协议扩展**：
   - 新增 IEEE 754 32/64 位浮点信号（`SIG_VALTYPE_`）与标准复用信号（`M`/`mN`）解码；
