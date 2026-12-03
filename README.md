@@ -31,6 +31,30 @@
 
 它可将 CANoe / CANalyzer 录制的数百 MB 至数 GB `.blf` 分片按多通道 `.dbc` 极速解码，一键导出为 **CSV / Parquet / Excel**，并内置**毫秒级帧缓存曲线预览**与**单文件离线 HTML 报告**。Windows 绿色版**免安装、无需管理员权限、不写注册表、完全离线运行**，解压即可在企业内网与测试台架电脑上使用。
 
+## 界面预览
+
+> 截图自动随当前 GitHub 浅色 / 深色主题切换；软件内支持工具栏一键切换浅色与深色模式。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshot-main-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/screenshot-main-light.png">
+    <img src="docs/assets/screenshot-main-light.png" alt="Fast BLF Converter 主工作台界面" width="100%">
+  </picture>
+  <br>
+  <sub><b>主工作台</b>：左侧批量 BLF 分片队列 · 右侧多通道 DBC 三级信号树与实时搜索 · 底部拆分/重采样/多格式导出控制条</sub>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshot-plot-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/screenshot-plot-light.png">
+    <img src="docs/assets/screenshot-plot-light.png" alt="Fast BLF Converter 示波器曲线预览界面" width="100%">
+  </picture>
+  <br>
+  <sub><b>示波器级曲线预览</b>：帧缓存毫秒级缩放 · 车道吸顶时间轴 · A/B 双游标实时测量 Δt / 频率 / Δy · 一键导出 PNG 与窗口 CSV</sub>
+</p>
+
 ## 为什么选择 Fast BLF Converter
 
 | 工程现场痛点 | Fast BLF Converter 的解法 |
@@ -193,7 +217,7 @@ python3 scripts/make_icons.py --preview   # 生成全部图标 + README 横幅 +
 |---|---|
 | Rust 单元 + 集成测试 (`cargo test -p fast_blf_core`) | **172 / 172 全绿**（72 单元 + 96 E2E/回归 + 4 宽表预算护栏；另 4 项重型基准默认 ignored） |
 | 端到端验收 (`tests/acceptance.py`) | **56 / 56 通过**（覆盖三格式导出、Excel 行优先逐格回读、百万行降级、坏 DBC 隔离、4 种时间口径与宽表同名消歧） |
-| 报告与 GUI 回归 (`pytest`) | **10 / 10 通过，0 warnings**（`tests/test_report_html.py` + `tests/test_gui_regressions.py`） |
+| 报告与 GUI 回归 (`pytest`) | **11 / 11 通过，0 warnings**（`tests/test_report_html.py` + `tests/test_gui_regressions.py`） |
 | GUI 离屏无人值守自检 | **8 项全过**：`--selftest` / `--selftest-deep` / `--selftest-config` / `--selftest-fill` / `--selftest-parse` / `--selftest-progress` / `--selftest-progress-monotonic` / `--selftest-plot` |
 | 预览渲染与车道虚拟滚动 | 单帧 8 信号 **2.44 ms**；**96 车道视口仅 2.17 ms**；切换时间口径 p95 **0.023 ms** |
 | 位序与协议正确性 | Intel/Motorola 与 `cantools` **1,440 组随机对拍 0 不一致**；CAN FD 64B / IEEE 754 浮点 / 复用信号均含专项单测 |

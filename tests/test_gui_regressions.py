@@ -286,3 +286,66 @@ def test_plot_canvas_unix_s_edge_cases_and_mode_restore(qapp) -> None:
     finally:
         win.close()
     assert sess.closed is True
+
+
+def test_plot_canvas_sparse_buckets_connect_lines(qapp) -> None:
+    """低频信号或放大视口产生间隔 NaN 空像素桶时，line 与 step 模式都必须连线可见。"""
+    nan = float("nan")
+
+    class SparseSession:
+        def view(self, t0: float, t1: float, width: int) -> dict:
+            return {
+                "t": [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
+                "series": [
+                    {
+                        "key": "ch2/BMS/PackCurrent",
+                        "min": [10.0, nan, nan, nan, 50.0, nan, nan, nan, 25.0],
+                        "max": [10.0, nan, nan, nan, 50.0, nan, nan, nan, 25.0],
+                        "mean": [10.0, nan, nan, nan, 50.0, nan, nan, nan, 25.0],
+                    }
+                ],
+            }
+
+        def set_time_format(self, fmt: str) -> None:
+            pass
+
+        def remove_signals(self, keys: list[str]) -> None:
+            pass
+
+        def prefetch_status(self) -> dict:
+            return {"busy": False, "done": 0, "total": 0}
+
+        def close(self) -> None:
+            pass
+
+    info = {
+        "t_min": 0.0,
+        "t_max": 0.8,
+        "t_min_str": "",
+        "t_max_str": "",
+        "signals": [
+            {"key": "ch2/BMS/PackCurrent", "channel": 2, "message": "BMS",
+             "signal": "PackCurrent", "unit": "A", "cached": True},
+        ],
+    }
+    stats = [{"key": "ch2/BMS/PackCurrent", "count": 3, "vmin": 10.0, "vmax": 50.0, "pending": False}]
+    win = plot_view.PreviewWindow(
+        SparseSession(),
+        info=info,
+        stats=stats,
+        initial_keys=["ch2/BMS/PackCurrent"],
+        time_format="relative_s",
+    )
+    try:
+        win.resize(800, 420)
+        win.show()
+        qapp.processEvents()
+        for style_name in ("line", "step"):
+            win.canvas.set_series_line_style("ch2/BMS/PackCurrent", style_name)
+            entry = win.canvas._ensure_geometry("ch2/BMS/PackCurrent")
+            assert entry is not None
+            assert entry["path"].boundingRect().width() > 100.0
+            assert entry["path"].boundingRect().height() > 10.0
+            assert entry["single_pt"] is None
+    finally:
+        win.close()

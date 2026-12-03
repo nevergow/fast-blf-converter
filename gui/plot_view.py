@@ -1838,7 +1838,8 @@ class PlotCanvas(QWidget):
             t = float(times[index])
             vmin, vmax, vmean = mins[index], maxs[index], means[index]
             if not (_finite(vmin) and _finite(vmax)):
-                previous = None
+                # 空像素桶（该时间片内没有 CAN 帧到达）不是断线；保留 previous，
+                # 避免 50ms/100ms/1000ms 低频信号或放大视口时相邻采样点无法连线而整条消失。
                 continue
             x = x0 + (t - t0) / span * width
             ymin = bottom - (float(vmin) - lo) * scale
