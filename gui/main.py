@@ -1139,6 +1139,8 @@ class MainWindow(QMainWindow):
         #: v3 工作区 / 动效 / 双向同步状态。
         self._workspace_mode: str = theme_tokens.load_last_workspace()
         self._preview_sidebar_open: bool = True
+        self._plot_maximized: bool = False
+        self._pre_max_state: tuple[bool, str | None] = (True, None)
         self._blf_accordion_open: bool = False
         self._magic_overlay: ui_kit.MagicMoveOverlay | None = None
         self._theme_wipe_overlay: ui_kit.ThemeWipeOverlay | None = None
@@ -2280,8 +2282,42 @@ class MainWindow(QMainWindow):
     def _toggle_preview_sidebar(self) -> None:
         self._set_preview_sidebar_open(not self._preview_sidebar_open, animate=True)
 
+    def _toggle_plot_maximize(self, maximize: bool | None = None) -> None:
+        """预览模式一键最大化 / 还原曲线画布（同步收起或恢复左信号栏与右侧抽屉）。"""
+        target = (not self._plot_maximized) if maximize is None else bool(maximize)
+        if target == self._plot_maximized:
+            self.preview_workspace.set_maximized(self._plot_maximized)
+            return
+        if target:
+            drawer = self.preview_workspace.drawer
+            saved_page = drawer.active_page() if drawer.is_open() else None
+            self._pre_max_state = (self._preview_sidebar_open, saved_page)
+            self._plot_maximized = True
+            self.preview_workspace.set_maximized(True)
+            if self._preview_sidebar_open:
+                self._set_preview_sidebar_open(False, animate=True)
+            if drawer.is_open():
+                drawer.close_drawer(animate=True)
+        else:
+            self._plot_maximized = False
+            self.preview_workspace.set_maximized(False)
+            prev_sidebar, prev_page = self._pre_max_state
+            if not prev_sidebar and prev_page is None:
+                prev_sidebar = True
+            self._set_preview_sidebar_open(prev_sidebar, animate=True)
+            if prev_page:
+                self.preview_workspace.drawer.open_page(prev_page, animate=True)
+
+    def _on_preview_drawer_visibility_sync(self, visible: bool) -> None:
+        if visible and self._plot_maximized:
+            self._plot_maximized = False
+            self.preview_workspace.set_maximized(False)
+
     def _set_preview_sidebar_open(self, is_open: bool, *, animate: bool = True) -> None:
         self._preview_sidebar_open = bool(is_open)
+        if self._preview_sidebar_open and self._plot_maximized:
+            self._plot_maximized = False
+            self.preview_workspace.set_maximized(False)
         self.preview_workspace.set_sidebar_open(self._preview_sidebar_open)
         target_w = self._PREVIEW_SIDEBAR_WIDTH if self._preview_sidebar_open else 0
         dur = theme_tokens.effective_duration(theme_tokens.MOTION.base_ms) if animate else 0
@@ -2501,6 +2537,8 @@ class MainWindow(QMainWindow):
         self.preview_btn_only_checked.toggled.connect(self._on_preview_only_checked_toggled)
 
         self.preview_workspace.sidebar_toggle_requested.connect(self._toggle_preview_sidebar)
+        self.preview_workspace.maximize_toggle_requested.connect(self._toggle_plot_maximize)
+        self.preview_workspace.drawer.visibility_changed.connect(self._on_preview_drawer_visibility_sync)
         self.preview_workspace.export_html_requested.connect(self.start_export_html)
         self.preview_workspace.refresh_requested.connect(self.start_plot_preview)
         self.preview_workspace.plot_state_changed.connect(self._sync_plot_state_to_tree)

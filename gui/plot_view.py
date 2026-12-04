@@ -2543,6 +2543,16 @@ class PlotCanvas(QWidget):
         font = _scaled_font(self.font(), -2.0, weight=QFont.Weight.DemiBold)
         painter.save()
         painter.setFont(font)
+        # 当 A/B 双游标同时就位时，在区间内叠一层极轻的半透明高亮带
+        if self._cursor_a is not None and self._cursor_b is not None:
+            xa = rect.left() + (self._cursor_a - self._view[0]) / span * rect.width()
+            xb = rect.left() + (self._cursor_b - self._view[0]) / span * rect.width()
+            x_lo = max(rect.left(), min(xa, xb))
+            x_hi = min(rect.right(), max(xa, xb))
+            if x_hi > x_lo:
+                band = QColor(pal.accent)
+                band.setAlpha(18 if pal.mode == theme_tokens.DARK_MODE else 14)
+                painter.fillRect(QRectF(x_lo, rect.top(), x_hi - x_lo, rect.height()), band)
         for tag, t_val, col_hex in (("A", self._cursor_a, pal.accent),
                                     ("B", self._cursor_b, pal.warning)):
             if t_val is None:
@@ -2551,8 +2561,8 @@ class PlotCanvas(QWidget):
             if not (rect.left() - 1 <= x <= rect.right() + 1):
                 continue
             c = QColor(col_hex)
-            pen = QPen(c, 1.4)
-            pen.setStyle(Qt.PenStyle.DashDotLine)
+            pen = QPen(c, 1.5)
+            pen.setStyle(Qt.PenStyle.SolidLine)
             painter.setPen(pen)
             painter.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
             badge = QRectF(x - 9.0, rect.top() + 2.0, 18.0, 16.0)
@@ -5393,6 +5403,7 @@ class PreviewWorkspace(QWidget):
     """可嵌入 MainWindow 的波形预览工作区（Tier-2 局部工具栏 + 零底栏 + 右侧滑出抽屉）。"""
 
     sidebar_toggle_requested = Signal()
+    maximize_toggle_requested = Signal(bool)
     export_html_requested = Signal()
     refresh_requested = Signal()
     plot_state_changed = Signal(set, dict)
@@ -5439,6 +5450,7 @@ class PreviewWorkspace(QWidget):
         self._minimap_user_pref: bool | None = None  # None=缩放时自动显示，True/False=用户强制
         self._overview_populated = False
         self._drawer_guard = False
+        self._maximized: bool = False
         self._layout_animating: bool = False
         self._drawer_animating: bool = False
 
@@ -5578,6 +5590,19 @@ class PreviewWorkspace(QWidget):
         self.btn_export.setMenu(self._export_menu)
         self.btn_export.setFixedHeight(28)
         bar.addWidget(self.btn_export)
+
+        bar.addWidget(self._make_vsep(self.local_bar))
+
+        self.btn_maximize = QToolButton(self.local_bar)
+        self.btn_maximize.setObjectName("plotToolBtn")
+        self.btn_maximize.setCheckable(True)
+        self.btn_maximize.setChecked(False)
+        self.btn_maximize.setFixedSize(28, 28)
+        self.btn_maximize.setToolTip("最大化曲线画布：一键收起 / 还原两侧栏（快捷键 M）")
+        self.btn_maximize.clicked.connect(
+            lambda checked=False: self.maximize_toggle_requested.emit(bool(checked))
+        )
+        bar.addWidget(self.btn_maximize)
 
         outer.addWidget(self.local_bar, 0)
 
@@ -5739,6 +5764,7 @@ class PreviewWorkspace(QWidget):
         bindings = [
             ("R", self.canvas.fit_all),
             ("F", self.canvas.fit_all),
+            ("M", lambda: self.maximize_toggle_requested.emit(not self._maximized)),
             ("Escape", self._on_escape_pressed),
             ("Left", lambda: self.canvas.pan_pixels(
                 max(40.0, self.canvas.width() * 0.18), fetch=True, coarse=False)),
@@ -5799,7 +5825,7 @@ class PreviewWorkspace(QWidget):
         self._sync_drawer_buttons()
 
     def _on_drawer_visibility_changed(self, visible: bool) -> None:
-        if not visible and self.canvas._ab_enabled:  # noqa: SLF001
+        if not visible and self.canvas._ab_enabled and not self._maximized:  # noqa: SLF001
             self.canvas.set_ab_mode(False)
         self._on_drawer_width_changed(0)
         self._sync_drawer_buttons()
@@ -5812,7 +5838,7 @@ class PreviewWorkspace(QWidget):
         self._sync_drawer_buttons()
 
     def _on_drawer_closed(self) -> None:
-        if self.canvas._ab_enabled:  # noqa: SLF001
+        if self.canvas._ab_enabled and not self._maximized:  # noqa: SLF001
             self.canvas.set_ab_mode(False)
         self._on_drawer_width_changed(0)
         self._sync_drawer_buttons()
@@ -6235,6 +6261,22 @@ class PreviewWorkspace(QWidget):
         finally:
             self.btn_sidebar.blockSignals(False)
 
+    def set_maximized(self, maximized: bool) -> None:
+        """同步工具栏「最大化 / 还原画布」按钮状态与图标。"""
+        self._maximized = bool(maximized)
+        self.btn_maximize.blockSignals(True)
+        try:
+            self.btn_maximize.setChecked(self._maximized)
+        finally:
+            self.btn_maximize.blockSignals(False)
+        self.btn_maximize.setIcon(
+            ui_icons.icon("minimize" if self._maximized else "maximize", size=14)
+        )
+        self.btn_maximize.setToolTip(
+            "还原两侧面板（快捷键 M）" if self._maximized
+            else "最大化曲线画布：一键收起 / 还原两侧栏（快捷键 M）"
+        )
+
     # --------------------------------------------------- 模式 / 时间口径 ----
     def _sync_mode_buttons(self) -> None:
         current = self.canvas.mode
@@ -6620,6 +6662,9 @@ class PreviewWorkspace(QWidget):
         self.btn_ab.setIcon(ui_icons.icon("ruler", size=13))
         self.btn_style.setIcon(ui_icons.icon("sliders-h", size=13))
         self.btn_export.setIcon(ui_icons.icon("download", size=13))
+        self.btn_maximize.setIcon(
+            ui_icons.icon("minimize" if self._maximized else "maximize", size=14)
+        )
         self._act_png.setIcon(ui_icons.icon("image", size=13))
         self._act_csv.setIcon(ui_icons.icon("table", size=13))
         self._act_html.setIcon(ui_icons.icon("file-chart", size=13))

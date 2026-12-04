@@ -563,6 +563,36 @@ def _draw_glyph(painter: QPainter, name: str, color: QColor, size: float) -> Non
         p.closeSubpath()
         painter.drawPath(p)
 
+    elif name == "maximize":
+        # 对角向外展开箭头（最大化画布）
+        p1 = QPainterPath()
+        p1.moveTo(14.5, 4.5)
+        p1.lineTo(19.5, 4.5)
+        p1.lineTo(19.5, 9.5)
+        painter.drawPath(p1)
+        painter.drawLine(QPointF(19.2, 4.8), QPointF(13.8, 10.2))
+        p2 = QPainterPath()
+        p2.moveTo(9.5, 19.5)
+        p2.lineTo(4.5, 19.5)
+        p2.lineTo(4.5, 14.5)
+        painter.drawPath(p2)
+        painter.drawLine(QPointF(4.8, 19.2), QPointF(10.2, 13.8))
+
+    elif name == "minimize":
+        # 对角向内收拢箭头（还原两侧栏）
+        p1 = QPainterPath()
+        p1.moveTo(19.0, 10.0)
+        p1.lineTo(14.0, 10.0)
+        p1.lineTo(14.0, 5.0)
+        painter.drawPath(p1)
+        painter.drawLine(QPointF(14.3, 9.7), QPointF(19.5, 4.5))
+        p2 = QPainterPath()
+        p2.moveTo(5.0, 14.0)
+        p2.lineTo(10.0, 14.0)
+        p2.lineTo(10.0, 19.0)
+        painter.drawPath(p2)
+        painter.drawLine(QPointF(9.7, 14.3), QPointF(4.5, 19.5))
+
     elif name in ("gear", "settings"):
         painter.drawEllipse(QPointF(12, 12), 2.8, 2.8)
         painter.drawEllipse(QPointF(12, 12), 6.0, 6.0)

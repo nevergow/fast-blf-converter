@@ -473,3 +473,58 @@ def test_v3_preview_workspace_cursor_rebuild_and_style_theme(qapp) -> None:
         ws.shutdown()
         ws.close()
 
+
+def test_v3_plot_maximize_collapses_both_sides_and_preserves_ab_cursors(
+    qapp, tmp_path: Path, monkeypatch
+) -> None:
+    """预览模式一键最大化同时收起左右侧栏且保留 A/B 游标，再按恢复原面板。"""
+    from gui import icons as ui_icons
+
+    assert not ui_icons.icon("maximize", size=14).isNull()
+    assert not ui_icons.icon("minimize", size=14).isNull()
+    theme_tokens.set_reduce_motion(True)
+    win = _make_window(tmp_path, monkeypatch)
+    try:
+        win.resize(1200, 760)
+        ts = [0.0, 1.0, 2.0]
+        win.preview_workspace.set_static_data({
+            "t_min": 0.0, "t_max": 2.0, "t_min_str": "", "t_max_str": "",
+            "series": [
+                {"channel": 1, "message": "M", "signal": "Spd", "unit": "km/h",
+                 "t": ts, "min": [0.0, 50.0, 80.0], "max": [0.0, 50.0, 80.0], "mean": [0.0, 50.0, 80.0]},
+            ],
+        })
+        win.switch_workspace("preview", animate=False)
+        win.preview_workspace.canvas.set_ab_mode(True)
+        win.preview_workspace.canvas._cursor_a = 0.5
+        win.preview_workspace.canvas._cursor_b = 1.5
+        win.preview_workspace.drawer.open_page("cursor", animate=False)
+        win.show()
+        qapp.processEvents()
+
+        # 最大化：左右两侧栏全部收起，但 A/B 游标线保持开启与原位置
+        win._toggle_plot_maximize(True)
+        qapp.processEvents()
+        assert win._plot_maximized is True
+        assert win._preview_sidebar_open is False
+        assert not win.preview_workspace.drawer.is_open()
+        assert win.preview_workspace.canvas._ab_enabled is True
+        assert win.preview_workspace.canvas._cursor_a == 0.5
+        assert win.preview_workspace.canvas._cursor_b == 1.5
+
+        # 还原：恢复左侧信号栏与右侧游标读数抽屉
+        win._toggle_plot_maximize(False)
+        qapp.processEvents()
+        assert win._plot_maximized is False
+        assert win._preview_sidebar_open is True
+        assert win.preview_workspace.drawer.is_open()
+        assert win.preview_workspace.drawer.active_page() == "cursor"
+
+        # 最大化后若手动展开左栏，应自动退出最大化态
+        win._toggle_plot_maximize(True)
+        win._set_preview_sidebar_open(True, animate=False)
+        assert win._plot_maximized is False
+        assert win.preview_workspace.btn_maximize.isChecked() is False
+    finally:
+        win.close()
+
