@@ -5698,6 +5698,18 @@ class MainWindow(QMainWindow):
         if self._theme_wipe_overlay is not None:
             self._theme_wipe_overlay.cancel()
             self._theme_wipe_overlay = None
+        if hasattr(self, "toast") and self.toast is not None:
+            try:
+                self.toast.dismiss(animate=False)
+            except RuntimeError:
+                pass
+        for drawer_attr in ("convert_drawer", "settings_drawer"):
+            drawer = getattr(self, drawer_attr, None)
+            if drawer is not None:
+                try:
+                    drawer.close_drawer(animate=False)
+                except RuntimeError:
+                    pass
         self._save_window_prefs()
         workers = (self.convert_worker, self.scan_worker, self.plot_worker)
         self.convert_worker = self.scan_worker = self.plot_worker = None
@@ -6693,7 +6705,9 @@ def _destroy_widget(widget) -> None:
         widget.deleteLater()
         app = QApplication.instance()
         if app is not None:
-            app.processEvents()
+            for _ in range(2):
+                app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                app.processEvents()
     except RuntimeError:
         pass
 
@@ -7080,17 +7094,20 @@ def run_selftest_plot_perf() -> int:
 def _destroy_window(window: QMainWindow) -> None:
     """显式销毁主窗口。
 
-    PySide6 在解释器退出时可能以错误顺序释放 QObject（macOS/offscreen 下表现为
-    ``QObject: shared QObject was deleted directly`` 警告 + 偶发段错误）。先
-    ``close`` 再 ``deleteLater`` + ``processEvents`` 让 C++ 侧按父子顺序回收，
-    自检与正常退出都能稳定拿到退出码 0。
+    PySide6 在解释器退出时可能以错误顺序释放 QObject（Windows 打包态表现为
+    ``0xC0000409`` / ``-1073740791``，macOS 下表现为 ``shared QObject`` 警告）。
+    在未进入 ``app.exec()``（loop level 0）的自检里，单纯 ``processEvents()``
+    不会派发 ``QEvent.Type.DeferredDelete``，因此必须显式调用
+    ``sendPostedEvents(None, DeferredDelete)`` 确保窗口与已结束的 worker 完整析构。
     """
     try:
         window.close()
         window.deleteLater()
         app = QApplication.instance()
         if app is not None:
-            app.processEvents()
+            for _ in range(2):
+                app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                app.processEvents()
     except RuntimeError:  # 底层 C++ 对象已被销毁
         pass
 
@@ -7186,7 +7203,13 @@ def _configure_stdio_utf8() -> None:
                 pass
 
 
+#: 保持 QApplication 引用存活直至 ``main()`` 调用 ``os._exit``，防止 ``_main_impl``
+#: 返回时在 Windows 冻结态提前触发 ``~QApplication()`` 引发 ``0xC0000409``。
+_APP_KEEPALIVE: QApplication | None = None
+
+
 def _main_impl(argv: list[str] | None = None) -> int:
+    global _APP_KEEPALIVE
     _configure_stdio_utf8()
     _set_windows_app_user_model_id()
     # Step 22：第一步就把日志落盘（早于 QApplication）：窗口化 exe 下 stderr 为 None，
@@ -7210,6 +7233,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
     # QApplication.instance() 的静态返回类型是 QCoreApplication|QApplication，收窄一次，
     # 后面 setWindowIcon / setStyleSheet 这类 QApplication 专有 API 的类型检查才干净。
     assert isinstance(app, QApplication), "QApplication 构造失败"
+    _APP_KEEPALIVE = app
     app.setApplicationName("Fast BLF Converter")
     app.setApplicationDisplayName("Fast BLF Converter")
     app.setStyle("Fusion")
