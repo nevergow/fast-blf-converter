@@ -25,6 +25,23 @@ LIGHT_MODE = "light"
 VALID_MODES = (DARK_MODE, LIGHT_MODE)
 DEFAULT_MODE = LIGHT_MODE
 
+VALID_WORKSPACES = ("preview", "convert")
+DEFAULT_WORKSPACE = "preview"
+
+
+@dataclass(frozen=True)
+class MotionTokens:
+    """统一动效时长令牌（毫秒）。"""
+
+    instant_ms: int = 80
+    fast_ms: int = 150
+    base_ms: int = 220
+    magic_move_ms: int = 240
+    slow_ms: int = 360
+
+
+MOTION = MotionTokens()
+
 
 @dataclass(frozen=True)
 class ThemePalette:
@@ -280,3 +297,77 @@ def save_mode(mode: str) -> None:
     if mode not in VALID_MODES:
         return
     save_ui_prefs({"theme": mode})
+
+
+# ----------------------------------------------------------- 动效与工作区偏好 --
+_REDUCE_MOTION_CACHE: bool | None = None
+
+
+def _env_reduce_motion() -> bool | None:
+    raw = os.environ.get("FBLF_REDUCE_MOTION")
+    if raw is None:
+        return None
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def load_reduce_motion() -> bool:
+    """读取减弱动画偏好（优先环境变量 ``FBLF_REDUCE_MOTION``，其次 ``ui_prefs.v1``），并刷新内存缓存。"""
+    global _REDUCE_MOTION_CACHE
+    env_val = _env_reduce_motion()
+    if env_val is not None:
+        _REDUCE_MOTION_CACHE = env_val
+        return env_val
+    data = load_ui_prefs()
+    enabled = bool(data.get("reduce_motion", False))
+    _REDUCE_MOTION_CACHE = enabled
+    return enabled
+
+
+def get_reduce_motion() -> bool:
+    """快速读取减弱动画状态（优先环境变量；内存缓存命中时不读盘）。"""
+    env_val = _env_reduce_motion()
+    if env_val is not None:
+        return env_val
+    if _REDUCE_MOTION_CACHE is None:
+        return load_reduce_motion()
+    return _REDUCE_MOTION_CACHE
+
+
+def set_reduce_motion(enabled: bool) -> None:
+    """更新减弱动画的内存缓存（不写盘）。"""
+    global _REDUCE_MOTION_CACHE
+    _REDUCE_MOTION_CACHE = bool(enabled)
+
+
+def save_reduce_motion(enabled: bool) -> None:
+    """更新内存缓存并原子持久化减弱动画偏好。"""
+    flag = bool(enabled)
+    set_reduce_motion(flag)
+    save_ui_prefs({"reduce_motion": flag})
+
+
+def effective_duration(ms: int) -> int:
+    """返回考虑减弱动画后的有效时长（ms）；减弱动画开启时恒为 0。"""
+    if get_reduce_motion():
+        return 0
+    return max(0, int(ms))
+
+
+def load_last_workspace() -> str:
+    """读取上次使用的工作区模式（``preview`` 或 ``convert``）。"""
+    data = load_ui_prefs()
+    mode = str(data.get("workspace") or "").strip().lower()
+    return mode if mode in VALID_WORKSPACES else DEFAULT_WORKSPACE
+
+
+def save_last_workspace(mode: str) -> None:
+    """原子保存当前工作区模式；非法值静默忽略。"""
+    normalized = str(mode or "").strip().lower()
+    if normalized not in VALID_WORKSPACES:
+        return
+    save_ui_prefs({"workspace": normalized})

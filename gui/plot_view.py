@@ -38,14 +38,15 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
-    QBrush, QColor, QFont, QFontMetrics, QKeySequence, QPainter, QPainterPath,
-    QPen, QPixmap, QPolygonF, QShortcut,
+    QBrush, QColor, QDoubleValidator, QFont, QFontMetrics, QIcon, QKeySequence,
+    QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QShortcut,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QColorDialog, QComboBox,
-    QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMenu, QPushButton, QScrollArea, QSizePolicy,
-    QSplitter, QToolButton, QVBoxLayout, QWidget,
+    QFileDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
+    QLineEdit, QListWidget, QListWidgetItem, QMenu, QPushButton, QScrollArea,
+    QSizePolicy, QSlider, QSplitter, QStackedWidget, QToolButton, QVBoxLayout,
+    QWidget,
 )
 
 try:
@@ -54,6 +55,14 @@ try:
 except ImportError:
     from gui import icons as ui_icons  # type: ignore
     from gui import theme_tokens  # type: ignore
+
+try:
+    import ui_kit  # type: ignore
+except ImportError:
+    try:
+        from gui import ui_kit  # type: ignore
+    except ImportError:
+        ui_kit = None  # type: ignore
 
 #: 时间格式下拉（与 ``gui/main.py`` 的 ``TIME_FORMAT_CHOICES`` 同构；main 会传入权威副本）。
 TIME_FORMAT_CHOICES: list[tuple[str, str]] = [
@@ -85,8 +94,10 @@ PALETTE: list[str] = list(theme_tokens.DARK_PALETTE.series_palette)
 AXIS_WIDTH = 66
 TICK_COUNT = 5
 MEAN_ALPHA = 120
-LANE_MIN_HEIGHT = 52.0
-LANE_LEFT = 178.0
+LANE_MIN_HEIGHT = 68.0
+LANE_LEFT = 68.0
+LANE_PAD_TOP = 28.0
+LANE_PAD_BOTTOM = 10.0
 PLOT_TOP = 32.0
 PLOT_BOTTOM = 36.0
 COARSE_WIDTH = 400
@@ -408,6 +419,8 @@ class SeriesCache:
 class SeriesStyle:
     color: str
     line_style: str = "line"
+    line_width: float = 1.5
+    show_mean: bool | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -818,6 +831,12 @@ class PlotCanvas(QWidget):
     view_refreshed = Signal()
     #: 固定读数条：光标处的 ``t`` 与各轴数值（只读缓存，不取数）。
     readout_changed = Signal(str)
+    #: 结构化游标读数（供右侧 A/B 读数抽屉使用，只读缓存，不取数）。
+    cursor_data_changed = Signal(dict)
+    #: 视口范围变更信号：(full_t0, full_t1, view_t0, view_t1)（供 MinimapScrubber 同步）。
+    viewport_changed = Signal(float, float, float, float)
+    #: 车道/曲线左键点击选中信号（仅点击无拖动且非 A/B 模式时触发）。
+    series_clicked = Signal(str)
 
     def __init__(self, parent: QWidget | None = None, *,
                  time_format: str = "relative_s") -> None:
@@ -850,12 +869,15 @@ class PlotCanvas(QWidget):
         self._view: list[float] = [0.0, 1.0]
         self._mode = "lanes"
         self._show_mean = True
+        self._empty_message = "无可见信号 · 请在右侧面板勾选要查看的信号"
 
         self._hover_t: float | None = None
         self._hover_pos: QPointF | None = None
         self._drag_anchor: QPointF | None = None
+        self._drag_moved: bool = False
         self._drag_view = [0.0, 1.0]
         self._plot_rect = QRectF()
+        self._last_sticky_top: float = 0.0
         # B：框选状态（与平移 anchor 互斥；框选期间绝不动 _view）。
         self._select_anchor: QPointF | None = None
         self._select_pos: QPointF | None = None
@@ -863,8 +885,9 @@ class PlotCanvas(QWidget):
         self._y_override: dict[str, tuple[float, float]] = {}
         # E：读数条最后一次光标时间（鼠标离开后保留）。
         self._readout_t: float | None = None
-        # F：高亮曲线、A/B 双游标、撤销/重做历史栈与离屏静态缓存。
+        # F：高亮曲线、选中曲线、A/B 双游标、撤销/重做历史栈与离屏静态缓存。
         self._highlight_key: str = ""
+        self._selected_key: str | None = None
         self._ab_enabled: bool = False
         self._cursor_a: float | None = None
         self._cursor_b: float | None = None
@@ -879,8 +902,12 @@ class PlotCanvas(QWidget):
         self._backing_key: tuple | None = None
         self._data_version = 0
         self._layout_version = 0
-        self._last_width = -1
-        self._last_window_size: tuple[int, int] | None = None
+        self._last_canvas_width: int = 0
+        self._last_container_width: int = 0
+        self._suppress_resize_refine: bool = False
+        self._resize_deferred: bool = False
+        self._deferred_resize_pending: bool = False
+        self._deferred_start_width: int = 0
         self._last_fetch_width = 0
         self._view_call_count = 0
         self._last_error: str | None = None
@@ -889,6 +916,10 @@ class PlotCanvas(QWidget):
         self._refine_timer.setSingleShot(True)
         self._refine_timer.timeout.connect(self._refine_now)
         self._coarse = False
+
+        self._unsuppress_resize_timer = QTimer(self)
+        self._unsuppress_resize_timer.setSingleShot(True)
+        self._unsuppress_resize_timer.timeout.connect(self._clear_resize_refine_suppression)
 
         # 16ms 帧对齐节流：高频滚轮/拖拽期间合并为单次粗粒度 view()
         self._pan_timer = QTimer(self)
@@ -939,6 +970,97 @@ class PlotCanvas(QWidget):
 
     def stats(self, key: str) -> dict:
         return self._stats.get(key) or {}
+
+    def selected_key(self) -> str | None:
+        return self._selected_key
+
+    def set_selected_key(self, key: str | None) -> None:
+        cleaned = str(key) if key else None
+        if cleaned is not None and cleaned not in self._keys:
+            cleaned = None
+        if cleaned != self._selected_key:
+            self._selected_key = cleaned
+            self._backing_pixmap = None
+            self.update()
+
+    def set_empty_message(self, text: str) -> None:
+        self._empty_message = str(text or "")
+        self.update()
+
+    def clear_data(self) -> None:
+        """清空当前会话数据与缓存（保留模式/时间口径偏好）。"""
+        self._refine_timer.stop()
+        self._pan_timer.stop()
+        self._pending_coarse_fetch = False
+        self._coarse = False
+        self.close_session()
+        self._static_data = None
+        self._info = {}
+        self._config = {}
+        self._signal_meta.clear()
+        self._keys.clear()
+        self._stats.clear()
+        self._styles.clear()
+        self._visible.clear()
+        self._active_keys.clear()
+        self._cache.clear()
+        self._geometry.clear()
+        self._y_override.clear()
+        self._selected_key = None
+        self._highlight_key = ""
+        self._cursor_a = None
+        self._cursor_b = None
+        self._ab_next_is_a = True
+        self._hover_t = None
+        self._hover_pos = None
+        self._readout_t = None
+        self._select_anchor = None
+        self._select_pos = None
+        self._zoom_undo.clear()
+        self._zoom_redo.clear()
+        self._full = [0.0, 1.0]
+        self._view = [0.0, 1.0]
+        self._data_version += 1
+        self._invalidate_layout()
+        self._update_min_height()
+        self._emit_viewport()
+        self._publish_readout()
+
+    def is_full_view(self) -> bool:
+        full_span = self._full[1] - self._full[0]
+        if not (math.isfinite(full_span) and full_span > 1e-12):
+            return True
+        view_span = self._view[1] - self._view[0]
+        return view_span >= full_span * 0.995
+
+    def overview_series(self, max_series: int = 3) -> list[dict]:
+        """提取前 ``max_series`` 条可见信号的轻量化概览波形（供 MinimapScrubber 绘制）。"""
+        items: list[dict] = []
+        for key in self.visible_keys()[:max(1, int(max_series))]:
+            cache = self._cache.get(key)
+            if cache is None or not cache.times:
+                continue
+            lo, hi = _safe_range(*self._y_range(key))
+            items.append({
+                "key": key,
+                "color": self.style(key).color,
+                "times": list(cache.times),
+                "mins": list(cache.mins),
+                "maxs": list(cache.maxs),
+                "means": list(cache.means),
+                "lo": lo,
+                "hi": hi,
+            })
+        return items
+
+    def _emit_viewport(self) -> None:
+        try:
+            self.viewport_changed.emit(
+                float(self._full[0]), float(self._full[1]),
+                float(self._view[0]), float(self._view[1]),
+            )
+        except RuntimeError:
+            return
 
     # ---------------------------------------------- 会话 / 静态数据注入 ----
     def set_session(self, session, info: dict, stats: list[dict] | None = None,
@@ -1097,6 +1219,7 @@ class PlotCanvas(QWidget):
         self._view = [self._full[0], min(self._full[1], self._full[0] + initial)]
         if self._view[1] <= self._view[0]:
             self._view = [self._full[0], self._full[1]]
+        self._emit_viewport()
 
     def _set_initial_visible(self, ordered_keys: list[str]) -> None:
         """E4：初始最多 3 条，按传入的勾选顺序取前 3。"""
@@ -1118,14 +1241,29 @@ class PlotCanvas(QWidget):
         styles = settings.get("styles")
         if isinstance(styles, dict):
             for key, value in styles.items():
-                if key not in self._styles or not isinstance(value, dict):
+                if key not in self._styles:
+                    continue
+                if isinstance(value, str) and value in LINE_STYLE_LABELS:
+                    self._styles[key].line_style = value
+                    continue
+                if not isinstance(value, dict):
                     continue
                 color = value.get("color")
                 line = value.get("line") or value.get("line_style")
+                lw = value.get("line_width")
                 if isinstance(color, str) and QColor(color).isValid():
                     self._styles[key].color = _remap_theme_color(color)
                 if isinstance(line, str) and line in LINE_STYLE_LABELS:
                     self._styles[key].line_style = line
+                if isinstance(lw, (int, float)) and not isinstance(lw, bool) and math.isfinite(float(lw)):
+                    self._styles[key].line_width = max(0.5, min(6.0, float(lw)))
+        line_widths = settings.get("line_widths")
+        if isinstance(line_widths, dict):
+            for key, lw in line_widths.items():
+                if key not in self._styles:
+                    continue
+                if isinstance(lw, (int, float)) and not isinstance(lw, bool) and math.isfinite(float(lw)):
+                    self._styles[key].line_width = max(0.5, min(6.0, float(lw)))
         visible = settings.get("visible")
         order = settings.get("order")
         if isinstance(visible, list):
@@ -1177,7 +1315,9 @@ class PlotCanvas(QWidget):
         self._data_version += 1
         self._geometry.clear()
         self._layout_version += 1
+        self._backing_pixmap = None
         self.view_refreshed.emit()
+        self._publish_readout()
         self.update()
 
     def _cache_from_view(self, result: dict) -> dict[str, SeriesCache]:
@@ -1313,6 +1453,42 @@ class PlotCanvas(QWidget):
             self._update_min_height()
             self._invalidate_layout()
 
+    def _find_scroll_area(self) -> QScrollArea | None:
+        parent = self.parentWidget()
+        while parent is not None:
+            if isinstance(parent, QScrollArea):
+                return parent if parent.widget() is self else None
+            parent = parent.parentWidget()
+        return None
+
+    def _clear_resize_refine_suppression(self) -> None:
+        self._suppress_resize_refine = False
+        self._last_canvas_width = int(self.width())
+        scroll = self._find_scroll_area()
+        self._last_container_width = int(scroll.width()) if scroll is not None else int(self.width())
+
+    def _suppress_resize_refine_briefly(self, duration_ms: int = 50) -> None:
+        self._suppress_resize_refine = True
+        self._unsuppress_resize_timer.start(max(0, int(duration_ms)))
+
+    def set_resize_deferred(self, deferred: bool) -> None:
+        """在外部侧栏或抽屉动画期间暂缓 resizeEvent 触发精化取数，结束后统一精化一次。"""
+        flag = bool(deferred)
+        if flag == self._resize_deferred:
+            return
+        self._resize_deferred = flag
+        if flag:
+            self._deferred_resize_pending = False
+            self._deferred_start_width = int(self.width())
+        else:
+            pending = self._deferred_resize_pending
+            self._deferred_resize_pending = False
+            cur_w = int(self.width())
+            if (pending and cur_w > 0 and cur_w != self._deferred_start_width
+                    and self._session is not None
+                    and not self._suppress_resize_refine):
+                self._schedule_refine(40)
+
     def _prune_view(self) -> None:
         full = max(1e-12, self._full[1] - self._full[0])
         # 允许超长日志（如 100h）仍能缩放到 0.1ms（不锁死在 full * 1e-6）
@@ -1320,6 +1496,7 @@ class PlotCanvas(QWidget):
         span = self._view[1] - self._view[0]
         if span <= 0 or not math.isfinite(span):
             self._view = [self._full[0], self._full[1]]
+            self._emit_viewport()
             return
         span = min(max(span, min_span), full)
         start = self._view[0]
@@ -1330,6 +1507,61 @@ class PlotCanvas(QWidget):
         if start < self._full[0]:
             start = self._full[0]
         self._view = [start, start + span]
+        self._emit_viewport()
+
+    def set_view_window(self, t0: float, t1: float, *, coarse: bool = True,
+                        push_undo: bool = False) -> None:
+        """显式设置当前时间视口（供 MinimapScrubber 拖拽缩放/平移调用）。"""
+        try:
+            a, b = float(t0), float(t1)
+        except (TypeError, ValueError):
+            return
+        if not (math.isfinite(a) and math.isfinite(b)):
+            return
+        if b < a:
+            a, b = b, a
+        if b <= a:
+            return
+        if push_undo:
+            self._push_undo()
+        self._view = [a, b]
+        self._prune_view()
+        if coarse:
+            self._schedule_coarse_fetch()
+            self._schedule_refine(120)
+        else:
+            self._pan_timer.stop()
+            self._pending_coarse_fetch = False
+            self._refine_timer.stop()
+            self._coarse = False
+            self._request_view(self._actual_width(), force=True)
+            self._publish_readout()
+
+    def set_y_override(self, key: str, lo: float | None, hi: float | None) -> None:
+        """手动设置或清除单条曲线的 Y 轴覆盖范围（纯布局重绘，0 次 view() 调用）。"""
+        if not key:
+            return
+        if lo is None or hi is None:
+            if key in self._y_override:
+                self._y_override.pop(key, None)
+                self._invalidate_layout()
+                self._publish_readout()
+            return
+        try:
+            lo_f, hi_f = float(lo), float(hi)
+        except (TypeError, ValueError):
+            return
+        if not (math.isfinite(lo_f) and math.isfinite(hi_f)) or hi_f <= lo_f:
+            return
+        self._y_override[key] = (lo_f, hi_f)
+        self._invalidate_layout()
+        self._publish_readout()
+
+    def y_override(self, key: str) -> tuple[float, float] | None:
+        return self._override_range(key)
+
+    def effective_y_range(self, key: str) -> tuple[float, float]:
+        return _safe_range(*self._y_range(key))
 
     def zoom_at(self, factor: float, x: float | None = None, *, fetch: bool = True,
                 coarse: bool = True) -> None:
@@ -1510,11 +1742,15 @@ class PlotCanvas(QWidget):
             mode = "lanes"
         if mode == self._mode:
             return
+        self._suppress_resize_refine_briefly(150)
         self._mode = mode
         # A：模式变了，旧 Y 覆盖的轴语义不再成立。
         self._y_override.clear()
         self._update_min_height()
         self._invalidate_layout()
+        self._last_canvas_width = int(self.width())
+        scroll = self._find_scroll_area()
+        self._last_container_width = int(scroll.width()) if scroll is not None else int(self.width())
         self._publish_readout()
 
     def set_time_format(self, time_format: str) -> float:
@@ -1536,6 +1772,7 @@ class PlotCanvas(QWidget):
         # A：口径变了，Y 覆盖的时间窗口语义随之失效。
         self._y_override.clear()
         self._invalidate_layout()
+        self._publish_readout()
         return (time.perf_counter() - started) * 1000.0
 
     def set_series_visible(self, key: str, visible: bool) -> None:
@@ -1543,28 +1780,81 @@ class PlotCanvas(QWidget):
             return
         if self._visible[key] == bool(visible):
             return
+        self._suppress_resize_refine_briefly(50)
         self._visible[key] = bool(visible)
+        if not visible and self._selected_key == key:
+            vis = self.visible_keys()
+            self._selected_key = vis[0] if vis else None
         self._update_min_height()
         self._invalidate_layout()
+        self._publish_readout()
+
+    def set_series_visible_bulk(self, updates: dict[str, bool]) -> bool:
+        """批量更新多条曲线可见性：单次布局重算、单次离屏缓存清空、单次读数发布与单次重绘。"""
+        changed = False
+        for key, visible in (updates or {}).items():
+            if key not in self._visible:
+                continue
+            val = bool(visible)
+            if self._visible[key] != val:
+                self._visible[key] = val
+                changed = True
+        if not changed:
+            return False
+        self._suppress_resize_refine_briefly(50)
+        if self._selected_key is not None and not self._visible.get(self._selected_key, False):
+            vis = self.visible_keys()
+            self._selected_key = vis[0] if vis else None
+        self._update_min_height()
+        self._invalidate_layout()
+        self._publish_readout()
+        return True
 
     def set_all_visible(self, visible: bool) -> None:
-        for key in self._keys:
-            self._visible[key] = bool(visible)
-        self._update_min_height()
-        self._invalidate_layout()
+        flag = bool(visible)
+        if not self.set_series_visible_bulk({key: flag for key in self._keys}):
+            if not flag:
+                self._selected_key = None
 
     def set_series_color(self, key: str, color: str) -> None:
         if key in self._styles and QColor(color).isValid():
             self._styles[key].color = color
             self._geometry.pop(key, None)
+            self._backing_pixmap = None
             self._layout_version += 1
+            self._publish_readout()
             self.update()
 
     def set_series_line_style(self, key: str, line_style: str) -> None:
         if key in self._styles and line_style in LINE_STYLE_LABELS:
             self._styles[key].line_style = line_style
             self._geometry.pop(key, None)
+            self._backing_pixmap = None
             self._layout_version += 1
+            self.update()
+
+    def set_series_line_width(self, key: str, width: float) -> None:
+        if key not in self._styles:
+            return
+        try:
+            w = float(width)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(w):
+            return
+        w = max(0.5, min(6.0, w))
+        if abs(self._styles[key].line_width - w) > 1e-4:
+            self._styles[key].line_width = w
+            self._backing_pixmap = None
+            self.update()
+
+    def set_series_show_mean(self, key: str, enabled: bool | None) -> None:
+        if key not in self._styles:
+            return
+        val = None if enabled is None else bool(enabled)
+        if self._styles[key].show_mean != val:
+            self._styles[key].show_mean = val
+            self._backing_pixmap = None
             self.update()
 
     def set_stats(self, stats: list[dict] | None) -> None:
@@ -1806,6 +2096,20 @@ class PlotCanvas(QWidget):
             self.setMinimumHeight(220)
 
     # ----------------------------------------------------------- 几何 ----
+    @staticmethod
+    def _lane_plot_bounds(rect: QRectF) -> tuple[float, float]:
+        """车道内曲线 Y 轴有效绘制区：顶部预留 28px 给浮动名称胶囊，底部预留 10px 呼吸留白。"""
+        h = rect.height()
+        if h >= LANE_PAD_TOP + LANE_PAD_BOTTOM + 8.0:
+            return rect.top() + LANE_PAD_TOP, rect.bottom() - LANE_PAD_BOTTOM
+        pad_top = min(LANE_PAD_TOP, max(2.0, h * 0.36))
+        pad_bot = min(LANE_PAD_BOTTOM, max(2.0, h * 0.14))
+        top = rect.top() + pad_top
+        bottom = rect.bottom() - pad_bot
+        if bottom <= top + 2.0:
+            return rect.top() + 1.0, rect.bottom() - 1.0
+        return top, bottom
+
     def _ensure_geometry(self, key: str) -> dict | None:
         cache = self._cache.get(key)
         rect = self._rect_for_key(key)
@@ -1819,8 +2123,12 @@ class PlotCanvas(QWidget):
                 and entry.get("style") == active_style):
             return entry
         lo, hi = _safe_range(*self._y_range(key))
-        scale = rect.height() / (hi - lo)
-        bottom = rect.bottom()
+        if self._mode == "lanes":
+            top_y, bottom = self._lane_plot_bounds(rect)
+            scale = (bottom - top_y) / (hi - lo)
+        else:
+            bottom = rect.bottom()
+            scale = rect.height() / (hi - lo)
         x0 = rect.left()
         width = rect.width()
         t0, t1 = self._view
@@ -1899,14 +2207,14 @@ class PlotCanvas(QWidget):
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         if not self._keys or not self.any_visible():
             painter.fillRect(self.rect(), QColor(pal.plot_bg))
-            self._draw_center_message(painter, "无可见信号 · 请在右侧面板勾选要查看的信号")
+            self._draw_center_message(painter, self._empty_message)
             painter.end()
             return
         if self._can_use_backing_buffer() and self._mode != "lanes":
             dpr = max(1.0, float(self.devicePixelRatioF()))
             key = (self.width(), self.height(), round(dpr, 2),
                    self._data_version, self._layout_version,
-                   pal.mode, self._show_mean, self._highlight_key)
+                   pal.mode, self._show_mean, self._highlight_key, self._selected_key)
             if self._backing_pixmap is None or self._backing_key != key:
                 pm = QPixmap(int(round(self.width() * dpr)), int(round(self.height() * dpr)))
                 pm.setDevicePixelRatio(dpr)
@@ -1977,11 +2285,18 @@ class PlotCanvas(QWidget):
         self._plot_rect = QRectF(LANE_LEFT, PLOT_TOP,
                                  max(10.0, self.width() - LANE_LEFT - 16.0),
                                  max(10.0, self.height() - PLOT_TOP - PLOT_BOTTOM))
+        is_light = pal.mode == theme_tokens.LIGHT_MODE
         for index, (key, rect) in enumerate(lanes):
             if rect.bottom() < clip.top() - 2 or rect.top() > clip.bottom() + 2:
                 continue
+            selected = (self._selected_key is not None and key == self._selected_key)
             bg = pal.plot_lane_even if index % 2 == 0 else pal.plot_lane_odd
             painter.fillRect(rect, QColor(bg))
+            if selected:
+                tint = QColor(pal.accent)
+                tint.setAlpha(12 if is_light else 16)
+                painter.fillRect(QRectF(0.0, rect.top(), rect.right(), rect.height()), tint)
+                painter.fillRect(QRectF(0.0, rect.top(), 3.0, rect.height()), QColor(pal.accent))
             self._draw_time_grid(painter, rect)
             painter.setPen(QPen(QColor(pal.plot_border)))
             painter.drawRect(rect)
@@ -1989,9 +2304,17 @@ class PlotCanvas(QWidget):
             painter.save()
             painter.setClipRect(rect)
             self._draw_series(painter, key)
+            self._draw_lane_pill(painter, key, rect, selected=selected)
             painter.restore()
-        # 粘性顶部时间轴：滚动查看靠下车道时，时间刻度始终固定贴在视口顶部。
-        sticky_top = max(0.0, clip.top())
+        # 粘性顶部时间轴：按滚动区实际视口顶部定位，避免局部 paintEvent 把时间轴画到中间车道上。
+        scroll = self._find_scroll_area()
+        if scroll is not None:
+            sticky_top = float(scroll.verticalScrollBar().value())
+        else:
+            parent = self.parentWidget()
+            sticky_top = float(-self.y()) if (parent is not None and self.y() < 0) else 0.0
+        sticky_top = max(0.0, sticky_top)
+        self._last_sticky_top = sticky_top
         header_rect = QRectF(0.0, sticky_top, self.width(), PLOT_TOP)
         painter.fillRect(header_rect, QColor(pal.plot_bg))
         painter.setPen(QPen(QColor(pal.plot_border)))
@@ -2000,6 +2323,67 @@ class PlotCanvas(QWidget):
         axis_ref = QRectF(self._plot_rect.left(), sticky_top + PLOT_TOP,
                           self._plot_rect.width(), self._plot_rect.height())
         self._draw_time_axis(painter, axis_ref, at_top=True)
+
+    def _draw_lane_pill(self, painter: QPainter, key: str, rect: QRectF, *,
+                        selected: bool = False) -> None:
+        """在车道左上角绘制半透明浮动标签胶囊（色条 + 加粗信号名 + 淡色单位）。"""
+        if rect.width() < 48.0 or rect.height() < 26.0:
+            return
+        pal = theme_tokens.current()
+        meta = self._signal_meta.get(key, {})
+        style = self._styles.get(key) or SeriesStyle(series_color(0))
+        name = str(meta.get("signal") or key)
+        unit = (meta.get("unit") or "").strip()
+
+        name_font = _scaled_font(self.font(), -1.5, weight=QFont.Weight.DemiBold)
+        unit_font = _scaled_font(self.font(), -2.0)
+        name_metrics = QFontMetrics(name_font)
+        unit_metrics = QFontMetrics(unit_font)
+
+        max_pill_w = max(60.0, rect.width() - 16.0)
+        unit_w = (unit_metrics.horizontalAdvance(unit) + 6) if unit else 0
+        # 左内边距 7 + 色条 4 + 间距 6 + 名称 + 单位 + 右内边距 8
+        chrome_w = 25.0 + unit_w
+        avail_name_w = max(24, int(max_pill_w - chrome_w))
+        elided_name = name_metrics.elidedText(name, Qt.TextElideMode.ElideRight, avail_name_w)
+        name_w = name_metrics.horizontalAdvance(elided_name)
+        pill_w = min(max_pill_w, chrome_w + name_w)
+        pill_h = 20.0
+        pill_x = rect.left() + 8.0
+        pill_y = rect.top() + 7.0
+        pill_rect = QRectF(pill_x, pill_y, pill_w, pill_h)
+
+        is_light = pal.mode == theme_tokens.LIGHT_MODE
+        fill = QColor(255, 255, 255, 232) if is_light else QColor(25, 29, 36, 224)
+        border = QColor(pal.accent if selected else pal.border)
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(QPen(border, 1.0))
+        painter.setBrush(fill)
+        painter.drawRoundedRect(pill_rect, 5.0, 5.0)
+
+        # 4×10 竖向圆角色条
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(style.color))
+        painter.drawRoundedRect(QRectF(pill_x + 7.0, pill_y + 5.0, 4.0, 10.0), 2.0, 2.0)
+
+        # 加粗信号名
+        text_x = pill_x + 17.0
+        painter.setFont(name_font)
+        painter.setPen(QColor(pal.text_primary))
+        painter.drawText(QRectF(text_x, pill_y, name_w + 2.0, pill_h),
+                         int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                         elided_name)
+
+        # 淡色单位
+        if unit:
+            painter.setFont(unit_font)
+            painter.setPen(QColor(pal.text_muted))
+            painter.drawText(QRectF(text_x + name_w + 5.0, pill_y, unit_w, pill_h),
+                             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                             unit)
+        painter.restore()
 
     def _draw_center_message(self, painter: QPainter, text: str) -> None:
         painter.setPen(QColor(theme_tokens.current().plot_axis_text))
@@ -2055,44 +2439,28 @@ class PlotCanvas(QWidget):
 
     def _draw_lane_axis(self, painter: QPainter, key: str, rect: QRectF) -> None:
         pal = theme_tokens.current()
-        meta = self._signal_meta.get(key, {})
-        style = self._styles.get(key) or SeriesStyle(series_color(0))
         lo, hi = _safe_range(*self._y_range(key))
-        color = QColor(style.color)
-
-        painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(color)
-        bar_h = max(12.0, min(rect.height() - 12.0, 28.0))
-        painter.drawRoundedRect(QRectF(6.0, rect.top() + 6.0, 3.0, bar_h), 1.5, 1.5)
-        painter.restore()
-
-        title_font = _scaled_font(self.font(), -1.0, weight=QFont.Weight.DemiBold)
-        painter.setFont(title_font)
-        painter.setPen(color)
-        name = str(meta.get("signal") or key)
-        unit = (meta.get("unit") or "").strip()
-        raw_title = f"{name}" + (f" [{unit}]" if unit else "")
-        title_w = max(40, int(LANE_LEFT - 76))
-        elided = QFontMetrics(title_font).elidedText(
-            raw_title, Qt.TextElideMode.ElideRight, title_w)
-        painter.drawText(QRectF(14, rect.top() + 4, title_w, 18),
-                         int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-                         elided)
+        top_y, bottom_y = self._lane_plot_bounds(rect)
+        span_y = max(1.0, bottom_y - top_y)
 
         tick_font = _scaled_font(self.font(), -2.0)
         painter.setFont(tick_font)
-        painter.setPen(QColor(pal.plot_axis_text))
+        tick_pen = QPen(QColor(pal.plot_border), 1.0)
+        text_color = QColor(pal.plot_axis_text)
         ticks, decimals = _nice_ticks(lo, hi, 3)
         last_y = -1e9
+        label_w = max(24.0, LANE_LEFT - 10.0)
         for value in sorted(ticks, reverse=True):
-            y = rect.bottom() - (value - lo) / (hi - lo) * rect.height()
+            y = bottom_y - (value - lo) / (hi - lo) * span_y
             clamped_y = max(rect.top() + 9.0, min(rect.bottom() - 9.0, y))
-            if clamped_y - last_y < 14.0:
+            if clamped_y - last_y < 16.0:
                 continue
             last_y = clamped_y
-            painter.drawText(QRectF(LANE_LEFT - 68, clamped_y - 8, 60, 16),
+            painter.setPen(tick_pen)
+            painter.drawLine(QPointF(rect.left() - 3.0, clamped_y),
+                             QPointF(rect.left(), clamped_y))
+            painter.setPen(text_color)
+            painter.drawText(QRectF(2.0, clamped_y - 8.0, label_w, 16.0),
                              int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
                              _fmt_num(value, decimals))
 
@@ -2128,11 +2496,14 @@ class PlotCanvas(QWidget):
         style = self._styles.get(key) or SeriesStyle(series_color(0))
         color = QColor(style.color)
         highlighted = bool(self._highlight_key and self._highlight_key == key)
+        selected = bool(self._selected_key and self._selected_key == key)
+        emphasized = highlighted or selected
         dimmed = bool(self._highlight_key and self._highlight_key != key and self._mode != "lanes")
         if dimmed:
             color.setAlpha(78)
+        base_width = max(0.5, float(getattr(style, "line_width", 1.5) or 1.5))
         pen = QPen(color)
-        pen.setWidthF(2.4 if highlighted else 1.5)
+        pen.setWidthF(base_width + 0.7 if emphasized else base_width)
         pen.setCosmetic(True)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -2141,7 +2512,7 @@ class PlotCanvas(QWidget):
             pts: QPolygonF = entry["scatter"]
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(color)
-            r = 2.6 if highlighted else 2.0
+            r = max(2.0, base_width + 0.5) + (0.6 if emphasized else 0.0)
             for idx in range(pts.size()):
                 pt = pts.at(idx)
                 painter.drawEllipse(pt, r, r)
@@ -2153,11 +2524,12 @@ class PlotCanvas(QWidget):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(color)
                 painter.drawEllipse(single_pt, 3.2, 3.2)
-        if self._show_mean and active_style != "scatter" and not entry["mean"].isEmpty():
+        show_mean = self._show_mean if style.show_mean is None else bool(style.show_mean)
+        if show_mean and active_style != "scatter" and not entry["mean"].isEmpty():
             mean_color = QColor(color)
             mean_color.setAlpha(42 if dimmed else MEAN_ALPHA)
             mean_pen = QPen(mean_color)
-            mean_pen.setWidthF(1.1)
+            mean_pen.setWidthF(max(0.9, base_width * 0.72))
             mean_pen.setCosmetic(True)
             painter.setPen(mean_pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -2192,7 +2564,7 @@ class PlotCanvas(QWidget):
         painter.restore()
 
     def _draw_hover_hud(self, painter: QPainter, rect: QRectF) -> None:
-        """叠加模式下在十字线旁绘制紧凑时间角标（车道模式已有底部完整读数条）。"""
+        """十字线时间角标：车道模式贴靠顶部粘性时间轴，叠加模式贴靠绘图区底部。"""
         hover_t = self._hover_t
         if hover_t is None or self._hover_pos is None or rect.width() < 120:
             return
@@ -2209,7 +2581,10 @@ class PlotCanvas(QWidget):
         tw = metrics.horizontalAdvance(text) + 12
         th = 18
         bx = min(max(rect.left() + 4.0, x - tw / 2.0), rect.right() - tw - 4.0)
-        by = rect.bottom() - th - 4.0 if self._mode != "lanes" else rect.top() + 4.0
+        if self._mode != "lanes":
+            by = rect.bottom() - th - 4.0
+        else:
+            by = self._last_sticky_top + max(3.0, (PLOT_TOP - th) * 0.5)
         painter.save()
         painter.setFont(font)
         bg = QColor(pal.surface)
@@ -2357,9 +2732,62 @@ class PlotCanvas(QWidget):
                 break
         return "   ".join(parts)
 
+    def _cursor_data_payload(self) -> dict:
+        """构造结构化游标读数负载（含全部可见信号，不截断，只读缓存不访问内核）。"""
+        ca = self._cursor_a
+        cb = self._cursor_b
+        dt: float | None = None
+        freq_hz: float | None = None
+        if ca is not None and cb is not None:
+            dt = float(cb - ca)
+            if abs(dt) > 1e-12:
+                freq_hz = 1.0 / abs(dt)
+        hover_t = self._readout_t
+        rows: list[dict] = []
+        for key in self.visible_keys():
+            meta = self._signal_meta.get(key, {})
+            style = self.style(key)
+            cache = self._cache.get(key)
+            hover_val: float | None = None
+            val_a: float | None = None
+            val_b: float | None = None
+            delta: float | None = None
+            if cache is not None and cache.times:
+                if hover_t is not None:
+                    hover_val = self._bucket_sample(cache, self._nearest_index(cache.times, hover_t))
+                if ca is not None:
+                    val_a = self._bucket_sample(cache, self._nearest_index(cache.times, ca))
+                if cb is not None:
+                    val_b = self._bucket_sample(cache, self._nearest_index(cache.times, cb))
+                if val_a is not None and val_b is not None:
+                    delta = float(val_b - val_a)
+            rows.append({
+                "key": key,
+                "name": str(meta.get("signal") or key),
+                "unit": (meta.get("unit") or "").strip(),
+                "color": style.color,
+                "hover_val": hover_val,
+                "val_a": val_a,
+                "val_b": val_b,
+                "delta": delta,
+            })
+        return {
+            "ab_enabled": bool(self._ab_enabled),
+            "cursor_a": ca,
+            "cursor_b": cb,
+            "dt": dt,
+            "freq_hz": freq_hz,
+            "hover_t": hover_t,
+            "time_format": self._time_format,
+            "t_min_str": self._t_min_str or "",
+            "raw_min": float(self._raw_min),
+            "rows": rows,
+        }
+
     def _publish_readout(self) -> None:
         try:
             self.readout_changed.emit(self._readout_text())
+            self.cursor_data_changed.emit(self._cursor_data_payload())
         except RuntimeError:  # 窗口正在销毁
             return
 
@@ -2393,11 +2821,26 @@ class PlotCanvas(QWidget):
                 continue
             if not band.contains(position):
                 continue
-            # fraction：底边 = 0（lo），顶边 = 1（hi），与锚点公式一致。
-            fraction = (band.bottom() - position.y()) / band.height()
+            if self._mode == "lanes":
+                top_b, bot_b = self._lane_plot_bounds(band)
+                span_b = max(1.0, bot_b - top_b)
+                fraction = (bot_b - position.y()) / span_b
+            else:
+                # fraction：底边 = 0（lo），顶边 = 1（hi），与锚点公式一致。
+                fraction = (band.bottom() - position.y()) / band.height()
             self._zoom_y_axis(keys, factor, fraction)
             return
         self.zoom_at(factor, position.x(), fetch=True, coarse=True)
+
+    def _hit_lane_key(self, position: QPointF) -> str | None:
+        """命中检测：车道模式下根据纵坐标返回点击到的信号 key。"""
+        if self._mode != "lanes":
+            return None
+        y = position.y()
+        for key, rect in self._lane_rects():
+            if rect.top() <= y <= rect.bottom():
+                return key
+        return None
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         position = event.position()
@@ -2422,6 +2865,7 @@ class PlotCanvas(QWidget):
         if shift_left or event.button() == Qt.MouseButton.RightButton:
             # B：先判选框状态，再判平移 anchor；两个状态机互斥。
             self._drag_anchor = None
+            self._drag_moved = False
             self._select_anchor = position
             self._select_pos = position
             self.setCursor(Qt.CursorShape.CrossCursor)
@@ -2432,8 +2876,8 @@ class PlotCanvas(QWidget):
             self._select_anchor = None
             self._select_pos = None
             self._drag_anchor = position
+            self._drag_moved = False
             self._drag_view = [self._view[0], self._view[1]]
-            self._push_undo()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
         super().mousePressEvent(event)
 
@@ -2445,10 +2889,17 @@ class PlotCanvas(QWidget):
             self.update()
             return
         if self._drag_anchor is not None:
+            dx = position.x() - self._drag_anchor.x()
+            dy = position.y() - self._drag_anchor.y()
+            if not self._drag_moved:
+                if abs(dx) < 3.0 and abs(dy) < 3.0:
+                    return
+                self._drag_moved = True
+                self._push_undo()
             rect = self._time_rect()
             if rect.width() > 1:
                 span = self._drag_view[1] - self._drag_view[0]
-                shift = -(position.x() - self._drag_anchor.x()) / rect.width() * span
+                shift = -dx / rect.width() * span
                 self._view = [self._drag_view[0] + shift, self._drag_view[1] + shift]
                 self._prune_view()
                 self._schedule_coarse_fetch()
@@ -2482,9 +2933,11 @@ class PlotCanvas(QWidget):
             return
         if release == Qt.MouseButton.LeftButton:
             was_dragging = self._drag_anchor is not None
+            did_move = self._drag_moved
             self._drag_anchor = None
+            self._drag_moved = False
             self.setCursor(Qt.CursorShape.ArrowCursor)
-            if was_dragging:
+            if was_dragging and did_move:
                 # A3：松手后用实际像素宽度精化一次（取消还在排队的粗粒度精化）。
                 self._pan_timer.stop()
                 self._pending_coarse_fetch = False
@@ -2492,6 +2945,12 @@ class PlotCanvas(QWidget):
                 self._coarse = False
                 self._request_view(self._actual_width(), force=True)
                 self._publish_readout()
+            elif was_dragging and not did_move and not self._ab_enabled:
+                # 纯点击（无拖动）：在车道模式下选中该曲线并通知外部样式抽屉。
+                hit_key = self._hit_lane_key(event.position())
+                if hit_key:
+                    self.set_selected_key(hit_key)
+                    self.series_clicked.emit(hit_key)
         super().mouseReleaseEvent(event)
 
     def _commit_selection(self, anchor: QPointF, position: QPointF) -> None:
@@ -2531,15 +2990,20 @@ class PlotCanvas(QWidget):
         for _axis_id, keys, band in self._y_axis_bands():
             if not keys or band.height() <= 1:
                 continue
-            band_top = max(band.top(), top)
-            band_bottom = min(band.bottom(), bottom)
+            if self._mode == "lanes":
+                plot_top, plot_bottom = self._lane_plot_bounds(band)
+            else:
+                plot_top, plot_bottom = band.top(), band.bottom()
+            plot_h = max(1.0, plot_bottom - plot_top)
+            band_top = max(plot_top, top)
+            band_bottom = min(plot_bottom, bottom)
             if band_bottom - band_top < 4:
                 continue
             lo, hi = self._y_range(keys[0])
             if not (math.isfinite(lo) and math.isfinite(hi)) or hi <= lo:
                 continue
-            y_lo = lo + (band.bottom() - band_bottom) / band.height() * (hi - lo)
-            y_hi = lo + (band.bottom() - band_top) / band.height() * (hi - lo)
+            y_lo = lo + (plot_bottom - band_bottom) / plot_h * (hi - lo)
+            y_hi = lo + (plot_bottom - band_top) / plot_h * (hi - lo)
             if not (math.isfinite(y_lo) and math.isfinite(y_hi)) or y_hi <= y_lo:
                 continue
             for key in keys:
@@ -2569,20 +3033,23 @@ class PlotCanvas(QWidget):
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         width = int(event.size().width())
-        width_changed = width != self._last_width
-        self._last_width = width
+        width_changed = width != self._last_canvas_width
+        self._last_canvas_width = width
+        scroll = self._find_scroll_area()
+        container_w = int(scroll.width()) if scroll is not None else width
+        container_changed = (self._last_container_width == 0
+                             or container_w != self._last_container_width)
+        self._last_container_width = container_w
         self._invalidate_layout()
-        # B4：模式切换可能让竖向滚动条出现/消失，从而改变画布宽度；
-        # 这不是"窗口变化"，绝不能因此重新取数。用顶层窗口尺寸区分两者。
-        window = self.window()
-        window_size = ((int(window.width()), int(window.height()))
-                       if window is not None else (width, int(self.height())))
-        first_layout = self._last_window_size is None
-        window_changed = window_size != self._last_window_size
-        self._last_window_size = window_size
-        if (width_changed and self._session is not None
-                and (window_changed or first_layout)):
-            self._schedule_refine(40)
+        # 嵌入模式兼容：拖拽分割线 / 展开收起右侧抽屉改变画布宽度时正常精化，
+        # 滚动条显隐引起的宽度微调（外层容器宽度未变）及模式切换抑制期绝不触发额外 view()。
+        if (width_changed and container_changed and width > 0
+                and self._session is not None
+                and not self._suppress_resize_refine):
+            if self._resize_deferred:
+                self._deferred_resize_pending = True
+            else:
+                self._schedule_refine(40)
         super().resizeEvent(event)
 
 
@@ -2665,10 +3132,12 @@ class PreviewWindow(QWidget):
                                    if key not in ("visible", "order")}
         self._error_code = error_code
         self._closed = False
+        self._session_gen: int = 0
         self._add_worker: AddSignalsWorker | None = None
         self._pending_keys: list[str] = []
         self._prefetch_idle_ticks = 0
         self._loading_keys: set[str] = set()
+        self._cancelled_loading_keys: set[str] = set()
         self._last_time_format_ms = 0.0
         self._solo_backup: dict[str, bool] | None = None
         self._solo_key: str | None = None
@@ -3041,11 +3510,45 @@ class PreviewWindow(QWidget):
     def _allowed_keys(self) -> list[str]:
         return _allowed_keys_from_selection(self._config.get("selected"), self._info)
 
+    def _reap_add_worker(self) -> None:
+        worker = self._add_worker
+        self._add_worker = None
+        self._pending_keys.clear()
+        self._loading_keys.clear()
+        self._cancelled_loading_keys.clear()
+        if worker is not None:
+            for sig in (worker.done, worker.failed, worker.finished):
+                try:
+                    sig.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+            if worker.isRunning():
+                worker.setParent(None)
+                _ORPHAN_WORKERS.add(worker)
+
+                def _reap(w=worker) -> None:
+                    _ORPHAN_WORKERS.discard(w)
+                    try:
+                        w.deleteLater()
+                    except RuntimeError:
+                        pass
+
+                worker.finished.connect(_reap)
+                if not worker.isRunning():
+                    _reap()
+            else:
+                try:
+                    worker.deleteLater()
+                except RuntimeError:
+                    pass
+
     def set_session(self, session, info: dict, stats: list[dict] | None = None,
                     config: dict | None = None,
                     initial_keys: list[str] | None = None, *,
                     format_meta: dict | None = None,
                     settings: dict | None = None) -> None:
+        self._session_gen += 1
+        self._reap_add_worker()
         self._session = session
         self._info = dict(info or {})
         self._stats = list(stats or [])
@@ -3075,6 +3578,8 @@ class PreviewWindow(QWidget):
 
     def set_static_data(self, data: dict | None, *, time_format: str | None = None,
                         settings: dict | None = None) -> None:
+        self._session_gen += 1
+        self._reap_add_worker()
         self._session = None
         self._static_data = dict(data or {})
         if time_format:
@@ -3202,19 +3707,38 @@ class PreviewWindow(QWidget):
 
     # ------------------------------------------------- 可见性 / 加载 ----
     def _deactivate_keys(self, keys: list[str]) -> None:
-        """隐藏信号时通知内核释放激活集，减少后续 view() 解码与传输开销。"""
+        """隐藏信号时通知内核释放激活集，并同步取消待加载/加载中的信号。"""
         if self._session is None or not keys:
             return
+        remove_set = {str(k) for k in keys}
+        in_flight = (
+            set(self._add_worker._keys)  # noqa: SLF001
+            if (self._add_worker is not None and self._add_worker.isRunning())
+            else set()
+        )
+        loading_changed = False
+        if self._pending_keys:
+            removed_pending = [k for k in self._pending_keys if k in remove_set]
+            if removed_pending:
+                self._pending_keys = [k for k in self._pending_keys if k not in remove_set]
+                for k in removed_pending:
+                    if k not in in_flight:
+                        self._loading_keys.discard(k)
+                loading_changed = True
+        for k in remove_set:
+            if k in self._loading_keys:
+                self._cancelled_loading_keys.add(k)
         active = set(self.canvas.active_keys())
         to_remove = [k for k in keys if k in active]
-        if not to_remove:
-            return
-        try:
-            self._session.remove_signals(to_remove)
-        except Exception:  # noqa: BLE001
-            pass
-        remaining = [k for k in self.canvas.active_keys() if k not in set(to_remove)]
-        self.canvas.set_active_keys(remaining)
+        if to_remove:
+            try:
+                self._session.remove_signals(to_remove)
+            except Exception:  # noqa: BLE001
+                pass
+            remaining = [k for k in self.canvas.active_keys() if k not in set(to_remove)]
+            self.canvas.set_active_keys(remaining)
+        if loading_changed:
+            self._update_loading_text()
 
     def _on_solo_requested(self, key: str) -> None:
         """双击信号行：独奏该信号；再次双击恢复独奏前的可见性集合。"""
@@ -3222,8 +3746,8 @@ class PreviewWindow(QWidget):
             backup = dict(self._solo_backup)
             self._solo_backup = None
             self._solo_key = None
+            self.canvas.set_series_visible_bulk(backup)
             for k, vis in backup.items():
-                self.canvas.set_series_visible(k, vis)
                 row = self.panel._rows.get(k)  # noqa: SLF001
                 if row is not None:
                     row.set_visible(vis)
@@ -3237,9 +3761,9 @@ class PreviewWindow(QWidget):
         else:
             self._solo_backup = {k: bool(self.canvas._visible.get(k)) for k in self.canvas.keys()}  # noqa: SLF001
             self._solo_key = key
-            for k in self.canvas.keys():
-                vis = (k == key)
-                self.canvas.set_series_visible(k, vis)
+            updates = {k: (k == key) for k in self.canvas.keys()}
+            self.canvas.set_series_visible_bulk(updates)
+            for k, vis in updates.items():
                 row = self.panel._rows.get(k)  # noqa: SLF001
                 if row is not None:
                     row.set_visible(vis)
@@ -3296,6 +3820,8 @@ class PreviewWindow(QWidget):
     def _activate_keys(self, keys: list[str]) -> None:
         if self._session is None:
             return
+        for key in keys:
+            self._cancelled_loading_keys.discard(str(key))
         active = set(self.canvas.active_keys())
         wanted = [key for key in keys if key not in active and key not in self._loading_keys]
         if not wanted:
@@ -3312,21 +3838,39 @@ class PreviewWindow(QWidget):
             return
         keys = list(dict.fromkeys(self._pending_keys))
         self._pending_keys.clear()
+        gen = self._session_gen
         worker = AddSignalsWorker(self._session, keys, self)
         self._add_worker = worker
-        worker.done.connect(self._on_add_done)
-        worker.failed.connect(self._on_add_failed)
-        worker.finished.connect(self._on_add_finished)
+        worker.done.connect(
+            lambda payload, g=gen, w=worker: self._on_add_done(payload, gen=g, worker=w)
+        )
+        worker.failed.connect(
+            lambda message, g=gen, w=worker: self._on_add_failed(message, gen=g, worker=w)
+        )
+        worker.finished.connect(
+            lambda g=gen, w=worker: self._on_add_finished(gen=g, worker=w)
+        )
         worker.start()
         self._update_loading_text()
 
-    def _on_add_done(self, payload: dict) -> None:
-        if self._closed:
+    def _on_add_done(self, payload: dict, *, gen: int | None = None,
+                     worker: AddSignalsWorker | None = None) -> None:
+        del worker
+        if self._closed or (gen is not None and gen != self._session_gen):
             return
         keys = [str(key) for key in (payload.get("keys") or [])]
         for key in keys:
             self._loading_keys.discard(key)
-        self.canvas.set_active_keys(self.canvas.active_keys() + keys)
+            self._cancelled_loading_keys.discard(key)
+        kept = [k for k in keys if self.canvas._visible.get(k, False)]  # noqa: SLF001
+        stale = [k for k in keys if not self.canvas._visible.get(k, False)]  # noqa: SLF001
+        if stale and self._session is not None:
+            try:
+                self._session.remove_signals(stale)
+            except Exception:  # noqa: BLE001
+                pass
+        if kept:
+            self.canvas.set_active_keys(self.canvas.active_keys() + kept)
         self.canvas.set_stats(payload.get("stats") or [])
         info = payload.get("info") or {}
         if info:
@@ -3339,27 +3883,40 @@ class PreviewWindow(QWidget):
                     self.canvas._signal_meta[key] = dict(item)
         self.panel.update_cache(self._info.get("signals") or [])
         # 新信号已缓存则立即出现在 view() 里；仍在预取的等预取完成后再刷新。
-        self.canvas.refresh_view()
+        if kept:
+            self.canvas.refresh_view()
+            self._schedule_prefetch_poll()
         self._update_top_info()
-        self._schedule_prefetch_poll()
         if self._pending_keys:
             self._start_add_worker()
 
-    def _on_add_failed(self, message: str) -> None:
-        if self._closed:
+    def _on_add_failed(self, message: str, *, gen: int | None = None,
+                       worker: AddSignalsWorker | None = None) -> None:
+        if self._closed or (gen is not None and gen != self._session_gen):
             return
-        for key in list(self._loading_keys):
+        failed_keys = (
+            [str(k) for k in worker._keys]  # noqa: SLF001
+            if worker is not None
+            else list(self._loading_keys)
+        )
+        for key in failed_keys:
             self._loading_keys.discard(key)
+            self._cancelled_loading_keys.discard(key)
         self.lbl_loading.setText(f"加载新信号失败：{message}")
         self.lbl_loading.setVisible(True)
         print(f"[preview] 加载新信号失败：{message}", file=sys.stderr)
 
-    def _on_add_finished(self) -> None:
-        worker = self._add_worker
-        self._add_worker = None
-        if worker is not None:
-            worker.deleteLater()
-        if self._closed:
+    def _on_add_finished(self, *, gen: int | None = None,
+                         worker: AddSignalsWorker | None = None) -> None:
+        worker_ref = worker if worker is not None else self._add_worker
+        if self._add_worker is worker_ref:
+            self._add_worker = None
+        if worker_ref is not None:
+            try:
+                worker_ref.deleteLater()
+            except RuntimeError:
+                pass
+        if self._closed or (gen is not None and gen != self._session_gen):
             return
         if self._pending_keys:
             self._start_add_worker()
@@ -3472,12 +4029,18 @@ class PreviewWindow(QWidget):
         """可序列化的预览设置（Step 18 写入预设；Step 19 可继续扩展）。"""
         styles = {key: {"color": style.color, "line": style.line_style}
                   for key, style in self.canvas._styles.items()}
-        return {
+        line_widths = {key: round(float(style.line_width), 2)
+                       for key, style in self.canvas._styles.items()
+                       if abs(float(style.line_width) - 1.5) > 1e-3}
+        result = {
             "mode": self.canvas.mode,
             "styles": styles,
             "visible": self.canvas.visible_keys(),
             "order": self.canvas.keys(),
         }
+        if line_widths:
+            result["line_widths"] = line_widths
+        return result
 
     def apply_plot_settings(self, settings: dict | None) -> None:
         """恢复预设里的模式 / 颜色 / 线型 / 可见性（不取数）。"""
@@ -3532,6 +4095,7 @@ class PreviewWindow(QWidget):
             super().closeEvent(event)
             return
         self._closed = True
+        self._session_gen += 1
         self._prefetch_timer.stop()
         self._settings_timer.stop()
         self._save_view_settings_now()
@@ -3580,6 +4144,12 @@ class PreviewWindow(QWidget):
 class PlotScrollArea(QScrollArea):
     """滚轮默认交给画布做缩放；按住 Alt 滚轮或纵向滚动条可上下滚动多车道。"""
 
+    def scrollContentsBy(self, dx: int, dy: int) -> None:  # noqa: N802 - Qt 命名
+        super().scrollContentsBy(dx, dy)
+        canvas = self.widget()
+        if dy and isinstance(canvas, PlotCanvas) and canvas.mode == "lanes":
+            canvas.update()
+
     def wheelEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         canvas = self.widget()
         if isinstance(canvas, PlotCanvas):
@@ -3592,3 +4162,2516 @@ class PlotScrollArea(QScrollArea):
             event.accept()
             return
         super().wheelEvent(event)
+
+
+# ---------------------------------------------------------------------------
+# 辅助：小色点图标 & SlideDrawer 兼容加载
+# ---------------------------------------------------------------------------
+def _color_dot_icon(color_hex: str, size: int = 10) -> QIcon:
+    """生成 2x HiDPI 圆形色点图标（供样式抽屉的目标曲线下拉框使用）。"""
+    dpr = 2
+    px = max(6, int(size))
+    pm = QPixmap(px * dpr, px * dpr)
+    pm.setDevicePixelRatio(float(dpr))
+    pm.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pm)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(color_hex))
+    margin = 1.0
+    painter.drawEllipse(QRectF(margin, margin, px - 2.0 * margin, px - 2.0 * margin))
+    painter.end()
+    return QIcon(pm)
+
+
+class _FallbackSlideDrawer(QWidget):
+    """当 ``gui/ui_kit.py`` 尚未就绪时的同契约最小抽屉容器（优先使用 ``ui_kit.SlideDrawer``）。"""
+
+    visibility_changed = Signal(bool)
+    page_changed = Signal(str)
+    close_requested = Signal()
+    width_changed = Signal(int)
+
+    def __init__(self, target_width: int = 304, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("slideDrawer")
+        self._target_width = max(200, int(target_width))
+        self._pages: dict[str, tuple[str, QWidget]] = {}
+        self._active: str | None = None
+        self._open = False
+        self.setFixedWidth(self._target_width)
+        self.setVisible(False)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self._header = QFrame(self)
+        self._header.setObjectName("drawerHeader")
+        h_row = QHBoxLayout(self._header)
+        h_row.setContentsMargins(12, 8, 8, 8)
+        h_row.setSpacing(6)
+        self._title = QLabel("", self._header)
+        self._title.setObjectName("drawerTitle")
+        h_row.addWidget(self._title, 1)
+        self._btn_close = QToolButton(self._header)
+        self._btn_close.setObjectName("panelActionBtn")
+        self._btn_close.setFixedSize(24, 24)
+        self._btn_close.setToolTip("关闭抽屉")
+        self._btn_close.clicked.connect(self._on_close_clicked)
+        h_row.addWidget(self._btn_close, 0)
+        outer.addWidget(self._header, 0)
+
+        self._stack = QStackedWidget(self)
+        outer.addWidget(self._stack, 1)
+        self.apply_theme()
+
+    def register_page(self, name: str, title: str, widget: QWidget) -> None:
+        self._pages[name] = (title, widget)
+        self._stack.addWidget(widget)
+
+    def open_page(self, name: str) -> None:
+        if name not in self._pages:
+            return
+        title, widget = self._pages[name]
+        self._title.setText(title)
+        self._stack.setCurrentWidget(widget)
+        page_diff = (self._active != name)
+        was_open = self._open
+        self._active = name
+        self._open = True
+        self.setVisible(True)
+        self.width_changed.emit(int(self._target_width))
+        if page_diff:
+            self.page_changed.emit(name)
+        if not was_open:
+            self.visibility_changed.emit(True)
+
+    def close_drawer(self) -> None:
+        if not self._open:
+            return
+        self._open = False
+        self.setVisible(False)
+        self.width_changed.emit(0)
+        self.visibility_changed.emit(False)
+
+    def toggle_page(self, name: str) -> None:
+        if self._open and self._active == name:
+            self.close_drawer()
+        else:
+            self.open_page(name)
+
+    def active_page(self) -> str | None:
+        return self._active if self._open else None
+
+    def is_open(self) -> bool:
+        return self._open
+
+    def is_animating(self) -> bool:
+        return False
+
+    def apply_theme(self) -> None:
+        pal = theme_tokens.current()
+        self._btn_close.setIcon(ui_icons.icon("x", size=13))
+        self.setStyleSheet(
+            f"QWidget#slideDrawer {{ background: {pal.surface}; border-left: 1px solid {pal.border}; }}"
+            f"QFrame#drawerHeader {{ background: {pal.surface_header}; "
+            f"border-bottom: 1px solid {pal.border}; }}"
+            f"QLabel#drawerTitle {{ color: {pal.text_primary}; font-weight: 600; font-size: 12px; }}"
+        )
+
+    def _on_close_clicked(self) -> None:
+        self.close_drawer()
+        self.close_requested.emit()
+
+
+def _create_slide_drawer(target_width: int = 304, parent: QWidget | None = None):
+    global ui_kit
+    if ui_kit is None:
+        try:
+            import ui_kit as _uk  # type: ignore
+            ui_kit = _uk
+        except ImportError:
+            try:
+                from gui import ui_kit as _uk  # type: ignore
+                ui_kit = _uk
+            except ImportError:
+                pass
+    if ui_kit is not None and hasattr(ui_kit, "SlideDrawer"):
+        return ui_kit.SlideDrawer(target_width=target_width, parent=parent)
+    return _FallbackSlideDrawer(target_width=target_width, parent=parent)
+
+
+# ---------------------------------------------------------------------------
+# 新增组件 1：MinimapScrubber（28px 概览缩略条）
+# ---------------------------------------------------------------------------
+class MinimapScrubber(QWidget):
+    """28px 高度的时间概览缩略条：淡色波形轮廓 + 视口选框平移/两端缩放/双击复位。"""
+
+    window_requested = Signal(float, float, bool)
+    fit_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("minimapScrubber")
+        self.setFixedHeight(28)
+        self.setMouseTracking(True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        self._full: list[float] = [0.0, 1.0]
+        self._view: list[float] = [0.0, 1.0]
+        self._overview: list[dict] = []
+        self._drag_mode: str | None = None  # "move" | "left" | "right"
+        self._drag_anchor_x: float = 0.0
+        self._drag_start_view: list[float] = [0.0, 1.0]
+
+    def set_range(self, full_t0: float, full_t1: float,
+                  view_t0: float, view_t1: float) -> None:
+        try:
+            f0, f1 = float(full_t0), float(full_t1)
+            v0, v1 = float(view_t0), float(view_t1)
+        except (TypeError, ValueError):
+            return
+        if not (math.isfinite(f0) and math.isfinite(f1) and f1 > f0):
+            f0, f1 = 0.0, 1.0
+        if not (math.isfinite(v0) and math.isfinite(v1) and v1 > v0):
+            v0, v1 = f0, f1
+        self._full = [f0, f1]
+        self._view = [max(f0, min(f1, v0)), max(f0, min(f1, v1))]
+        self.update()
+
+    def set_overview(self, series_list: list[dict]) -> None:
+        self._overview = list(series_list[:3]) if series_list else []
+        self.update()
+
+    def clear_overview(self) -> None:
+        self._overview.clear()
+        self.update()
+
+    def apply_theme(self) -> None:
+        for item in self._overview:
+            if item.get("color"):
+                item["color"] = _remap_theme_color(str(item["color"]))
+        self.update()
+
+    def _track_rect(self) -> QRectF:
+        return QRectF(8.0, 3.0, max(16.0, self.width() - 16.0), max(8.0, self.height() - 6.0))
+
+    def _selection_x_bounds(self, track: QRectF) -> tuple[float, float]:
+        full_span = max(1e-12, self._full[1] - self._full[0])
+        f0 = max(0.0, min(1.0, (self._view[0] - self._full[0]) / full_span))
+        f1 = max(0.0, min(1.0, (self._view[1] - self._full[0]) / full_span))
+        x0 = track.left() + f0 * track.width()
+        x1 = track.left() + f1 * track.width()
+        min_w = 12.0
+        if x1 - x0 < min_w:
+            mid = (x0 + x1) * 0.5
+            x0 = max(track.left(), min(track.right() - min_w, mid - min_w * 0.5))
+            x1 = min(track.right(), x0 + min_w)
+        return x0, x1
+
+    def _hit_mode(self, x: float) -> str:
+        track = self._track_rect()
+        x0, x1 = self._selection_x_bounds(track)
+        handle_tol = 6.0
+        if x1 - x0 <= 16.0:
+            if x0 - 2.0 <= x <= x1 + 2.0:
+                return "move"
+            return "jump"
+        if abs(x - x0) <= handle_tol:
+            return "left"
+        if abs(x - x1) <= handle_tol:
+            return "right"
+        if x0 < x < x1:
+            return "move"
+        return "jump"
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        del event
+        pal = theme_tokens.current()
+        is_light = pal.mode == theme_tokens.LIGHT_MODE
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        painter.fillRect(self.rect(), QColor(pal.surface_header))
+        painter.setPen(QPen(QColor(pal.border), 1.0))
+        painter.drawLine(QPointF(0.0, self.height() - 0.5),
+                         QPointF(self.width(), self.height() - 0.5))
+
+        track = self._track_rect()
+        if track.width() <= 8:
+            painter.end()
+            return
+
+        # 底层淡色概览波形（最多前 3 条）
+        full_t0, full_t1 = self._full
+        full_span = max(1e-12, full_t1 - full_t0)
+        painter.save()
+        painter.setClipRect(track)
+        for item in self._overview:
+            times = item.get("times") or []
+            means = item.get("means") or []
+            mins = item.get("mins") or []
+            maxs = item.get("maxs") or []
+            if not times:
+                continue
+            lo, hi = _safe_range(item.get("lo", 0.0), item.get("hi", 1.0))
+            span_y = hi - lo
+            col = QColor(str(item.get("color") or pal.accent))
+            col.setAlpha(92 if is_light else 110)
+            pen = QPen(col, 1.0)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            path = QPainterPath()
+            started = False
+            n = len(times)
+            step = max(1, n // max(60, int(track.width())))
+            for idx in range(0, n, step):
+                val = means[idx] if idx < len(means) and _finite(means[idx]) else None
+                if val is None:
+                    vlo = mins[idx] if idx < len(mins) and _finite(mins[idx]) else None
+                    vhi = maxs[idx] if idx < len(maxs) and _finite(maxs[idx]) else None
+                    if vlo is not None and vhi is not None:
+                        val = (float(vlo) + float(vhi)) * 0.5
+                    elif vlo is not None:
+                        val = float(vlo)
+                    elif vhi is not None:
+                        val = float(vhi)
+                if val is None or not _finite(val):
+                    continue
+                px = track.left() + (float(times[idx]) - full_t0) / full_span * track.width()
+                py = track.bottom() - (float(val) - lo) / span_y * track.height()
+                py = max(track.top() + 1.0, min(track.bottom() - 1.0, py))
+                if not started:
+                    path.moveTo(px, py)
+                    started = True
+                else:
+                    path.lineTo(px, py)
+            if started:
+                painter.drawPath(path)
+        painter.restore()
+
+        # 选框与两侧淡暗遮罩
+        x0, x1 = self._selection_x_bounds(track)
+        scrim = QColor(15, 23, 42, 22) if is_light else QColor(0, 0, 0, 86)
+        if x0 > track.left():
+            painter.fillRect(QRectF(track.left(), track.top(), x0 - track.left(), track.height()), scrim)
+        if x1 < track.right():
+            painter.fillRect(QRectF(x1, track.top(), track.right() - x1, track.height()), scrim)
+
+        sel_rect = QRectF(x0, track.top(), max(2.0, x1 - x0), track.height())
+        accent = QColor(pal.accent)
+        sel_fill = QColor(accent)
+        sel_fill.setAlpha(28 if is_light else 40)
+        painter.setPen(QPen(accent, 1.2))
+        painter.setBrush(sel_fill)
+        painter.drawRoundedRect(sel_rect, 3.0, 3.0)
+
+        # 左右拉伸把手
+        handle_h = min(12.0, max(6.0, track.height() - 6.0))
+        handle_y = track.center().y() - handle_h * 0.5
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(accent)
+        painter.drawRoundedRect(QRectF(x0 - 1.5, handle_y, 3.5, handle_h), 1.5, 1.5)
+        painter.drawRoundedRect(QRectF(x1 - 2.0, handle_y, 3.5, handle_h), 1.5, 1.5)
+        painter.end()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+        track = self._track_rect()
+        if track.width() <= 4:
+            return
+        x = float(event.position().x())
+        mode = self._hit_mode(x)
+        full_span = max(1e-12, self._full[1] - self._full[0])
+        if mode == "jump":
+            frac = max(0.0, min(1.0, (x - track.left()) / track.width()))
+            center = self._full[0] + frac * full_span
+            span = self._view[1] - self._view[0]
+            new_t0 = max(self._full[0], min(self._full[1] - span, center - span * 0.5))
+            new_t1 = min(self._full[1], new_t0 + span)
+            self._view = [new_t0, new_t1]
+            self._drag_mode = "move"
+            self._drag_anchor_x = x
+            self._drag_start_view = [new_t0, new_t1]
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self.update()
+            self.window_requested.emit(new_t0, new_t1, True)
+            event.accept()
+            return
+        self._drag_mode = mode
+        self._drag_anchor_x = x
+        self._drag_start_view = [self._view[0], self._view[1]]
+        if mode == "move":
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        else:
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+        event.accept()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        track = self._track_rect()
+        if track.width() <= 4:
+            return
+        x = float(event.position().x())
+        if self._drag_mode is None:
+            mode = self._hit_mode(x)
+            if mode in ("left", "right"):
+                self.setCursor(Qt.CursorShape.SizeHorCursor)
+            elif mode == "move":
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+            else:
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+            return
+        full_t0, full_t1 = self._full
+        full_span = max(1e-12, full_t1 - full_t0)
+        min_span = min(1e-4, full_span * MIN_SPAN_RATIO)
+        dt = (x - self._drag_anchor_x) / track.width() * full_span
+        s0, s1 = self._drag_start_view
+        if self._drag_mode == "move":
+            span = s1 - s0
+            n0 = max(full_t0, min(full_t1 - span, s0 + dt))
+            n1 = min(full_t1, n0 + span)
+        elif self._drag_mode == "left":
+            n1 = s1
+            n0 = max(full_t0, min(n1 - min_span, s0 + dt))
+        else:
+            n0 = s0
+            n1 = min(full_t1, max(n0 + min_span, s1 + dt))
+        self._view = [n0, n1]
+        self.update()
+        self.window_requested.emit(n0, n1, True)
+        event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_mode is not None:
+            self._drag_mode = None
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self.window_requested.emit(self._view[0], self._view[1], False)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_mode = None
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self.fit_requested.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
+# ---------------------------------------------------------------------------
+# 新增组件 2：CursorReadoutDrawer（A/B 游标读数抽屉）
+# ---------------------------------------------------------------------------
+class _CursorReadoutRow(QFrame):
+    """单条可见信号的游标读数行（悬停高亮对应曲线，零额外内核查询）。"""
+
+    hovered = Signal(str)
+
+    def __init__(self, key: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.key = key
+        self.setObjectName("cursorReadoutRow")
+        self.setMouseTracking(True)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 6, 10, 6)
+        root.setSpacing(3)
+
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(6)
+        self._dot = QLabel(self)
+        self._dot.setFixedSize(8, 8)
+        top.addWidget(self._dot, 0)
+
+        self._name = QLabel(self)
+        self._name.setObjectName("cursorRowName")
+        self._name.setTextFormat(Qt.TextFormat.PlainText)
+        self._name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        top.addWidget(self._name, 1)
+
+        self._unit = QLabel(self)
+        self._unit.setObjectName("cursorRowUnit")
+        self._unit.setTextFormat(Qt.TextFormat.PlainText)
+        top.addWidget(self._unit, 0)
+        root.addLayout(top)
+
+        vals = QHBoxLayout()
+        vals.setContentsMargins(14, 0, 0, 0)
+        vals.setSpacing(6)
+        self._val_a = QLabel("—", self)
+        self._val_b = QLabel("—", self)
+        self._val_d = QLabel("—", self)
+        for lbl, obj in ((self._val_a, "cursorVal"),
+                         (self._val_b, "cursorVal"),
+                         (self._val_d, "cursorDelta")):
+            lbl.setObjectName(obj)
+            lbl.setTextFormat(Qt.TextFormat.PlainText)
+            lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            vals.addWidget(lbl, 1)
+        root.addLayout(vals)
+
+    def update_row(self, row: dict, *, show_hover: bool = False) -> None:
+        color = str(row.get("color") or theme_tokens.current().accent)
+        self._dot.setStyleSheet(
+            f"background-color: {color}; border-radius: 4px; "
+            f"min-width: 8px; max-width: 8px; min-height: 8px; max-height: 8px;"
+        )
+        self._name.setText(str(row.get("name") or self.key))
+        unit = str(row.get("unit") or "").strip()
+        self._unit.setText(unit)
+        self._unit.setVisible(bool(unit))
+
+        if show_hover:
+            hv = row.get("hover_val")
+            self._val_a.setText(_fmt_num(hv, 4) if hv is not None else "—")
+            self._val_b.setText("—")
+            self._val_d.setText("—")
+        else:
+            va = row.get("val_a")
+            vb = row.get("val_b")
+            vd = row.get("delta")
+            self._val_a.setText(_fmt_num(va, 4) if va is not None else "—")
+            self._val_b.setText(_fmt_num(vb, 4) if vb is not None else "—")
+            if vd is not None and _finite(vd):
+                sign = "+" if float(vd) > 0 else ""
+                self._val_d.setText(f"{sign}{_fmt_num(vd, 4)}")
+            else:
+                self._val_d.setText("—")
+
+    def enterEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        self.hovered.emit(self.key)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        self.hovered.emit("")
+        super().leaveEvent(event)
+
+
+class CursorReadoutDrawer(QWidget):
+    """右侧 A/B 游标结构化读数面板（适配 ~304px SlideDrawer，展示全部可见信号）。"""
+
+    row_hovered = Signal(str)
+    clear_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("cursorReadoutDrawer")
+        self._rows: dict[str, _CursorReadoutRow] = {}
+        self._row_order: list[str] = []
+        self._last_payload: dict = {}
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(10, 10, 10, 10)
+        outer.setSpacing(8)
+
+        # 顶部 Δt / 频率摘要卡片
+        self._summary_card = QFrame(self)
+        self._summary_card.setObjectName("cursorSummaryCard")
+        s_lay = QVBoxLayout(self._summary_card)
+        s_lay.setContentsMargins(10, 8, 10, 8)
+        s_lay.setSpacing(4)
+
+        s_top = QHBoxLayout()
+        s_top.setContentsMargins(0, 0, 0, 0)
+        s_top.setSpacing(6)
+        self._lbl_dt = QLabel("点击波形放置 A / B 游标", self._summary_card)
+        self._lbl_dt.setObjectName("cursorDtValue")
+        s_top.addWidget(self._lbl_dt, 1)
+
+        self._lbl_freq = QLabel("", self._summary_card)
+        self._lbl_freq.setObjectName("cursorFreqValue")
+        self._lbl_freq.setVisible(False)
+        s_top.addWidget(self._lbl_freq, 0)
+
+        self._btn_clear = QToolButton(self._summary_card)
+        self._btn_clear.setObjectName("cursorClearBtn")
+        self._btn_clear.setText("清除")
+        self._btn_clear.setVisible(False)
+        self._btn_clear.clicked.connect(self.clear_requested.emit)
+        s_top.addWidget(self._btn_clear, 0)
+        s_lay.addLayout(s_top)
+
+        self._lbl_ab_meta = QLabel("", self._summary_card)
+        self._lbl_ab_meta.setObjectName("cursorAbMeta")
+        self._lbl_ab_meta.setVisible(False)
+        s_lay.addWidget(self._lbl_ab_meta)
+        outer.addWidget(self._summary_card, 0)
+
+        # 表头：A · <tA> / B · <tB> / Δ
+        self._hdr = QFrame(self)
+        self._hdr.setObjectName("cursorTableHeader")
+        h_lay = QHBoxLayout(self._hdr)
+        h_lay.setContentsMargins(24, 4, 10, 4)
+        h_lay.setSpacing(6)
+        self._col_a = QLabel("A", self._hdr)
+        self._col_b = QLabel("B", self._hdr)
+        self._col_d = QLabel("Δ", self._hdr)
+        for lbl in (self._col_a, self._col_b, self._col_d):
+            lbl.setObjectName("cursorColHeader")
+            lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            h_lay.addWidget(lbl, 1)
+        outer.addWidget(self._hdr, 0)
+
+        # 可滚动读数表体
+        self._scroll = QScrollArea(self)
+        self._scroll.setObjectName("cursorTableScroll")
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        self._body = QWidget(self._scroll)
+        self._body.setObjectName("cursorTableBody")
+        self._body_layout = QVBoxLayout(self._body)
+        self._body_layout.setContentsMargins(0, 0, 0, 0)
+        self._body_layout.setSpacing(2)
+        self._empty_lbl = QLabel("暂无可见信号", self._body)
+        self._empty_lbl.setObjectName("cursorEmptyLabel")
+        self._empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_lbl.setVisible(False)
+        self._body_layout.addWidget(self._empty_lbl)
+        self._body_layout.addStretch(1)
+        self._scroll.setWidget(self._body)
+        outer.addWidget(self._scroll, 1)
+
+        self.apply_theme()
+
+    def update_data(self, payload: dict) -> None:
+        self._last_payload = dict(payload or {})
+        ca = self._last_payload.get("cursor_a")
+        cb = self._last_payload.get("cursor_b")
+        dt = self._last_payload.get("dt")
+        freq = self._last_payload.get("freq_hz")
+        hover_t = self._last_payload.get("hover_t")
+        fmt = str(self._last_payload.get("time_format") or "relative_s")
+        t_min_str = str(self._last_payload.get("t_min_str") or "")
+        raw_min = float(self._last_payload.get("raw_min") or 0.0)
+        rows = list(self._last_payload.get("rows") or [])
+
+        def _fmt_t(val: float | None) -> str:
+            if val is None or not _finite(val):
+                return "—"
+            return format_tick_time(float(val), fmt, t_min_str or None, decimals=3, raw_min=raw_min)
+
+        has_a = ca is not None and _finite(ca)
+        has_b = cb is not None and _finite(cb)
+        if has_a and has_b and dt is not None and _finite(dt):
+            abs_dt = abs(float(dt))
+            dt_text = (f"{float(dt) * 1000.0:.3f} ms" if abs_dt < 1.0
+                       else f"{float(dt):.3f} s")
+            self._lbl_dt.setText(f"Δt  {dt_text}")
+            if freq is not None and _finite(freq):
+                f_val = float(freq)
+                self._lbl_freq.setText(f"{f_val:.3f} Hz" if f_val < 100.0 else f"{f_val:.1f} Hz")
+                self._lbl_freq.setVisible(True)
+            else:
+                self._lbl_freq.setVisible(False)
+            self._btn_clear.setVisible(True)
+            self._lbl_ab_meta.setText(f"A {_fmt_t(ca)}  →  B {_fmt_t(cb)}")
+            self._lbl_ab_meta.setVisible(True)
+            self._col_a.setText(f"A · {_fmt_t(ca)}")
+            self._col_b.setText(f"B · {_fmt_t(cb)}")
+            self._col_d.setText("Δ")
+            show_hover = False
+        elif has_a:
+            self._lbl_dt.setText(f"A · {_fmt_t(ca)}")
+            self._lbl_freq.setText("点击放置 B")
+            self._lbl_freq.setVisible(True)
+            self._btn_clear.setVisible(True)
+            self._lbl_ab_meta.setVisible(False)
+            self._col_a.setText(f"A · {_fmt_t(ca)}")
+            self._col_b.setText("B · —")
+            self._col_d.setText("Δ")
+            show_hover = False
+        elif has_b:
+            self._lbl_dt.setText(f"B · {_fmt_t(cb)}")
+            self._lbl_freq.setText("点击放置 A")
+            self._lbl_freq.setVisible(True)
+            self._btn_clear.setVisible(True)
+            self._lbl_ab_meta.setVisible(False)
+            self._col_a.setText("A · —")
+            self._col_b.setText(f"B · {_fmt_t(cb)}")
+            self._col_d.setText("Δ")
+            show_hover = False
+        else:
+            self._lbl_dt.setText("点击波形放置 A / B 游标")
+            self._lbl_freq.setVisible(False)
+            self._btn_clear.setVisible(False)
+            if hover_t is not None and _finite(hover_t):
+                self._lbl_ab_meta.setText(f"当前光标 t = {_fmt_t(hover_t)}")
+                self._lbl_ab_meta.setVisible(True)
+                self._col_a.setText(f"光标 · {_fmt_t(hover_t)}")
+            else:
+                self._lbl_ab_meta.setVisible(False)
+                self._col_a.setText("A")
+            self._col_b.setText("B")
+            self._col_d.setText("Δ")
+            show_hover = (hover_t is not None and _finite(hover_t))
+
+        keys = [str(r.get("key") or "") for r in rows if r.get("key")]
+        if keys != self._row_order:
+            self._rebuild_rows(keys)
+        self._empty_lbl.setVisible(not keys)
+        for item in rows:
+            key = str(item.get("key") or "")
+            widget = self._rows.get(key)
+            if widget is not None:
+                widget.update_row(item, show_hover=show_hover)
+
+    def _rebuild_rows(self, keys: list[str]) -> None:
+        for old in self._rows.values():
+            self._body_layout.removeWidget(old)
+            old.hide()
+            old.setParent(None)
+            old.deleteLater()
+        self._rows.clear()
+        self._row_order = list(keys)
+        for idx, key in enumerate(self._row_order):
+            row = _CursorReadoutRow(key, self._body)
+            row.hovered.connect(self.row_hovered.emit)
+            # 插入到 empty_lbl 之后、stretch 之前
+            self._body_layout.insertWidget(idx + 1, row)
+            self._rows[key] = row
+
+    def apply_theme(self) -> None:
+        pal = theme_tokens.current()
+        mono = '"JetBrains Mono", "SF Mono", "Menlo", "Consolas", monospace'
+        self.setStyleSheet(
+            f"QWidget#cursorReadoutDrawer {{ background: {pal.surface}; }}"
+            f"QFrame#cursorSummaryCard {{ background: {pal.surface_header}; "
+            f"border: 1px solid {pal.border}; border-radius: 8px; }}"
+            f"QLabel#cursorDtValue {{ color: {pal.text_primary}; font-size: 13px; font-weight: 700; "
+            f"font-family: {mono}; }}"
+            f"QLabel#cursorFreqValue {{ color: {pal.text_muted}; font-size: 11px; "
+            f"font-family: {mono}; }}"
+            f"QLabel#cursorAbMeta {{ color: {pal.text_secondary}; font-size: 11px; "
+            f"font-family: {mono}; }}"
+            f"QToolButton#cursorClearBtn {{ color: {pal.text_secondary}; background: transparent; "
+            f"border: 1px solid {pal.border}; border-radius: 4px; padding: 1px 6px; font-size: 11px; }}"
+            f"QToolButton#cursorClearBtn:hover {{ color: {pal.text_primary}; background: {pal.hover}; "
+            f"border-color: {pal.border_hover}; }}"
+            f"QFrame#cursorTableHeader {{ border-bottom: 1px solid {pal.border}; }}"
+            f"QLabel#cursorColHeader {{ color: {pal.text_muted}; font-size: 10px; font-weight: 600; "
+            f"font-family: {mono}; }}"
+            f"QScrollArea#cursorTableScroll, QWidget#cursorTableBody {{ background: transparent; }}"
+            f"QFrame#cursorReadoutRow {{ background: transparent; border-radius: 6px; "
+            f"border-bottom: 1px solid {pal.border}; }}"
+            f"QFrame#cursorReadoutRow:hover {{ background: {pal.row_hover}; }}"
+            f"QLabel#cursorRowName {{ color: {pal.text_primary}; font-size: 12px; font-weight: 600; }}"
+            f"QLabel#cursorRowUnit {{ color: {pal.text_muted}; font-size: 11px; }}"
+            f"QLabel#cursorVal {{ color: {pal.text_secondary}; font-size: 11px; font-family: {mono}; }}"
+            f"QLabel#cursorDelta {{ color: {pal.accent}; font-size: 11px; font-weight: 600; "
+            f"font-family: {mono}; }}"
+            f"QLabel#cursorEmptyLabel {{ color: {pal.text_muted}; font-size: 12px; padding: 24px 8px; }}"
+        )
+        if self._last_payload:
+            self.update_data(self._last_payload)
+
+
+# ---------------------------------------------------------------------------
+# 新增组件 3：ChartStyleDrawer（Excel 式右侧曲线与图表样式抽屉）
+# ---------------------------------------------------------------------------
+class ChartStyleDrawer(QWidget):
+    """右侧曲线与图表格式设置面板（目标曲线 / 配色 / 线型 / 线宽 / Y 轴 / 时间轴）。"""
+
+    color_changed = Signal(str, str)
+    line_style_changed = Signal(str, str)
+    line_width_changed = Signal(str, float)
+    mean_toggled = Signal(bool)
+    y_range_changed = Signal(str, object, object)
+    time_format_changed = Signal(str)
+    minimap_toggled = Signal(bool)
+    target_changed = Signal(str)
+
+    def __init__(self, *, time_choices: list[tuple[str, str]] | None = None,
+                 parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("chartStyleDrawer")
+        self._series_items: list[dict] = []
+        self._series_by_key: dict[str, dict] = {}
+        self._selected_key: str | None = None
+        self._time_choices = list(time_choices or TIME_FORMAT_CHOICES)
+        self._guard = False
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        scroll = QScrollArea(self)
+        scroll.setObjectName("chartStyleScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        outer.addWidget(scroll, 1)
+
+        body = QWidget(scroll)
+        body.setObjectName("chartStyleBody")
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(12, 12, 12, 16)
+        lay.setSpacing(12)
+
+        # ---- Section 1: 当前选中曲线 ----
+        sec1 = QLabel("当前选中曲线", body)
+        sec1.setObjectName("drawerSectionTitle")
+        lay.addWidget(sec1)
+
+        self.combo_target = QComboBox(body)
+        self.combo_target.setObjectName("styleTargetCombo")
+        self.combo_target.setIconSize(QSize(10, 10))
+        self.combo_target.currentIndexChanged.connect(self._on_target_index_changed)
+        lay.addWidget(self.combo_target)
+
+        # 颜色色板（2×6 Tableau 10 + 自定义色按钮）
+        lbl_col = QLabel("曲线颜色", body)
+        lbl_col.setObjectName("styleFieldLabel")
+        lay.addWidget(lbl_col)
+
+        swatch_wrap = QWidget(body)
+        swatch_grid = QGridLayout(swatch_wrap)
+        swatch_grid.setContentsMargins(0, 0, 0, 0)
+        swatch_grid.setHorizontalSpacing(6)
+        swatch_grid.setVerticalSpacing(6)
+        self._swatch_buttons: list[tuple[QPushButton, str]] = []
+        palette = theme_tokens.current().series_palette
+        for idx, hex_col in enumerate(palette):
+            btn = QPushButton(swatch_wrap)
+            btn.setObjectName("styleColorSwatch")
+            btn.setFixedSize(22, 22)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _checked=False, i=idx: self._on_swatch_clicked(i))
+            swatch_grid.addWidget(btn, idx // 6, idx % 6)
+            self._swatch_buttons.append((btn, hex_col))
+        self._btn_custom_color = QPushButton("…", swatch_wrap)
+        self._btn_custom_color.setObjectName("styleCustomColorBtn")
+        self._btn_custom_color.setFixedSize(22, 22)
+        self._btn_custom_color.setToolTip("自定义颜色…")
+        self._btn_custom_color.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_custom_color.clicked.connect(self._on_pick_custom_color)
+        swatch_grid.addWidget(self._btn_custom_color, 1, 6)
+        swatch_grid.setColumnStretch(7, 1)
+        lay.addWidget(swatch_wrap)
+
+        # 线型分段按钮：折线 | 阶梯 | 散点
+        lbl_ls = QLabel("线型", body)
+        lbl_ls.setObjectName("styleFieldLabel")
+        lay.addWidget(lbl_ls)
+
+        seg_frame = QFrame(body)
+        seg_frame.setObjectName("styleSegGroup")
+        seg_row = QHBoxLayout(seg_frame)
+        seg_row.setContentsMargins(2, 2, 2, 2)
+        seg_row.setSpacing(2)
+        self._line_style_btns: dict[str, QToolButton] = {}
+        for short_label, value in (("折线", "line"), ("阶梯", "step"), ("散点", "scatter")):
+            b = QToolButton(seg_frame)
+            b.setObjectName("styleSegBtn")
+            b.setText(short_label)
+            b.setCheckable(True)
+            b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            b.setFixedHeight(26)
+            b.clicked.connect(lambda _c=False, v=value: self._on_line_style_clicked(v))
+            seg_row.addWidget(b, 1)
+            self._line_style_btns[value] = b
+        lay.addWidget(seg_frame)
+
+        # 线宽滑条（1.0 - 3.5 px）
+        lw_hdr = QHBoxLayout()
+        lw_hdr.setContentsMargins(0, 0, 0, 0)
+        lbl_lw = QLabel("线宽", body)
+        lbl_lw.setObjectName("styleFieldLabel")
+        lw_hdr.addWidget(lbl_lw)
+        lw_hdr.addStretch(1)
+        self._lbl_lw_val = QLabel("1.5 px", body)
+        self._lbl_lw_val.setObjectName("styleMonoVal")
+        lw_hdr.addWidget(self._lbl_lw_val)
+        lay.addLayout(lw_hdr)
+
+        self.slider_width = QSlider(Qt.Orientation.Horizontal, body)
+        self.slider_width.setObjectName("styleWidthSlider")
+        self.slider_width.setRange(10, 35)  # 1.0 .. 3.5 px
+        self.slider_width.setSingleStep(1)
+        self.slider_width.setPageStep(5)
+        self.slider_width.setValue(15)
+        self.slider_width.valueChanged.connect(self._on_width_slider_changed)
+        lay.addWidget(self.slider_width)
+
+        self.chk_mean = QCheckBox("叠加均值线", body)
+        self.chk_mean.setChecked(True)
+        self.chk_mean.toggled.connect(self._on_mean_toggled)
+        lay.addWidget(self.chk_mean)
+
+        lay.addWidget(self._make_divider(body))
+
+        # ---- Section 2: Y 轴范围 ----
+        sec2 = QLabel("Y 轴范围", body)
+        sec2.setObjectName("drawerSectionTitle")
+        lay.addWidget(sec2)
+
+        self.chk_y_auto = QCheckBox("自动适配", body)
+        self.chk_y_auto.setChecked(True)
+        self.chk_y_auto.toggled.connect(self._on_y_auto_toggled)
+        lay.addWidget(self.chk_y_auto)
+
+        self._y_manual_wrap = QWidget(body)
+        y_grid = QGridLayout(self._y_manual_wrap)
+        y_grid.setContentsMargins(0, 2, 0, 0)
+        y_grid.setHorizontalSpacing(8)
+        y_grid.setVerticalSpacing(4)
+        lbl_ymin = QLabel("最小值", self._y_manual_wrap)
+        lbl_ymin.setObjectName("styleFieldLabel")
+        lbl_ymax = QLabel("最大值", self._y_manual_wrap)
+        lbl_ymax.setObjectName("styleFieldLabel")
+        self.edit_y_min = QLineEdit(self._y_manual_wrap)
+        self.edit_y_min.setObjectName("styleNumInput")
+        self.edit_y_max = QLineEdit(self._y_manual_wrap)
+        self.edit_y_max.setObjectName("styleNumInput")
+        for edit in (self.edit_y_min, self.edit_y_max):
+            val = QDoubleValidator(edit)
+            val.setNotation(QDoubleValidator.Notation.StandardNotation)
+            edit.setValidator(val)
+            edit.editingFinished.connect(self._apply_manual_y_range)
+            edit.returnPressed.connect(self._apply_manual_y_range)
+        y_grid.addWidget(lbl_ymin, 0, 0)
+        y_grid.addWidget(lbl_ymax, 0, 1)
+        y_grid.addWidget(self.edit_y_min, 1, 0)
+        y_grid.addWidget(self.edit_y_max, 1, 1)
+        self._y_manual_wrap.setVisible(False)
+        lay.addWidget(self._y_manual_wrap)
+
+        lay.addWidget(self._make_divider(body))
+
+        # ---- Section 3: 时间轴 ----
+        sec3 = QLabel("时间轴", body)
+        sec3.setObjectName("drawerSectionTitle")
+        lay.addWidget(sec3)
+
+        lbl_tf = QLabel("时间口径", body)
+        lbl_tf.setObjectName("styleFieldLabel")
+        lay.addWidget(lbl_tf)
+
+        self.combo_time = QComboBox(body)
+        self.combo_time.setObjectName("styleTimeCombo")
+        self._populate_time_choices()
+        self.combo_time.currentIndexChanged.connect(self._on_time_combo_changed)
+        lay.addWidget(self.combo_time)
+
+        self.chk_minimap = QCheckBox("概览缩略条", body)
+        self.chk_minimap.setChecked(False)
+        self.chk_minimap.toggled.connect(self._on_minimap_toggled)
+        lay.addWidget(self.chk_minimap)
+
+        lay.addStretch(1)
+        scroll.setWidget(body)
+        self.apply_theme()
+        self._sync_controls_enabled()
+
+    @staticmethod
+    def _make_divider(parent: QWidget) -> QFrame:
+        line = QFrame(parent)
+        line.setObjectName("drawerDivider")
+        line.setFrameShape(QFrame.Shape.HLine)
+        line.setFixedHeight(1)
+        return line
+
+    def _populate_time_choices(self) -> None:
+        self._guard = True
+        try:
+            self.combo_time.clear()
+            for label, value in self._time_choices:
+                self.combo_time.addItem(label, value)
+        finally:
+            self._guard = False
+
+    def set_time_choices(self, choices: list[tuple[str, str]]) -> None:
+        current = self.combo_time.currentData()
+        self._time_choices = list(choices or TIME_FORMAT_CHOICES)
+        self._populate_time_choices()
+        if current:
+            self.set_global_state(time_format=str(current))
+
+    def set_series_list(self, series_items: list[dict],
+                        selected_key: str | None = None) -> None:
+        self._series_items = [dict(item) for item in (series_items or [])]
+        self._series_by_key = {str(item["key"]): item for item in self._series_items if item.get("key")}
+        if selected_key and selected_key in self._series_by_key:
+            self._selected_key = selected_key
+        elif self._selected_key not in self._series_by_key:
+            self._selected_key = self._series_items[0]["key"] if self._series_items else None
+        self._guard = True
+        try:
+            self.combo_target.clear()
+            if not self._series_items:
+                self.combo_target.addItem("暂无可见曲线", "")
+            else:
+                target_idx = 0
+                for idx, item in enumerate(self._series_items):
+                    key = str(item["key"])
+                    name = str(item.get("name") or key)
+                    unit = str(item.get("unit") or "").strip()
+                    label = f"{name} [{unit}]" if unit else name
+                    color = str(item.get("color") or theme_tokens.current().accent)
+                    self.combo_target.addItem(_color_dot_icon(color, 10), label, key)
+                    if key == self._selected_key:
+                        target_idx = idx
+                self.combo_target.setCurrentIndex(target_idx)
+        finally:
+            self._guard = False
+        self._sync_controls_enabled()
+        self._load_selected_into_controls()
+
+    def select_series(self, key: str | None) -> None:
+        if not key or key not in self._series_by_key:
+            return
+        self._selected_key = key
+        self._guard = True
+        try:
+            for idx in range(self.combo_target.count()):
+                if self.combo_target.itemData(idx) == key:
+                    self.combo_target.setCurrentIndex(idx)
+                    break
+        finally:
+            self._guard = False
+        self._load_selected_into_controls()
+
+    def sync_series_state(self, key: str, *, color: str | None = None,
+                          line_style: str | None = None,
+                          line_width: float | None = None,
+                          y_override: tuple[float, float] | None = None,
+                          y_auto: tuple[float, float] | None = None,
+                          update_override: bool = False) -> None:
+        item = self._series_by_key.get(key)
+        if item is None:
+            return
+        if color is not None:
+            item["color"] = color
+            for idx in range(self.combo_target.count()):
+                if self.combo_target.itemData(idx) == key:
+                    self.combo_target.setItemIcon(idx, _color_dot_icon(color, 10))
+                    break
+        if line_style is not None:
+            item["line_style"] = line_style
+        if line_width is not None:
+            item["line_width"] = float(line_width)
+        if y_auto is not None:
+            item["y_auto"] = y_auto
+        if update_override:
+            item["y_override"] = y_override
+        if key == self._selected_key:
+            self._load_selected_into_controls()
+
+    def set_global_state(self, *, show_mean: bool | None = None,
+                         time_format: str | None = None,
+                         minimap_visible: bool | None = None) -> None:
+        self._guard = True
+        try:
+            if show_mean is not None:
+                self.chk_mean.setChecked(bool(show_mean))
+            if time_format is not None:
+                for idx in range(self.combo_time.count()):
+                    if self.combo_time.itemData(idx) == time_format:
+                        self.combo_time.setCurrentIndex(idx)
+                        break
+            if minimap_visible is not None:
+                self.chk_minimap.setChecked(bool(minimap_visible))
+        finally:
+            self._guard = False
+
+    def _sync_controls_enabled(self) -> None:
+        has_target = bool(self._selected_key and self._selected_key in self._series_by_key)
+        self.combo_target.setEnabled(has_target)
+        for btn, _c in self._swatch_buttons:
+            btn.setEnabled(has_target)
+        self._btn_custom_color.setEnabled(has_target)
+        for btn in self._line_style_btns.values():
+            btn.setEnabled(has_target)
+        self.slider_width.setEnabled(has_target)
+        self.chk_y_auto.setEnabled(has_target)
+        self._y_manual_wrap.setEnabled(has_target)
+
+    def _load_selected_into_controls(self) -> None:
+        item = self._series_by_key.get(self._selected_key or "")
+        self._guard = True
+        try:
+            if item is None:
+                self._refresh_swatch_styles("")
+                for val, btn in self._line_style_btns.items():
+                    btn.setChecked(val == "line")
+                self.slider_width.setValue(15)
+                self._lbl_lw_val.setText("1.5 px")
+                self.chk_y_auto.setChecked(True)
+                self._y_manual_wrap.setVisible(False)
+                return
+            color = str(item.get("color") or "")
+            self._refresh_swatch_styles(color)
+            ls = str(item.get("line_style") or "line")
+            for val, btn in self._line_style_btns.items():
+                btn.setChecked(val == ls)
+            lw = max(1.0, min(3.5, float(item.get("line_width", 1.5) or 1.5)))
+            self.slider_width.setValue(int(round(lw * 10)))
+            self._lbl_lw_val.setText(f"{lw:.1f} px")
+            y_ov = item.get("y_override")
+            is_auto = (y_ov is None)
+            self.chk_y_auto.setChecked(is_auto)
+            self._y_manual_wrap.setVisible(not is_auto)
+            lo_hi = y_ov if y_ov is not None else item.get("y_auto")
+            if lo_hi and len(lo_hi) == 2:
+                self.edit_y_min.setText(_fmt_num(lo_hi[0], 6))
+                self.edit_y_max.setText(_fmt_num(lo_hi[1], 6))
+            else:
+                self.edit_y_min.setText("")
+                self.edit_y_max.setText("")
+        finally:
+            self._guard = False
+
+    def _refresh_swatch_styles(self, active_color: str) -> None:
+        pal = theme_tokens.current()
+        is_light = pal.mode == theme_tokens.LIGHT_MODE
+        active_norm = active_color.strip().lower()
+        ring = "rgba(0, 0, 0, 0.16)" if is_light else "rgba(255, 255, 255, 0.22)"
+        sel_ring = pal.text_primary
+        palette = pal.series_palette
+        for idx, (btn, _old_col) in enumerate(self._swatch_buttons):
+            hex_col = palette[idx % len(palette)]
+            self._swatch_buttons[idx] = (btn, hex_col)
+            btn.setProperty("swatchColor", hex_col)
+            is_sel = (hex_col.lower() == active_norm)
+            bw = "2px" if is_sel else "1px"
+            bc = sel_ring if is_sel else ring
+            btn.setStyleSheet(
+                f"QPushButton#styleColorSwatch {{ background-color: {hex_col}; "
+                f"border: {bw} solid {bc}; border-radius: 5px; padding: 0px; }}"
+                f"QPushButton#styleColorSwatch:hover {{ border: 2px solid {sel_ring}; }}"
+            )
+
+    def _on_target_index_changed(self, index: int) -> None:
+        if self._guard:
+            return
+        key = str(self.combo_target.itemData(index) or "")
+        if key and key in self._series_by_key:
+            self._selected_key = key
+            self._load_selected_into_controls()
+            self.target_changed.emit(key)
+
+    def _on_swatch_clicked(self, index: int) -> None:
+        if self._guard or not self._selected_key or index >= len(self._swatch_buttons):
+            return
+        hex_col = self._swatch_buttons[index][1]
+        self.sync_series_state(self._selected_key, color=hex_col)
+        self.color_changed.emit(self._selected_key, hex_col)
+
+    def _on_pick_custom_color(self) -> None:
+        if self._guard or not self._selected_key:
+            return
+        item = self._series_by_key.get(self._selected_key) or {}
+        current = QColor(str(item.get("color") or series_color(0)))
+        chosen = QColorDialog.getColor(current, self, "选择曲线颜色")
+        if chosen.isValid():
+            hex_col = chosen.name()
+            self.sync_series_state(self._selected_key, color=hex_col)
+            self.color_changed.emit(self._selected_key, hex_col)
+
+    def _on_line_style_clicked(self, value: str) -> None:
+        if self._guard or not self._selected_key:
+            return
+        self._guard = True
+        try:
+            for k, btn in self._line_style_btns.items():
+                btn.setChecked(k == value)
+        finally:
+            self._guard = False
+        if self._selected_key in self._series_by_key:
+            self._series_by_key[self._selected_key]["line_style"] = value
+        self.line_style_changed.emit(self._selected_key, value)
+
+    def _on_width_slider_changed(self, raw_value: int) -> None:
+        width = round(float(raw_value) / 10.0, 1)
+        self._lbl_lw_val.setText(f"{width:.1f} px")
+        if self._guard or not self._selected_key:
+            return
+        if self._selected_key in self._series_by_key:
+            self._series_by_key[self._selected_key]["line_width"] = width
+        self.line_width_changed.emit(self._selected_key, width)
+
+    def _on_mean_toggled(self, checked: bool) -> None:
+        if not self._guard:
+            self.mean_toggled.emit(bool(checked))
+
+    def _on_y_auto_toggled(self, checked: bool) -> None:
+        self._y_manual_wrap.setVisible(not checked)
+        if self._guard or not self._selected_key:
+            return
+        if checked:
+            if self._selected_key in self._series_by_key:
+                self._series_by_key[self._selected_key]["y_override"] = None
+            self.y_range_changed.emit(self._selected_key, None, None)
+        else:
+            item = self._series_by_key.get(self._selected_key) or {}
+            lo_hi = item.get("y_override") or item.get("y_auto")
+            if lo_hi and len(lo_hi) == 2:
+                self.edit_y_min.setText(_fmt_num(lo_hi[0], 6))
+                self.edit_y_max.setText(_fmt_num(lo_hi[1], 6))
+                self._apply_manual_y_range()
+
+    def _apply_manual_y_range(self) -> None:
+        if self._guard or not self._selected_key or self.chk_y_auto.isChecked():
+            return
+        try:
+            lo = float(self.edit_y_min.text().strip())
+            hi = float(self.edit_y_max.text().strip())
+        except ValueError:
+            return
+        if not (math.isfinite(lo) and math.isfinite(hi)) or hi <= lo:
+            return
+        if self._selected_key in self._series_by_key:
+            self._series_by_key[self._selected_key]["y_override"] = (lo, hi)
+        self.y_range_changed.emit(self._selected_key, lo, hi)
+
+    def _on_time_combo_changed(self, index: int) -> None:
+        if self._guard:
+            return
+        value = self.combo_time.itemData(index)
+        if value:
+            self.time_format_changed.emit(str(value))
+
+    def _on_minimap_toggled(self, checked: bool) -> None:
+        if not self._guard:
+            self.minimap_toggled.emit(bool(checked))
+
+    def apply_theme(self) -> None:
+        pal = theme_tokens.current()
+        mono = '"JetBrains Mono", "SF Mono", "Menlo", "Consolas", monospace'
+        self.setStyleSheet(
+            f"QWidget#chartStyleDrawer, QScrollArea#chartStyleScroll, QWidget#chartStyleBody "
+            f"{{ background: {pal.surface}; }}"
+            f"QLabel#drawerSectionTitle {{ color: {pal.text_muted}; font-size: 11px; "
+            f"font-weight: 700; letter-spacing: 0.4px; }}"
+            f"QLabel#styleFieldLabel {{ color: {pal.text_secondary}; font-size: 12px; }}"
+            f"QLabel#styleMonoVal {{ color: {pal.text_primary}; font-size: 11px; font-family: {mono}; }}"
+            f"QFrame#drawerDivider {{ background: {pal.border}; border: none; }}"
+            f"QFrame#styleSegGroup {{ background: {pal.surface_header}; border: 1px solid {pal.border}; "
+            f"border-radius: 6px; }}"
+            f"QToolButton#styleSegBtn {{ background: transparent; color: {pal.text_secondary}; "
+            f"border: none; border-radius: 4px; font-size: 12px; font-weight: 500; }}"
+            f"QToolButton#styleSegBtn:hover {{ color: {pal.text_primary}; background: {pal.hover}; }}"
+            f"QToolButton#styleSegBtn:checked {{ background: {pal.surface}; color: {pal.accent}; "
+            f"border: 1px solid {pal.border}; font-weight: 600; }}"
+            f"QPushButton#styleCustomColorBtn {{ background: {pal.control}; color: {pal.text_secondary}; "
+            f"border: 1px solid {pal.border}; border-radius: 5px; font-size: 11px; padding: 0px; }}"
+            f"QPushButton#styleCustomColorBtn:hover {{ border-color: {pal.border_hover}; "
+            f"color: {pal.text_primary}; background: {pal.hover}; }}"
+            f"QLineEdit#styleNumInput {{ background: {pal.control}; color: {pal.text_primary}; "
+            f"border: 1px solid {pal.border}; border-radius: 5px; padding: 4px 6px; "
+            f"font-family: {mono}; font-size: 11px; }}"
+            f"QLineEdit#styleNumInput:focus {{ border-color: {pal.accent}; }}"
+        )
+        # 先将各曲线缓存颜色映射到新主题色板，再刷新色板按钮（含选中环）与下拉项色点
+        for s_item in self._series_by_key.values():
+            if s_item.get("color"):
+                s_item["color"] = _remap_theme_color(str(s_item["color"]))
+        palette = pal.series_palette
+        for idx, (btn, _old_col) in enumerate(self._swatch_buttons):
+            hex_col = palette[idx % len(palette)]
+            self._swatch_buttons[idx] = (btn, hex_col)
+            btn.setProperty("swatchColor", hex_col)
+        item = self._series_by_key.get(self._selected_key or "")
+        self._refresh_swatch_styles(str(item.get("color") or "") if item else "")
+        for idx in range(self.combo_target.count()):
+            key = str(self.combo_target.itemData(idx) or "")
+            s_item = self._series_by_key.get(key)
+            if s_item is not None and s_item.get("color"):
+                self.combo_target.setItemIcon(idx, _color_dot_icon(str(s_item["color"]), 10))
+
+
+# ---------------------------------------------------------------------------
+# 新增组件 4：PreviewWorkspace（嵌入主窗口的预览工作区 · Tier-2 工具栏 + 零底栏）
+# ---------------------------------------------------------------------------
+class PreviewWorkspace(QWidget):
+    """可嵌入 MainWindow 的波形预览工作区（Tier-2 局部工具栏 + 零底栏 + 右侧滑出抽屉）。"""
+
+    sidebar_toggle_requested = Signal()
+    export_html_requested = Signal()
+    refresh_requested = Signal()
+    plot_state_changed = Signal(set, dict)
+    settings_changed = Signal(dict)
+    time_format_changed = Signal(str)
+    budget_retry_requested = Signal(int)
+    reduce_selection_requested = Signal()
+    no_cache_requested = Signal()
+
+    def __init__(self, *, time_format: str = "relative_s",
+                 time_format_choices: list[tuple[str, str]] | None = None,
+                 cache_budget_mb: int = 200,
+                 parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("previewWorkspace")
+
+        self._session = None
+        self._info: dict = {}
+        self._stats: list[dict] = []
+        self._config: dict = {}
+        self._initial_keys: list[str] = []
+        self._format_meta: dict = {}
+        self._static_data: dict | None = None
+        self._on_refetch = None
+        self._cache_budget_mb = int(cache_budget_mb or 200)
+        self._cache_bytes = 0
+        self._cache_hit = False
+        self._time_format = str(time_format or "relative_s")
+        self._choices = list(time_format_choices or TIME_FORMAT_CHOICES)
+        saved = load_view_settings()
+        self._view_settings = {k: v for k, v in saved.items() if k not in ("visible", "order")}
+        self._error_code: str | None = None
+        self._closed = False
+        self._session_gen: int = 0
+        self._add_worker: AddSignalsWorker | None = None
+        self._pending_keys: list[str] = []
+        self._prefetch_idle_ticks = 0
+        self._loading_keys: set[str] = set()
+        self._cancelled_loading_keys: set[str] = set()
+        self._prefetch_seen_busy = False
+        self._last_time_format_ms = 0.0
+        self._solo_backup: dict[str, bool] | None = None
+        self._solo_key: str | None = None
+        self._minimap_user_pref: bool | None = None  # None=缩放时自动显示，True/False=用户强制
+        self._overview_populated = False
+        self._drawer_guard = False
+        self._layout_animating: bool = False
+        self._drawer_animating: bool = False
+
+        self._build_ui()
+        self._setup_shortcuts()
+
+        self._prefetch_timer = QTimer(self)
+        self._prefetch_timer.setInterval(250)
+        self._prefetch_timer.timeout.connect(self._poll_prefetch)
+
+        self._settings_timer = QTimer(self)
+        self._settings_timer.setSingleShot(True)
+        self._settings_timer.setInterval(300)
+        self._settings_timer.timeout.connect(self._save_view_settings_now)
+
+        self.apply_theme()
+
+    # ----------------------------------------------------------- 构建 UI ----
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # ---- Tier-2 Local Plot Toolbar (42px) ----
+        self.local_bar = QFrame(self)
+        self.local_bar.setObjectName("plotLocalBar")
+        self.local_bar.setFixedHeight(42)
+        bar = QHBoxLayout(self.local_bar)
+        bar.setContentsMargins(10, 0, 10, 0)
+        bar.setSpacing(6)
+
+        self.btn_sidebar = QToolButton(self.local_bar)
+        self.btn_sidebar.setObjectName("plotToolBtn")
+        self.btn_sidebar.setCheckable(True)
+        self.btn_sidebar.setChecked(True)
+        self.btn_sidebar.setFixedSize(28, 28)
+        self.btn_sidebar.setToolTip("展开或折叠左侧信号面板")
+        self.btn_sidebar.clicked.connect(self.sidebar_toggle_requested.emit)
+        bar.addWidget(self.btn_sidebar)
+
+        bar.addWidget(self._make_vsep(self.local_bar))
+
+        self.btn_fit_all = QToolButton(self.local_bar)
+        self.btn_fit_all.setObjectName("plotToolBtn")
+        self.btn_fit_all.setText("适配")
+        self.btn_fit_all.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_fit_all.setFixedHeight(28)
+        self.btn_fit_all.setToolTip("全量复位（快捷键 R / F / 双击画布）")
+        bar.addWidget(self.btn_fit_all)
+
+        self.btn_fit_x = QToolButton(self.local_bar)
+        self.btn_fit_x.setObjectName("plotToolBtn")
+        self.btn_fit_x.setText("X")
+        self.btn_fit_x.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_fit_x.setFixedHeight(28)
+        self.btn_fit_x.setToolTip("适配时间轴全范围（保留 Y 轴缩放）")
+        bar.addWidget(self.btn_fit_x)
+
+        self.btn_fit_y = QToolButton(self.local_bar)
+        self.btn_fit_y.setObjectName("plotToolBtn")
+        self.btn_fit_y.setText("Y")
+        self.btn_fit_y.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_fit_y.setFixedHeight(28)
+        self.btn_fit_y.setToolTip("按当前时间窗口适配各 Y 轴量程")
+        bar.addWidget(self.btn_fit_y)
+
+        bar.addWidget(self._make_vsep(self.local_bar))
+
+        self.btn_undo = QToolButton(self.local_bar)
+        self.btn_undo.setObjectName("plotToolBtn")
+        self.btn_undo.setFixedSize(28, 28)
+        self.btn_undo.setToolTip("撤销视图缩放（Ctrl+Z）")
+        bar.addWidget(self.btn_undo)
+
+        self.btn_redo = QToolButton(self.local_bar)
+        self.btn_redo.setObjectName("plotToolBtn")
+        self.btn_redo.setFixedSize(28, 28)
+        self.btn_redo.setToolTip("重做视图缩放（Ctrl+Y）")
+        bar.addWidget(self.btn_redo)
+
+        bar.addStretch(1)
+
+        # 显示模式分段按钮：车道 | 叠加 | 单轴
+        self._mode_seg = QFrame(self.local_bar)
+        self._mode_seg.setObjectName("plotModeSegment")
+        m_row = QHBoxLayout(self._mode_seg)
+        m_row.setContentsMargins(2, 2, 2, 2)
+        m_row.setSpacing(2)
+        self._mode_buttons: dict[str, QToolButton] = {}
+        for label, mode_val in (("车道", "lanes"), ("叠加", "multi_axis"), ("单轴", "single_axis")):
+            btn = QToolButton(self._mode_seg)
+            btn.setObjectName("plotModeBtn")
+            btn.setText(label)
+            btn.setCheckable(True)
+            btn.setFixedHeight(24)
+            btn.clicked.connect(lambda _c=False, m=mode_val: self.apply_mode(m))
+            m_row.addWidget(btn)
+            self._mode_buttons[mode_val] = btn
+        bar.addWidget(self._mode_seg)
+
+        bar.addWidget(self._make_vsep(self.local_bar))
+
+        self.btn_ab = QToolButton(self.local_bar)
+        self.btn_ab.setObjectName("plotToggleChip")
+        self.btn_ab.setText("A/B 游标")
+        self.btn_ab.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_ab.setCheckable(True)
+        self.btn_ab.setFixedHeight(28)
+        self.btn_ab.setToolTip("开启 A/B 双游标测量并展开读数抽屉（Esc 清除）")
+        self.btn_ab.toggled.connect(self._on_ab_button_toggled)
+        bar.addWidget(self.btn_ab)
+
+        self.btn_style = QToolButton(self.local_bar)
+        self.btn_style.setObjectName("plotToggleChip")
+        self.btn_style.setText("图表样式")
+        self.btn_style.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_style.setCheckable(True)
+        self.btn_style.setFixedHeight(28)
+        self.btn_style.setToolTip("展开右侧曲线与坐标轴格式设置抽屉")
+        self.btn_style.toggled.connect(self._on_style_button_toggled)
+        bar.addWidget(self.btn_style)
+
+        self._export_menu = QMenu(self)
+        self._act_png = self._export_menu.addAction("保存波形截图 (PNG)")
+        self._act_png.triggered.connect(self.export_view_png)
+        self._act_csv = self._export_menu.addAction("导出当前时间窗口 (CSV)")
+        self._act_csv.triggered.connect(self.export_window_csv)
+        self._export_menu.addSeparator()
+        self._act_html = self._export_menu.addAction("导出离线交互报告 (HTML)")
+        self._act_html.triggered.connect(self.export_html_requested.emit)
+
+        self.btn_export = QToolButton(self.local_bar)
+        self.btn_export.setObjectName("plotToolBtn")
+        self.btn_export.setText("导出 ▾")
+        self.btn_export.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_export.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.btn_export.setMenu(self._export_menu)
+        self.btn_export.setFixedHeight(28)
+        bar.addWidget(self.btn_export)
+
+        outer.addWidget(self.local_bar, 0)
+
+        # ---- 可选：输入已过期提醒条（默认隐藏） ----
+        self._stale_bar = QFrame(self)
+        self._stale_bar.setObjectName("plotStaleBar")
+        st_row = QHBoxLayout(self._stale_bar)
+        st_row.setContentsMargins(12, 5, 12, 5)
+        st_row.setSpacing(8)
+        self._stale_label = QLabel("", self._stale_bar)
+        self._stale_label.setObjectName("plotStaleText")
+        st_row.addWidget(self._stale_label, 1)
+        self._btn_refresh = QPushButton("刷新", self._stale_bar)
+        self._btn_refresh.setObjectName("plotStaleRefreshBtn")
+        self._btn_refresh.setFixedHeight(22)
+        self._btn_refresh.clicked.connect(self.refresh_requested.emit)
+        st_row.addWidget(self._btn_refresh, 0)
+        self._stale_bar.setVisible(False)
+        outer.addWidget(self._stale_bar, 0)
+
+        # ---- 可选：加载进度 / 量纲警告细条（仅在触发时出现，零底栏污染） ----
+        self._inline_notice = QLabel("", self)
+        self._inline_notice.setObjectName("plotInlineNotice")
+        self._inline_notice.setContentsMargins(12, 4, 12, 4)
+        self._inline_notice.setVisible(False)
+        outer.addWidget(self._inline_notice, 0)
+
+        # ---- F1：缓存超额内联横幅（保留全部三个动作按钮） ----
+        self.banner = QFrame(self)
+        self.banner.setObjectName("plotBanner")
+        banner_layout = QVBoxLayout(self.banner)
+        banner_layout.setContentsMargins(12, 8, 12, 8)
+        banner_layout.setSpacing(6)
+        self.banner_label = QLabel("", self.banner)
+        self.banner_label.setObjectName("plotBannerText")
+        self.banner_label.setWordWrap(True)
+        banner_layout.addWidget(self.banner_label)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.btn_raise = QPushButton("提高上限并重试", self.banner)
+        self.btn_raise.setObjectName("plotBannerButton")
+        self.btn_raise.clicked.connect(self._on_raise_budget)
+        self.btn_reduce = QPushButton("只预览更少报文", self.banner)
+        self.btn_reduce.setObjectName("plotBannerButton")
+        self.btn_reduce.clicked.connect(self.reduce_selection_requested.emit)
+        self.btn_nocache = QPushButton("不建缓存继续（较慢）", self.banner)
+        self.btn_nocache.setObjectName("plotBannerButton")
+        self.btn_nocache.clicked.connect(self.no_cache_requested.emit)
+        actions.addWidget(self.btn_raise)
+        actions.addWidget(self.btn_reduce)
+        actions.addWidget(self.btn_nocache)
+        actions.addStretch(1)
+        banner_layout.addLayout(actions)
+        self.banner.setVisible(False)
+        outer.addWidget(self.banner, 0)
+
+        # ---- 主体区：左/主波形列 + 右侧 SlideDrawer ----
+        body = QWidget(self)
+        body_row = QHBoxLayout(body)
+        body_row.setContentsMargins(0, 0, 0, 0)
+        body_row.setSpacing(0)
+
+        main_col = QWidget(body)
+        main_v = QVBoxLayout(main_col)
+        main_v.setContentsMargins(0, 0, 0, 0)
+        main_v.setSpacing(0)
+
+        self.minimap = MinimapScrubber(main_col)
+        self.minimap.setVisible(False)
+        self.minimap.window_requested.connect(self._on_minimap_window_requested)
+        self.minimap.fit_requested.connect(self._on_minimap_fit_requested)
+        main_v.addWidget(self.minimap, 0)
+
+        self._stage_stack = QStackedWidget(main_col)
+
+        # Page 0：极简空态画布
+        self._empty_page = QWidget(self._stage_stack)
+        self._empty_page.setObjectName("plotEmptyState")
+        e_lay = QVBoxLayout(self._empty_page)
+        e_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        e_lay.setSpacing(10)
+        self._empty_icon = QLabel(self._empty_page)
+        self._empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        e_lay.addWidget(self._empty_icon)
+        self._empty_text = QLabel("拖入 BLF 与 DBC 文件，或在左侧勾选信号即可查看波形",
+                                  self._empty_page)
+        self._empty_text.setObjectName("plotEmptyText")
+        self._empty_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        e_lay.addWidget(self._empty_text)
+        self._stage_stack.addWidget(self._empty_page)
+
+        # Page 1：PlotScrollArea(PlotCanvas) 直到底边，零底栏
+        self.scroll = PlotScrollArea(self._stage_stack)
+        self.scroll.setObjectName("plotScroll")
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.canvas = PlotCanvas(self.scroll, time_format=self._time_format)
+        self.canvas.set_empty_message("暂无可见信号 · 请在左侧勾选信号查看波形")
+        self.scroll.setWidget(self.canvas)
+        self._stage_stack.addWidget(self.scroll)
+        self._stage_stack.setCurrentIndex(0)
+        main_v.addWidget(self._stage_stack, 1)
+
+        body_row.addWidget(main_col, 1)
+
+        # 右侧滑出抽屉（A/B 游标读数 / 图表样式，互斥）
+        self.drawer = _create_slide_drawer(target_width=304, parent=body)
+        self.cursor_drawer = CursorReadoutDrawer(self.drawer)
+        self.style_drawer = ChartStyleDrawer(time_choices=self._choices, parent=self.drawer)
+        self.drawer.register_page("cursor", "A/B 游标读数", self.cursor_drawer)
+        self.drawer.register_page("style", "图表与曲线样式", self.style_drawer)
+        body_row.addWidget(self.drawer, 0)
+
+        outer.addWidget(body, 1)
+
+        # ---- 连接内部信号 ----
+        self.btn_fit_all.clicked.connect(self.canvas.fit_all)
+        self.btn_fit_x.clicked.connect(self.canvas.fit_x)
+        self.btn_fit_y.clicked.connect(self.canvas.fit_y)
+        self.btn_undo.clicked.connect(self.canvas.undo_view)
+        self.btn_redo.clicked.connect(self.canvas.redo_view)
+
+        self.canvas.view_refreshed.connect(self._on_canvas_view_refreshed)
+        self.canvas.cursor_data_changed.connect(self.cursor_drawer.update_data)
+        self.canvas.viewport_changed.connect(self._on_canvas_viewport_changed)
+        self.canvas.series_clicked.connect(self._on_canvas_series_clicked)
+
+        self.cursor_drawer.row_hovered.connect(self.canvas.set_highlight_key)
+        self.cursor_drawer.clear_requested.connect(self.canvas.clear_ab_cursors)
+
+        self.style_drawer.color_changed.connect(self._on_style_color_changed)
+        self.style_drawer.line_style_changed.connect(self._on_style_line_style_changed)
+        self.style_drawer.line_width_changed.connect(self._on_style_line_width_changed)
+        self.style_drawer.mean_toggled.connect(self._on_style_mean_toggled)
+        self.style_drawer.y_range_changed.connect(self._on_style_y_range_changed)
+        self.style_drawer.time_format_changed.connect(self._on_style_time_format_changed)
+        self.style_drawer.minimap_toggled.connect(self._on_style_minimap_toggled)
+        self.style_drawer.target_changed.connect(self.canvas.set_selected_key)
+
+        self.drawer.visibility_changed.connect(self._on_drawer_visibility_changed)
+        self.drawer.page_changed.connect(self._on_drawer_page_changed)
+        self.drawer.close_requested.connect(self._on_drawer_closed)
+        if hasattr(self.drawer, "width_changed"):
+            self.drawer.width_changed.connect(self._on_drawer_width_changed)
+
+        self._sync_mode_buttons()
+        self._set_toolbar_enabled(False)
+
+    @staticmethod
+    def _make_vsep(parent: QWidget) -> QFrame:
+        sep = QFrame(parent)
+        sep.setObjectName("plotBarDivider")
+        sep.setFixedSize(1, 16)
+        return sep
+
+    def _setup_shortcuts(self) -> None:
+        ctx = Qt.ShortcutContext.WidgetWithChildrenShortcut
+        bindings = [
+            ("R", self.canvas.fit_all),
+            ("F", self.canvas.fit_all),
+            ("Escape", self._on_escape_pressed),
+            ("Left", lambda: self.canvas.pan_pixels(
+                max(40.0, self.canvas.width() * 0.18), fetch=True, coarse=False)),
+            ("Right", lambda: self.canvas.pan_pixels(
+                -max(40.0, self.canvas.width() * 0.18), fetch=True, coarse=False)),
+            ("+", lambda: self.canvas.zoom_at(0.75, fetch=True, coarse=False)),
+            ("=", lambda: self.canvas.zoom_at(0.75, fetch=True, coarse=False)),
+            ("-", lambda: self.canvas.zoom_at(1.33, fetch=True, coarse=False)),
+            ("Ctrl+Z", self.canvas.undo_view),
+            ("Ctrl+Y", self.canvas.redo_view),
+            ("Ctrl+Shift+Z", self.canvas.redo_view),
+        ]
+        self._shortcuts: list[QShortcut] = []
+        for seq, slot in bindings:
+            sc = QShortcut(QKeySequence(seq), self, activated=slot)
+            sc.setContext(ctx)
+            self._shortcuts.append(sc)
+
+    def _on_escape_pressed(self) -> None:
+        if self.canvas._select_anchor is not None:  # noqa: SLF001
+            self.canvas._select_anchor = None  # noqa: SLF001
+            self.canvas._select_pos = None  # noqa: SLF001
+            self.canvas.setCursor(Qt.CursorShape.ArrowCursor)
+            self.canvas.update()
+            return
+        if self.canvas._cursor_a is not None or self.canvas._cursor_b is not None:  # noqa: SLF001
+            self.canvas.clear_ab_cursors()
+            return
+        if self.drawer.is_open():
+            self.drawer.close_drawer()
+            self._on_drawer_closed()
+
+    def _set_toolbar_enabled(self, enabled: bool) -> None:
+        for w in (self.btn_fit_all, self.btn_fit_x, self.btn_fit_y,
+                  self.btn_undo, self.btn_redo, self.btn_ab, self.btn_style,
+                  self.btn_export, *self._mode_buttons.values()):
+            w.setEnabled(bool(enabled))
+
+    # ----------------------------------------------------------- 抽屉联动 ----
+    def _on_ab_button_toggled(self, checked: bool) -> None:
+        if self._drawer_guard:
+            return
+        self.canvas.set_ab_mode(bool(checked))
+        if checked:
+            self.drawer.open_page("cursor")
+        elif self.drawer.active_page() == "cursor":
+            self.drawer.close_drawer()
+        self._sync_drawer_buttons()
+
+    def _on_style_button_toggled(self, checked: bool) -> None:
+        if self._drawer_guard:
+            return
+        if checked:
+            self._sync_style_drawer()
+            self.drawer.open_page("style")
+        elif self.drawer.active_page() == "style":
+            self.drawer.close_drawer()
+        self._sync_drawer_buttons()
+
+    def _on_drawer_visibility_changed(self, visible: bool) -> None:
+        if not visible and self.canvas._ab_enabled:  # noqa: SLF001
+            self.canvas.set_ab_mode(False)
+        self._on_drawer_width_changed(0)
+        self._sync_drawer_buttons()
+
+    def _on_drawer_page_changed(self, page: str) -> None:
+        if page != "cursor" and self.canvas._ab_enabled:  # noqa: SLF001
+            self.canvas.set_ab_mode(False)
+        if page == "style":
+            self._sync_style_drawer()
+        self._sync_drawer_buttons()
+
+    def _on_drawer_closed(self) -> None:
+        if self.canvas._ab_enabled:  # noqa: SLF001
+            self.canvas.set_ab_mode(False)
+        self._on_drawer_width_changed(0)
+        self._sync_drawer_buttons()
+
+    def _sync_canvas_resize_deferred(self) -> None:
+        self.canvas.set_resize_deferred(self._layout_animating or self._drawer_animating)
+
+    def _on_drawer_width_changed(self, _width: int) -> None:
+        is_anim = bool(self.drawer.is_animating()) if hasattr(self.drawer, "is_animating") else False
+        if is_anim != self._drawer_animating:
+            self._drawer_animating = is_anim
+            self._sync_canvas_resize_deferred()
+
+    def set_layout_animating(self, animating: bool) -> None:
+        """供主窗口侧栏展开/折叠动画期间调用，暂缓画布 resize 精化并在动画结束后统一精化一次。"""
+        flag = bool(animating)
+        if flag != self._layout_animating:
+            self._layout_animating = flag
+            self._sync_canvas_resize_deferred()
+
+    def _sync_drawer_buttons(self) -> None:
+        self._drawer_guard = True
+        try:
+            is_open = bool(self.drawer.is_open())
+            active = self.drawer.active_page() if is_open else None
+            self.btn_ab.setChecked(is_open and active == "cursor")
+            self.btn_style.setChecked(is_open and active == "style")
+        finally:
+            self._drawer_guard = False
+
+    # ----------------------------------------------------------- 样式抽屉回调 ----
+    def _sync_style_drawer(self) -> None:
+        items: list[dict] = []
+        for key in self.canvas.visible_keys():
+            meta = self.canvas._signal_meta.get(key) or {}  # noqa: SLF001
+            style = self.canvas.style(key)
+            items.append({
+                "key": key,
+                "name": str(meta.get("signal") or key),
+                "unit": (meta.get("unit") or "").strip(),
+                "color": style.color,
+                "line_style": style.line_style,
+                "line_width": float(style.line_width),
+                "y_override": self.canvas.y_override(key),
+                "y_auto": self.canvas._series_range(key),  # noqa: SLF001
+            })
+        sel = self.canvas.selected_key()
+        if sel not in {i["key"] for i in items}:
+            sel = items[0]["key"] if items else None
+            if sel is not None:
+                self.canvas.set_selected_key(sel)
+        self.style_drawer.set_series_list(items, selected_key=sel)
+        self.style_drawer.set_global_state(
+            show_mean=bool(self.canvas._show_mean),  # noqa: SLF001
+            time_format=self._time_format,
+            minimap_visible=self.minimap.isVisible(),
+        )
+
+    def _on_canvas_series_clicked(self, key: str) -> None:
+        self.style_drawer.select_series(key)
+
+    def _on_style_color_changed(self, key: str, color: str) -> None:
+        self.canvas.set_series_color(key, color)
+        if self._overview_populated and self.canvas.is_full_view():
+            self.minimap.set_overview(self.canvas.overview_series(3))
+        self._emit_plot_state()
+        self._emit_settings()
+
+    def _on_style_line_style_changed(self, key: str, style: str) -> None:
+        self.canvas.set_series_line_style(key, style)
+        self._emit_settings()
+
+    def _on_style_line_width_changed(self, key: str, width: float) -> None:
+        self.canvas.set_series_line_width(key, width)
+        self._emit_settings()
+
+    def _on_style_mean_toggled(self, checked: bool) -> None:
+        self.canvas._show_mean = bool(checked)  # noqa: SLF001
+        self.canvas._backing_pixmap = None  # noqa: SLF001
+        self.canvas.update()
+
+    def _on_style_y_range_changed(self, key: str, lo, hi) -> None:
+        self.canvas.set_y_override(key, lo, hi)
+
+    def _on_style_time_format_changed(self, fmt: str) -> None:
+        self.apply_time_format(fmt, emit=True)
+
+    def _on_style_minimap_toggled(self, checked: bool) -> None:
+        self._minimap_user_pref = bool(checked)
+        self._update_minimap_visibility()
+
+    # ----------------------------------------------------------- Minimap 联动 ----
+    def _on_canvas_viewport_changed(self, full_t0: float, full_t1: float,
+                                    view_t0: float, view_t1: float) -> None:
+        self.minimap.set_range(full_t0, full_t1, view_t0, view_t1)
+        self._update_minimap_visibility()
+
+    def _on_canvas_view_refreshed(self) -> None:
+        if self.has_data() and self.canvas.is_full_view():
+            self.minimap.set_overview(self.canvas.overview_series(3))
+            self._overview_populated = True
+        self._update_minimap_visibility()
+
+    def _update_minimap_visibility(self) -> None:
+        if not self.has_data() or not self.canvas.any_visible():
+            should_show = False
+        elif self._minimap_user_pref is not None:
+            should_show = bool(self._minimap_user_pref)
+        else:
+            should_show = not self.canvas.is_full_view()
+        if self.minimap.isVisible() != should_show:
+            self.minimap.setVisible(should_show)
+            self.style_drawer.set_global_state(minimap_visible=should_show)
+
+    def _on_minimap_window_requested(self, t0: float, t1: float, coarse: bool) -> None:
+        self.canvas.set_view_window(t0, t1, coarse=coarse, push_undo=(not coarse))
+
+    def _on_minimap_fit_requested(self) -> None:
+        self.canvas.fit_x()
+
+    # ----------------------------------------------------------- 会话生命周期 ----
+    def has_data(self) -> bool:
+        return self._session is not None or self._static_data is not None
+
+    def _allowed_keys(self) -> list[str]:
+        return _allowed_keys_from_selection(self._config.get("selected"), self._info)
+
+    def _reap_add_worker(self) -> None:
+        worker = self._add_worker
+        self._add_worker = None
+        self._pending_keys.clear()
+        self._loading_keys.clear()
+        self._cancelled_loading_keys.clear()
+        if worker is not None:
+            for sig in (worker.done, worker.failed, worker.finished):
+                try:
+                    sig.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+            if worker.isRunning():
+                worker.setParent(None)
+                _ORPHAN_WORKERS.add(worker)
+
+                def _reap(w=worker) -> None:
+                    _ORPHAN_WORKERS.discard(w)
+                    try:
+                        w.deleteLater()
+                    except RuntimeError:
+                        pass
+
+                worker.finished.connect(_reap)
+                if not worker.isRunning():
+                    _reap()
+            else:
+                try:
+                    worker.deleteLater()
+                except RuntimeError:
+                    pass
+
+    def _release_previous_session(self) -> None:
+        self._session_gen += 1
+        self._prefetch_timer.stop()
+        self._prefetch_seen_busy = False
+        self._reap_add_worker()
+        old_session = self._session
+        self._session = None
+        self.canvas.close_session()
+        if old_session is not None:
+            try:
+                old_session.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def set_session(self, session, info: dict, stats: list[dict] | None = None,
+                    config: dict | None = None,
+                    initial_keys: list[str] | None = None, *,
+                    format_meta: dict | None = None,
+                    settings: dict | None = None,
+                    time_format: str | None = None,
+                    cache_budget_mb: int | None = None) -> None:
+        self._release_previous_session()
+        self._closed = False
+        self._error_code = None
+        self._static_data = None
+        self._session = session
+        self._info = dict(info or {})
+        self._stats = list(stats or [])
+        if config is not None:
+            self._config = dict(config)
+        if time_format:
+            self._time_format = str(time_format)
+            self.canvas._time_format = self._time_format  # noqa: SLF001
+        if cache_budget_mb is not None:
+            self._cache_budget_mb = int(cache_budget_mb)
+        self._cache_bytes = int(self._info.get("cache_bytes") or 0)
+        self._cache_hit = bool(self._info.get("cache_hit"))
+        self._format_meta = dict(format_meta or self._format_meta)
+        self._initial_keys = list(initial_keys or [])
+        self._solo_backup = None
+        self._solo_key = None
+        self._overview_populated = False
+        self.minimap.clear_overview()
+        self.banner.setVisible(False)
+        self._stale_bar.setVisible(False)
+
+        allowed = self._allowed_keys()
+        first = [key for key in self._initial_keys if key in set(allowed)]
+        if not first:
+            first = allowed[:3]
+        self.canvas.set_session(
+            session, self._info, self._stats, allowed_keys=allowed,
+            initial_keys=first, format_meta=self._format_meta,
+            settings=settings or self._view_settings)
+        self._initial_keys = first
+        self._stage_stack.setCurrentIndex(1)
+        self._set_toolbar_enabled(True)
+        self._sync_mode_buttons()
+        self._sync_style_drawer()
+        self._update_inline_notice()
+        self._update_minimap_visibility()
+        self._schedule_prefetch_poll()
+        self._activate_keys(self.canvas.visible_keys())
+        self._emit_plot_state()
+        self._emit_settings()
+
+    def set_static_data(self, data: dict | None, *, time_format: str | None = None,
+                        settings: dict | None = None, on_refetch=None) -> None:
+        self._release_previous_session()
+        self._closed = False
+        self._error_code = None
+        self._static_data = dict(data or {})
+        self._on_refetch = on_refetch
+        if time_format:
+            self._time_format = str(time_format)
+        self._info = {}
+        self._cache_bytes = 0
+        self._cache_hit = False
+        self._solo_backup = None
+        self._solo_key = None
+        self._overview_populated = False
+        self.banner.setVisible(False)
+        self._stale_bar.setVisible(False)
+
+        self.canvas.set_static_data(self._static_data, self._time_format,
+                                    settings=settings or self._view_settings)
+        self.minimap.set_overview(self.canvas.overview_series(3))
+        self._overview_populated = True
+        self._stage_stack.setCurrentIndex(1)
+        self._set_toolbar_enabled(True)
+        self._sync_mode_buttons()
+        self._sync_style_drawer()
+        self._update_inline_notice()
+        self._update_minimap_visibility()
+        self._emit_plot_state()
+        self._emit_settings()
+
+    def show_cache_error(self, message: str, code: str | None = "CACHE_BUDGET_EXCEEDED",
+                         *, cache_budget_mb: int | None = None) -> None:
+        self._error_code = code
+        if cache_budget_mb is not None:
+            self._cache_budget_mb = int(cache_budget_mb)
+        self.banner_label.setText(f"<b>预览会话未创建</b><br>{message}")
+        self.banner.setVisible(True)
+        cache_error = (code == "CACHE_BUDGET_EXCEEDED"
+                       or "CACHE_BUDGET_EXCEEDED" in str(message))
+        self.btn_raise.setVisible(cache_error)
+        self.btn_reduce.setText("只预览更少报文" if cache_error else "重新选择信号")
+        self.btn_reduce.setVisible(True)
+        self.btn_nocache.setVisible(cache_error)
+        if not self.has_data():
+            self._stage_stack.setCurrentIndex(0)
+            self._set_toolbar_enabled(False)
+
+    def clear_session(self) -> None:
+        self._release_previous_session()
+        self._static_data = None
+        self._info = {}
+        self._stats = []
+        self._solo_backup = None
+        self._solo_key = None
+        self._overview_populated = False
+        self._error_code = None
+        self.canvas.clear_data()
+        self.minimap.clear_overview()
+        self.minimap.setVisible(False)
+        self.banner.setVisible(False)
+        self._stale_bar.setVisible(False)
+        self._inline_notice.setVisible(False)
+        self._stage_stack.setCurrentIndex(0)
+        self._set_toolbar_enabled(False)
+        self._sync_style_drawer()
+        self._emit_plot_state()
+
+    def shutdown(self) -> None:
+        """安全释放所有会话与后台线程（主窗口关闭时调用，幂等）。"""
+        if self._closed:
+            return
+        self._closed = True
+        self._session_gen += 1
+        self._prefetch_timer.stop()
+        self._settings_timer.stop()
+        self._save_view_settings_now()
+        self.canvas._refine_timer.stop()  # noqa: SLF001
+        self.canvas._pan_timer.stop()  # noqa: SLF001
+        self._release_previous_session()
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        self.shutdown()
+        super().closeEvent(event)
+
+    # ------------------------------------------------ Option A 可见性接口 ----
+    def set_signal_visible(self, key: str, visible: bool) -> None:
+        if key not in self.canvas._visible:  # noqa: SLF001
+            return
+        self._solo_backup = None
+        self._solo_key = None
+        self.canvas.set_series_visible(key, bool(visible))
+        if visible:
+            self._activate_keys([key])
+        else:
+            self._deactivate_keys([key])
+        self._sync_style_drawer()
+        self._update_inline_notice()
+        self._update_minimap_visibility()
+        self._emit_plot_state()
+        self._emit_settings()
+
+    def set_signals_visible(self, keys: list[str], visible: bool) -> None:
+        """批量切换一组信号的可见性（用于左侧报文/通道节点一键勾选）。"""
+        valid = [str(k) for k in keys if str(k) in self.canvas._visible]  # noqa: SLF001
+        if not valid:
+            return
+        self._solo_backup = None
+        self._solo_key = None
+        self.canvas.set_series_visible_bulk({k: bool(visible) for k in valid})
+        if visible:
+            self._activate_keys(valid)
+        else:
+            self._deactivate_keys(valid)
+        self._sync_style_drawer()
+        self._update_inline_notice()
+        self._update_minimap_visibility()
+        self._emit_plot_state()
+        self._emit_settings()
+
+    def set_all_visible(self, visible: bool) -> None:
+        self._solo_backup = None
+        self._solo_key = None
+        self.canvas.set_all_visible(bool(visible))
+        if visible:
+            self._activate_keys(self.canvas.keys())
+        else:
+            self._deactivate_keys(self.canvas.keys())
+        self._sync_style_drawer()
+        self._update_inline_notice()
+        self._update_minimap_visibility()
+        self._emit_plot_state()
+        self._emit_settings()
+
+    def solo_signal(self, key: str) -> None:
+        """独奏某条信号；再次调用恢复独奏前状态。"""
+        if key not in self.canvas._visible:  # noqa: SLF001
+            return
+        if self._solo_key == key and self._solo_backup is not None:
+            backup = dict(self._solo_backup)
+            self._solo_backup = None
+            self._solo_key = None
+            self.canvas.set_series_visible_bulk(backup)
+            to_activate = [k for k, vis in backup.items() if vis]
+            to_deactivate = [k for k, vis in backup.items() if not vis]
+            if to_activate:
+                self._activate_keys(to_activate)
+            if to_deactivate:
+                self._deactivate_keys(to_deactivate)
+        else:
+            self._solo_backup = {k: bool(self.canvas._visible.get(k))  # noqa: SLF001
+                                 for k in self.canvas.keys()}
+            self._solo_key = key
+            self.canvas.set_series_visible_bulk({k: (k == key) for k in self.canvas.keys()})
+            self.canvas.set_selected_key(key)
+            self._activate_keys([key])
+            self._deactivate_keys([k for k in self.canvas.keys() if k != key])
+        self._sync_style_drawer()
+        self._update_inline_notice()
+        self._update_minimap_visibility()
+        self._emit_plot_state()
+        self._emit_settings()
+
+    def set_highlight_key(self, key: str) -> None:
+        self.canvas.set_highlight_key(key)
+
+    def select_signal(self, key: str | None) -> None:
+        self.canvas.set_selected_key(key)
+        self.style_drawer.select_series(key)
+
+    def is_signal_visible(self, key: str) -> bool:
+        return bool(self.canvas._visible.get(key, False))  # noqa: SLF001
+
+    def series_color(self, key: str) -> str:
+        if key in self.canvas._styles:  # noqa: SLF001
+            return self.canvas._styles[key].color  # noqa: SLF001
+        return ""
+
+    def visible_keys(self) -> set[str]:
+        return set(self.canvas.visible_keys())
+
+    def colors_by_key(self) -> dict[str, str]:
+        return {k: s.color for k, s in self.canvas._styles.items()}  # noqa: SLF001
+
+    def reorder_keys(self, new_order: list[str]) -> None:
+        self.canvas.reorder_keys(new_order)
+        self._sync_style_drawer()
+        self._update_inline_notice()
+        self._emit_settings()
+
+    def set_sidebar_open(self, is_open: bool) -> None:
+        self.btn_sidebar.blockSignals(True)
+        try:
+            self.btn_sidebar.setChecked(bool(is_open))
+        finally:
+            self.btn_sidebar.blockSignals(False)
+
+    # --------------------------------------------------- 模式 / 时间口径 ----
+    def _sync_mode_buttons(self) -> None:
+        current = self.canvas.mode
+        for mode_val, btn in self._mode_buttons.items():
+            btn.blockSignals(True)
+            try:
+                btn.setChecked(mode_val == current)
+            finally:
+                btn.blockSignals(False)
+
+    def apply_mode(self, mode: str) -> None:
+        """纯布局切换模式（0 次 view() 取数）。"""
+        self.canvas.set_mode(mode)
+        self._sync_mode_buttons()
+        self._update_inline_notice()
+        self._emit_settings()
+
+    def apply_time_format(self, value: str, *, emit: bool = True) -> None:
+        value = str(value or "relative_s")
+        if value == self._time_format:
+            return
+        if self._session is not None:
+            self._last_time_format_ms = self.canvas.set_time_format(value)
+            self._time_format = self.canvas.time_format
+        else:
+            self.canvas.set_time_format(value)
+            self._time_format = value
+            if callable(self._on_refetch):
+                self._inline_notice.setText("正在按新时间口径重新取数…")
+                self._inline_notice.setVisible(True)
+                self._on_refetch(value)
+        self.style_drawer.set_global_state(time_format=self._time_format)
+        if emit:
+            self.time_format_changed.emit(self._time_format)
+
+    def mark_inputs_stale(self, message: str = "输入文件或 DBC 已变更，当前波形可能已过期") -> None:
+        if self._error_code is not None or not self.has_data():
+            return
+        self._stale_label.setText(f"⚠ {message}")
+        self._stale_bar.setVisible(True)
+
+    def clear_stale_notice(self) -> None:
+        self._stale_bar.setVisible(False)
+
+    # --------------------------------------------------- 后台信号加载 ----
+    def _deactivate_keys(self, keys: list[str]) -> None:
+        if self._session is None or not keys:
+            return
+        remove_set = {str(k) for k in keys}
+        in_flight = (
+            set(self._add_worker._keys)  # noqa: SLF001
+            if (self._add_worker is not None and self._add_worker.isRunning())
+            else set()
+        )
+        loading_changed = False
+        if self._pending_keys:
+            removed_pending = [k for k in self._pending_keys if k in remove_set]
+            if removed_pending:
+                self._pending_keys = [k for k in self._pending_keys if k not in remove_set]
+                for k in removed_pending:
+                    if k not in in_flight:
+                        self._loading_keys.discard(k)
+                loading_changed = True
+        for k in remove_set:
+            if k in self._loading_keys:
+                self._cancelled_loading_keys.add(k)
+        active = set(self.canvas.active_keys())
+        to_remove = [k for k in keys if k in active]
+        if to_remove:
+            try:
+                self._session.remove_signals(to_remove)
+            except Exception:  # noqa: BLE001
+                pass
+            remaining = [k for k in self.canvas.active_keys() if k not in set(to_remove)]
+            self.canvas.set_active_keys(remaining)
+        if loading_changed:
+            self._update_inline_notice()
+
+    def _activate_keys(self, keys: list[str]) -> None:
+        if self._session is None:
+            return
+        for key in keys:
+            self._cancelled_loading_keys.discard(str(key))
+        active = set(self.canvas.active_keys())
+        wanted = [key for key in keys if key not in active and key not in self._loading_keys]
+        if not wanted:
+            return
+        self._loading_keys.update(wanted)
+        self._pending_keys.extend(wanted)
+        self._update_inline_notice()
+        self._start_add_worker()
+
+    def _start_add_worker(self) -> None:
+        if self._add_worker is not None and self._add_worker.isRunning():
+            return
+        if not self._pending_keys or self._session is None:
+            return
+        keys = list(dict.fromkeys(self._pending_keys))
+        self._pending_keys.clear()
+        gen = self._session_gen
+        worker = AddSignalsWorker(self._session, keys, self)
+        self._add_worker = worker
+        worker.done.connect(
+            lambda payload, g=gen, w=worker: self._on_add_done(payload, gen=g, worker=w)
+        )
+        worker.failed.connect(
+            lambda message, g=gen, w=worker: self._on_add_failed(message, gen=g, worker=w)
+        )
+        worker.finished.connect(
+            lambda g=gen, w=worker: self._on_add_finished(gen=g, worker=w)
+        )
+        worker.start()
+        self._update_inline_notice()
+
+    def _on_add_done(self, payload: dict, *, gen: int | None = None,
+                     worker: AddSignalsWorker | None = None) -> None:
+        del worker
+        if self._closed or (gen is not None and gen != self._session_gen):
+            return
+        keys = [str(key) for key in (payload.get("keys") or [])]
+        for key in keys:
+            self._loading_keys.discard(key)
+            self._cancelled_loading_keys.discard(key)
+        kept = [k for k in keys if self.canvas._visible.get(k, False)]  # noqa: SLF001
+        stale = [k for k in keys if not self.canvas._visible.get(k, False)]  # noqa: SLF001
+        if stale and self._session is not None:
+            try:
+                self._session.remove_signals(stale)
+            except Exception:  # noqa: BLE001
+                pass
+        if kept:
+            self.canvas.set_active_keys(self.canvas.active_keys() + kept)
+        self.canvas.set_stats(payload.get("stats") or [])
+        info = payload.get("info") or {}
+        if info:
+            self._info = dict(info)
+            self._cache_bytes = int(info.get("cache_bytes") or self._cache_bytes)
+            self._cache_hit = bool(info.get("cache_hit", self._cache_hit))
+            for item in (info.get("signals") or []):
+                key = str(item.get("key"))
+                if key in self.canvas._signal_meta:  # noqa: SLF001
+                    self.canvas._signal_meta[key] = dict(item)  # noqa: SLF001
+        if kept:
+            self.canvas.refresh_view()
+            self._schedule_prefetch_poll()
+        self._sync_style_drawer()
+        self._update_inline_notice()
+        if self._pending_keys:
+            self._start_add_worker()
+
+    def _on_add_failed(self, message: str, *, gen: int | None = None,
+                       worker: AddSignalsWorker | None = None) -> None:
+        if self._closed or (gen is not None and gen != self._session_gen):
+            return
+        failed_keys = (
+            [str(k) for k in worker._keys]  # noqa: SLF001
+            if worker is not None
+            else list(self._loading_keys)
+        )
+        for key in failed_keys:
+            self._loading_keys.discard(key)
+            self._cancelled_loading_keys.discard(key)
+        self._inline_notice.setText(f"加载新信号失败：{message}")
+        self._inline_notice.setVisible(True)
+        print(f"[preview] 加载新信号失败：{message}", file=sys.stderr)
+
+    def _on_add_finished(self, *, gen: int | None = None,
+                         worker: AddSignalsWorker | None = None) -> None:
+        worker_ref = worker if worker is not None else self._add_worker
+        if self._add_worker is worker_ref:
+            self._add_worker = None
+        if worker_ref is not None:
+            try:
+                worker_ref.deleteLater()
+            except RuntimeError:
+                pass
+        if self._closed or (gen is not None and gen != self._session_gen):
+            return
+        if self._pending_keys:
+            self._start_add_worker()
+        else:
+            self._update_inline_notice()
+
+    def _schedule_prefetch_poll(self) -> None:
+        if self._session is None or self._closed:
+            return
+        self._prefetch_idle_ticks = 0
+        if not self._prefetch_timer.isActive():
+            self._prefetch_timer.start()
+
+    def _poll_prefetch(self) -> None:
+        if self._closed or self._session is None:
+            self._prefetch_timer.stop()
+            return
+        try:
+            status = self._session.prefetch_status()
+        except Exception:  # noqa: BLE001
+            self._prefetch_timer.stop()
+            return
+        busy = bool(status.get("busy"))
+        done = int(status.get("done") or 0)
+        total = int(status.get("total") or 0)
+        if busy:
+            self._prefetch_seen_busy = True
+            self._prefetch_idle_ticks = 0
+            self._inline_notice.setText(f"正在加载新信号… {done}/{total}")
+            self._inline_notice.setVisible(True)
+            return
+        if self._add_worker is not None and self._add_worker.isRunning():
+            self._prefetch_idle_ticks = 0
+            return
+        self._prefetch_idle_ticks += 1
+        if self._prefetch_idle_ticks >= 2:
+            self._prefetch_timer.stop()
+            self._loading_keys.clear()
+            if self._prefetch_seen_busy:
+                self._prefetch_seen_busy = False
+                self._refresh_after_prefetch()
+            self._update_inline_notice()
+
+    def _refresh_after_prefetch(self) -> None:
+        if self._session is None:
+            return
+        try:
+            info = self._session.info()
+            stats = self._session.stats(self.canvas.active_keys())
+        except Exception:  # noqa: BLE001
+            return
+        self._info = dict(info)
+        self._cache_bytes = int(info.get("cache_bytes") or 0)
+        self._cache_hit = bool(info.get("cache_hit"))
+        self.canvas.set_stats(stats)
+        for item in (info.get("signals") or []):
+            key = str(item.get("key"))
+            if key in self.canvas._signal_meta:  # noqa: SLF001
+                self.canvas._signal_meta[key] = dict(item)  # noqa: SLF001
+        self.canvas.refresh_view()
+        self._sync_style_drawer()
+
+    def _update_inline_notice(self) -> None:
+        pending = len(self._loading_keys)
+        if self._add_worker is not None and self._add_worker.isRunning():
+            total = len(self._add_worker._keys)  # noqa: SLF001
+            done = max(0, total - pending)
+            self._inline_notice.setText(f"正在加载新信号… {done}/{total}")
+            self._inline_notice.setVisible(True)
+            return
+        if pending:
+            self._inline_notice.setText(f"正在加载新信号… 0/{pending}")
+            self._inline_notice.setVisible(True)
+            return
+        if self.canvas.mode == "single_axis" and self.canvas.mixed_units():
+            self._inline_notice.setText("⚠ 当前单轴模式包含不同量纲信号")
+            self._inline_notice.setVisible(True)
+            return
+        if self.canvas.normalized_keys():
+            self._inline_notice.setText("⚠ 超出 4 个量纲，其余信号已归一化到 0–100%")
+            self._inline_notice.setVisible(True)
+            return
+        self._inline_notice.setVisible(False)
+
+    def _on_raise_budget(self) -> None:
+        suggested = max(self._cache_budget_mb * 2, self._cache_budget_mb + 64)
+        value, accepted = QInputDialog.getInt(
+            self, "提高缓存上限", "设置新的缓存上限（MiB，32–8192）：",
+            int(min(8192, suggested)), 32, 8192, 16)
+        if accepted:
+            self._cache_budget_mb = int(value)
+            self.budget_retry_requested.emit(int(value))
+
+    # --------------------------------------------------- 导出 & 预设 ----
+    def export_view_png(self) -> None:
+        target, _flt = QFileDialog.getSaveFileName(
+            self, "保存波形截图 PNG", "waveform_view.png", "PNG 图片 (*.png)")
+        if not target:
+            return
+        if not target.lower().endswith(".png"):
+            target += ".png"
+        pm = self.canvas.grab()
+        pm.save(target, "PNG")
+
+    def export_window_csv(self) -> None:
+        vis_keys = self.canvas.visible_keys()
+        if not vis_keys:
+            return
+        target, _flt = QFileDialog.getSaveFileName(
+            self, "导出当前时间窗口 CSV", "waveform_window.csv", "CSV 表格 (*.csv)")
+        if not target:
+            return
+        if not target.lower().endswith(".csv"):
+            target += ".csv"
+        caches = [(k, self.canvas.cache_for(k)) for k in vis_keys]
+        caches = [(k, c) for k, c in caches if c is not None and c.times]
+        if not caches:
+            return
+        base_times = caches[0][1].times
+        headers = ["timestamp"]
+        for k, _c in caches:
+            headers.extend([f"{k}_min", f"{k}_max", f"{k}_mean"])
+        try:
+            with open(target, "w", encoding="utf-8-sig", newline="") as fh:
+                writer = csv.writer(fh)
+                writer.writerow(headers)
+                for idx, t in enumerate(base_times):
+                    t_out = (t + self.canvas._raw_min if self._time_format == "unix_s"  # noqa: SLF001
+                             else t * 1000.0 if self._time_format == "relative_ms"
+                             else t)
+                    row: list = [t_out]
+                    for _k, c in caches:
+                        row.append(c.mins[idx] if idx < len(c.mins) else "")
+                        row.append(c.maxs[idx] if idx < len(c.maxs) else "")
+                        row.append(c.means[idx] if idx < len(c.means) else "")
+                    writer.writerow(row)
+        except OSError:
+            pass
+
+    def plot_settings(self) -> dict:
+        styles = {key: {"color": style.color, "line": style.line_style}
+                  for key, style in self.canvas._styles.items()}  # noqa: SLF001
+        line_widths = {key: round(float(style.line_width), 2)
+                       for key, style in self.canvas._styles.items()  # noqa: SLF001
+                       if abs(float(style.line_width) - 1.5) > 1e-3}
+        result = {
+            "mode": self.canvas.mode,
+            "styles": styles,
+            "visible": self.canvas.visible_keys(),
+            "order": self.canvas.keys(),
+        }
+        if line_widths:
+            result["line_widths"] = line_widths
+        return result
+
+    def apply_plot_settings(self, settings: dict | None) -> None:
+        if not isinstance(settings, dict):
+            return
+        mode = settings.get("mode")
+        if mode in {value for _label, value in DISPLAY_MODES}:
+            self.canvas.set_mode(str(mode))
+        self.canvas._apply_settings_to_style(settings)  # noqa: SLF001
+        self._sync_mode_buttons()
+        self._sync_style_drawer()
+        self._update_inline_notice()
+        self._activate_keys(self.canvas.visible_keys())
+        self.canvas.update()
+        self._emit_plot_state()
+
+    def _emit_plot_state(self) -> None:
+        try:
+            self.plot_state_changed.emit(self.visible_keys(), self.colors_by_key())
+        except RuntimeError:
+            return
+
+    def _emit_settings(self) -> None:
+        try:
+            settings = self.plot_settings()
+        except RuntimeError:
+            return
+        self._view_settings = settings
+        self.settings_changed.emit(settings)
+        self._settings_timer.start()
+
+    def _save_view_settings_now(self) -> None:
+        try:
+            save_view_settings(self._view_settings)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # --------------------------------------------------- 主题刷新 ----
+    def apply_theme(self) -> None:
+        pal = theme_tokens.current()
+        for style in self.canvas._styles.values():  # noqa: SLF001
+            new_color = _remap_theme_color(style.color)
+            if new_color != style.color:
+                style.color = new_color
+
+        # 刷新图标
+        self.btn_sidebar.setIcon(ui_icons.icon("panel-left", size=14))
+        self.btn_fit_all.setIcon(ui_icons.icon("fit-all", size=13))
+        self.btn_fit_x.setIcon(ui_icons.icon("fit-x", size=13))
+        self.btn_fit_y.setIcon(ui_icons.icon("fit-y", size=13))
+        self.btn_undo.setIcon(ui_icons.icon("undo", size=13))
+        self.btn_redo.setIcon(ui_icons.icon("redo", size=13))
+        self.btn_ab.setIcon(ui_icons.icon("ruler", size=13))
+        self.btn_style.setIcon(ui_icons.icon("sliders-h", size=13))
+        self.btn_export.setIcon(ui_icons.icon("download", size=13))
+        self._act_png.setIcon(ui_icons.icon("image", size=13))
+        self._act_csv.setIcon(ui_icons.icon("table", size=13))
+        self._act_html.setIcon(ui_icons.icon("file-chart", size=13))
+        self._empty_icon.setPixmap(ui_icons.icon("waveform", size=38, color=pal.icon_empty).pixmap(38, 38))
+
+        self.setStyleSheet(
+            f"QWidget#previewWorkspace {{ background: {pal.plot_bg}; }}"
+            f"QFrame#plotLocalBar {{ background: {pal.surface_header}; "
+            f"border-bottom: 1px solid {pal.border}; }}"
+            f"QFrame#plotBarDivider {{ background: {pal.border}; border: none; }}"
+            f"QToolButton#plotToolBtn {{ background: transparent; color: {pal.text_secondary}; "
+            f"border: 1px solid transparent; border-radius: 5px; padding: 0px 7px; font-size: 12px; }}"
+            f"QToolButton#plotToolBtn:hover {{ background: {pal.hover}; color: {pal.text_primary}; "
+            f"border-color: {pal.border}; }}"
+            f"QToolButton#plotToolBtn:pressed {{ background: {pal.row_selected}; }}"
+            f"QToolButton#plotToolBtn:checked {{ background: {pal.accent_soft_bg}; color: {pal.accent_soft_text}; "
+            f"border-color: {pal.accent_soft_border}; }}"
+            f"QToolButton#plotToolBtn:disabled {{ color: {pal.icon_disabled}; }}"
+            f"QToolButton#plotToolBtn::menu-indicator {{ image: none; width: 0px; }}"
+            f"QFrame#plotModeSegment {{ background: {pal.canvas}; border: 1px solid {pal.border}; "
+            f"border-radius: 6px; }}"
+            f"QToolButton#plotModeBtn {{ background: transparent; color: {pal.text_secondary}; "
+            f"border: none; border-radius: 4px; padding: 0px 9px; font-size: 12px; font-weight: 500; }}"
+            f"QToolButton#plotModeBtn:hover {{ color: {pal.text_primary}; }}"
+            f"QToolButton#plotModeBtn:checked {{ background: {pal.surface}; color: {pal.accent}; "
+            f"border: 1px solid {pal.border}; font-weight: 600; }}"
+            f"QToolButton#plotToggleChip {{ background: transparent; color: {pal.text_secondary}; "
+            f"border: 1px solid {pal.border}; border-radius: 6px; padding: 0px 9px; font-size: 12px; }}"
+            f"QToolButton#plotToggleChip:hover {{ background: {pal.hover}; color: {pal.text_primary}; "
+            f"border-color: {pal.border_hover}; }}"
+            f"QToolButton#plotToggleChip:checked {{ background: {pal.accent_soft_bg}; "
+            f"color: {pal.accent_soft_text}; border-color: {pal.accent_soft_border}; font-weight: 600; }}"
+            f"QFrame#plotStaleBar {{ background: {pal.accent_soft_bg}; "
+            f"border-bottom: 1px solid {pal.accent_soft_border}; }}"
+            f"QLabel#plotStaleText {{ color: {pal.accent_soft_text}; font-size: 12px; }}"
+            f"QPushButton#plotStaleRefreshBtn {{ background: {pal.surface}; color: {pal.accent}; "
+            f"border: 1px solid {pal.accent_soft_border}; border-radius: 4px; padding: 0px 10px; "
+            f"font-size: 11px; font-weight: 600; }}"
+            f"QPushButton#plotStaleRefreshBtn:hover {{ background: {pal.hover}; }}"
+            f"QLabel#plotInlineNotice {{ background: {pal.surface_header}; color: {pal.warning}; "
+            f"border-bottom: 1px solid {pal.border}; font-size: 11px; }}"
+            f"QWidget#plotEmptyState {{ background: {pal.plot_bg}; }}"
+            f"QLabel#plotEmptyText {{ color: {pal.text_muted}; font-size: 13px; }}"
+        )
+
+        self.minimap.apply_theme()
+        self.cursor_drawer.apply_theme()
+        self.style_drawer.apply_theme()
+        if hasattr(self.drawer, "apply_theme"):
+            self.drawer.apply_theme()
+        self.canvas._backing_pixmap = None  # noqa: SLF001
+        self.canvas.update()
+        if self.has_data():
+            self._emit_plot_state()
+            self._emit_settings()

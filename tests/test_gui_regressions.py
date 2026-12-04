@@ -349,3 +349,127 @@ def test_plot_canvas_sparse_buckets_connect_lines(qapp) -> None:
             assert entry["single_pt"] is None
     finally:
         win.close()
+
+
+def test_v3_dual_mode_switch_and_option_a_eye_separation(
+    qapp, tmp_path: Path, monkeypatch
+) -> None:
+    """双模式切换共享同一 SignalTreeView；方案 A 眼睛隐藏不取消导出勾选；批量取消同步画布。"""
+    from gui import check_delegate
+
+    theme_tokens.set_reduce_motion(True)
+    win = _make_window(tmp_path, monkeypatch)
+    try:
+        dbc = tmp_path / "demo.dbc"
+        dbc.write_text('VERSION ""\n', encoding="utf-8")
+        _populate_demo_tree(win, dbc)
+        ts = [0.0, 1.0, 2.0]
+        win.preview_workspace.set_static_data({
+            "t_min": 0.0, "t_max": 2.0, "t_min_str": "", "t_max_str": "",
+            "series": [
+                {"channel": 1, "message": "VehSpd", "signal": "Spd", "unit": "km/h",
+                 "t": ts, "min": [0.0, 50.0, 80.0], "max": [0.0, 50.0, 80.0],
+                 "mean": [0.0, 50.0, 80.0], "count": 3, "vmin": 0.0, "vmax": 80.0},
+                {"channel": 1, "message": "VehSpd", "signal": "SpdValid", "unit": "",
+                 "t": ts, "min": [1.0, 1.0, 1.0], "max": [1.0, 1.0, 1.0],
+                 "mean": [1.0, 1.0, 1.0], "count": 3, "vmin": 1.0, "vmax": 1.0},
+            ],
+        })
+        win.switch_workspace("preview", animate=False)
+        assert win.mode_switch.current_key() == "preview"
+        assert win.signal_view.parentWidget() is win.preview_tree_slot
+        delegate = win.signal_view.itemDelegate()
+        assert delegate._show_eye is True
+
+        # 方案 A：隐藏 SpdValid 的画布曲线，不影响导出勾选集合
+        win.preview_workspace.set_signal_visible("ch1/VehSpd/SpdValid", False)
+        qapp.processEvents()
+        assert "SpdValid" in win.build_selection()["1"]["VehSpd"]
+        spd_valid_item = next(
+            i for i in win._visible_signal_items() if i.data(gui_main.SIG_ROLE) == "SpdValid"
+        )
+        assert spd_valid_item.data(check_delegate.PLOT_VIS_ROLE) is False
+
+        # 切换到转换模式：同一个 SignalTreeView 迁入转换页且关闭眼睛模式、开启元信息列
+        win.switch_workspace("convert", animate=False)
+        assert win.mode_switch.current_key() == "convert"
+        assert win.signal_view.parentWidget() is win.convert_tree_slot
+        assert delegate._show_eye is False
+        assert delegate._show_meta is True
+
+        # 批量取消全选必须同步清空画布可见信号
+        win._set_visible_checked(False)
+        qapp.processEvents()
+        assert win.build_selection() == {}
+        assert not win.preview_workspace.visible_keys()
+    finally:
+        win.close()
+
+
+def test_v3_animated_settings_drawer_nonzero_width(
+    qapp, tmp_path: Path, monkeypatch
+) -> None:
+    """P0 回归：开启动效时，非布局叠加的全局设置抽屉必须随动画展开到非零宽度并贴齐右缘。"""
+    theme_tokens.set_reduce_motion(False)
+    win = _make_window(tmp_path, monkeypatch)
+    try:
+        win.resize(1200, 760)
+        win.show()
+        qapp.processEvents()
+        win.open_settings_dialog()
+        # 推进动画至结束（测试确定性）
+        anim = win.settings_drawer._anim
+        if anim.state() == anim.State.Running:
+            anim.setCurrentTime(anim.duration())
+        qapp.processEvents()
+        assert win.settings_drawer.isVisible()
+        assert win.settings_drawer.width() >= 300
+        assert win.settings_drawer.geometry().right() >= win.width() - 2
+    finally:
+        theme_tokens.set_reduce_motion(True)
+        win.close()
+
+
+def test_v3_preview_workspace_cursor_rebuild_and_style_theme(qapp) -> None:
+    """CursorReadoutDrawer 重建不残留重叠子控件，ChartStyleDrawer 主题切换同步更新色板。"""
+    gui_main.load_theme(qapp, theme_tokens.LIGHT_MODE)
+    ws = plot_view.PreviewWorkspace()
+    try:
+        ws.resize(1000, 620)
+        ws.show()
+        ts = [0.0, 1.0, 2.0]
+        ws.set_static_data({
+            "t_min": 0.0, "t_max": 2.0, "t_min_str": "", "t_max_str": "",
+            "series": [
+                {"channel": 1, "message": "M", "signal": "A", "unit": "V",
+                 "t": ts, "min": [1.0, 2.0, 3.0], "max": [1.0, 2.0, 3.0], "mean": [1.0, 2.0, 3.0]},
+                {"channel": 1, "message": "M", "signal": "B", "unit": "A",
+                 "t": ts, "min": [4.0, 5.0, 6.0], "max": [4.0, 5.0, 6.0], "mean": [4.0, 5.0, 6.0]},
+            ],
+        })
+        ws.drawer.open_page("cursor", animate=False)
+        ws.canvas.set_ab_mode(True)
+        ws.canvas._cursor_a = 0.0
+        ws.canvas._cursor_b = 2.0
+        ws.canvas._publish_readout()
+        ws.set_signal_visible("ch1/M/B", False)
+        ws.set_signal_visible("ch1/M/B", True)
+        # 确保 _body 下不存在残留未解绑的旧 _CursorReadoutRow
+        live_rows = [
+            c for c in ws.cursor_drawer._body.findChildren(plot_view._CursorReadoutRow)
+            if c.parentWidget() is ws.cursor_drawer._body
+        ]
+        assert len(live_rows) == 2
+
+        # 主题切换必须同步刷新 ChartStyleDrawer 的色板颜色
+        light_swatch0 = ws.style_drawer._swatch_buttons[0][1]
+        gui_main.load_theme(qapp, theme_tokens.DARK_MODE)
+        ws.apply_theme()
+        dark_swatch0 = ws.style_drawer._swatch_buttons[0][1]
+        assert light_swatch0 != dark_swatch0
+        assert dark_swatch0 == theme_tokens.DARK_PALETTE.series_palette[0]
+    finally:
+        gui_main.load_theme(qapp, theme_tokens.LIGHT_MODE)
+        ws.shutdown()
+        ws.close()
+

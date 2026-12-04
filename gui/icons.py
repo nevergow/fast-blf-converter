@@ -175,7 +175,7 @@ def _draw_glyph(painter: QPainter, name: str, color: QColor, size: float) -> Non
         p2.closeSubpath()
         painter.drawPath(p2)
 
-    elif name == "sliders":
+    elif name in ("sliders", "sliders-h"):
         painter.drawLine(QPointF(4, 7), QPointF(20, 7))
         painter.drawLine(QPointF(4, 12), QPointF(20, 12))
         painter.drawLine(QPointF(4, 17), QPointF(20, 17))
@@ -227,7 +227,7 @@ def _draw_glyph(painter: QPainter, name: str, color: QColor, size: float) -> Non
         painter.drawLine(QPointF(8.2, 12.8), QPointF(15.2, 12.8))
         painter.drawLine(QPointF(8.2, 16.2), QPointF(13.2, 16.2))
 
-    elif name == "remove":
+    elif name in ("remove", "x"):
         painter.drawLine(QPointF(6.5, 6.5), QPointF(17.5, 17.5))
         painter.drawLine(QPointF(17.5, 6.5), QPointF(6.5, 17.5))
 
@@ -377,6 +377,203 @@ def _draw_glyph(painter: QPainter, name: str, color: QColor, size: float) -> Non
         p2.cubicTo(4.5, 18, 6.5, 19, 9, 19)
         painter.drawPath(p2)
 
+    elif name == "eye":
+        p = QPainterPath()
+        p.moveTo(2.5, 12)
+        p.cubicTo(5.2, 6.8, 8.6, 5.2, 12, 5.2)
+        p.cubicTo(15.4, 5.2, 18.8, 6.8, 21.5, 12)
+        p.cubicTo(18.8, 17.2, 15.4, 18.8, 12, 18.8)
+        p.cubicTo(8.6, 18.8, 5.2, 17.2, 2.5, 12)
+        p.closeSubpath()
+        painter.drawPath(p)
+        painter.drawEllipse(QPointF(12, 12), 2.8, 2.8)
+
+    elif name == "eye-off":
+        p1 = QPainterPath()
+        p1.moveTo(10.0, 5.5)
+        p1.cubicTo(14.5, 4.7, 18.7, 7.0, 21.5, 12.0)
+        p1.cubicTo(20.6, 13.6, 19.4, 15.0, 18.1, 16.0)
+        painter.drawPath(p1)
+        p2 = QPainterPath()
+        p2.moveTo(14.2, 18.4)
+        p2.cubicTo(9.8, 19.3, 5.4, 17.0, 2.5, 12.0)
+        p2.cubicTo(3.5, 10.2, 4.7, 8.8, 6.1, 7.8)
+        painter.drawPath(p2)
+        p3 = QPainterPath()
+        p3.moveTo(9.8, 10.2)
+        p3.cubicTo(9.0, 11.4, 9.2, 13.0, 10.4, 14.0)
+        p3.cubicTo(11.4, 14.8, 12.8, 14.9, 13.8, 14.2)
+        painter.drawPath(p3)
+        painter.drawLine(QPointF(3.5, 3.5), QPointF(20.5, 20.5))
+
+    elif name == "panel-left":
+        painter.drawRoundedRect(QRectF(3.5, 4.5, 17, 15), 2.5, 2.5)
+        painter.drawLine(QPointF(9.2, 4.5), QPointF(9.2, 19.5))
+
+    elif name == "fit-all":
+        tl = QPainterPath()
+        tl.moveTo(4.5, 9)
+        tl.lineTo(4.5, 5.8)
+        tl.quadTo(4.5, 4.5, 5.8, 4.5)
+        tl.lineTo(9, 4.5)
+        painter.drawPath(tl)
+        tr = QPainterPath()
+        tr.moveTo(15, 4.5)
+        tr.lineTo(18.2, 4.5)
+        tr.quadTo(19.5, 4.5, 19.5, 5.8)
+        tr.lineTo(19.5, 9)
+        painter.drawPath(tr)
+        br = QPainterPath()
+        br.moveTo(19.5, 15)
+        br.lineTo(19.5, 18.2)
+        br.quadTo(19.5, 19.5, 18.2, 19.5)
+        br.lineTo(15, 19.5)
+        painter.drawPath(br)
+        bl = QPainterPath()
+        bl.moveTo(9, 19.5)
+        bl.lineTo(5.8, 19.5)
+        bl.quadTo(4.5, 19.5, 4.5, 18.2)
+        bl.lineTo(4.5, 15)
+        painter.drawPath(bl)
+
+    elif name == "fit-x":
+        painter.drawLine(QPointF(4.5, 12), QPointF(19.5, 12))
+        left_head = QPainterPath()
+        left_head.moveTo(8.2, 8.2)
+        left_head.lineTo(4.5, 12)
+        left_head.lineTo(8.2, 15.8)
+        painter.drawPath(left_head)
+        right_head = QPainterPath()
+        right_head.moveTo(15.8, 8.2)
+        right_head.lineTo(19.5, 12)
+        right_head.lineTo(15.8, 15.8)
+        painter.drawPath(right_head)
+
+    elif name == "fit-y":
+        painter.drawLine(QPointF(12, 4.5), QPointF(12, 19.5))
+        top_head = QPainterPath()
+        top_head.moveTo(8.2, 8.2)
+        top_head.lineTo(12, 4.5)
+        top_head.lineTo(15.8, 8.2)
+        painter.drawPath(top_head)
+        bot_head = QPainterPath()
+        bot_head.moveTo(8.2, 15.8)
+        bot_head.lineTo(12, 19.5)
+        bot_head.lineTo(15.8, 15.8)
+        painter.drawPath(bot_head)
+
+    elif name == "chevron-down":
+        p = QPainterPath()
+        p.moveTo(6.2, 9.2)
+        p.lineTo(12, 15.0)
+        p.lineTo(17.8, 9.2)
+        painter.drawPath(p)
+
+    elif name == "chevron-right":
+        p = QPainterPath()
+        p.moveTo(9.2, 6.2)
+        p.lineTo(15.0, 12.0)
+        p.lineTo(9.2, 17.8)
+        painter.drawPath(p)
+
+    elif name == "more":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        painter.drawEllipse(QPointF(5.5, 12), 1.65, 1.65)
+        painter.drawEllipse(QPointF(12.0, 12), 1.65, 1.65)
+        painter.drawEllipse(QPointF(18.5, 12), 1.65, 1.65)
+
+    elif name == "check":
+        p = QPainterPath()
+        p.moveTo(5.2, 12.6)
+        p.lineTo(9.8, 17.2)
+        p.lineTo(19.0, 7.4)
+        painter.drawPath(p)
+
+    elif name == "file":
+        p = QPainterPath()
+        p.moveTo(6.5, 3.5)
+        p.lineTo(14, 3.5)
+        p.lineTo(18.5, 8)
+        p.lineTo(18.5, 19)
+        p.quadTo(18.5, 20.5, 17, 20.5)
+        p.lineTo(6.5, 20.5)
+        p.quadTo(5, 20.5, 5, 19)
+        p.lineTo(5, 5)
+        p.quadTo(5, 3.5, 6.5, 3.5)
+        p.closeSubpath()
+        painter.drawPath(p)
+        p2 = QPainterPath()
+        p2.moveTo(13.8, 3.5)
+        p2.lineTo(13.8, 8.2)
+        p2.lineTo(18.5, 8.2)
+        painter.drawPath(p2)
+
+    elif name == "image":
+        painter.drawRoundedRect(QRectF(3.5, 4.5, 17, 15), 2.4, 2.4)
+        painter.drawEllipse(QPointF(8.6, 9.2), 1.45, 1.45)
+        p = QPainterPath()
+        p.moveTo(4.5, 17.2)
+        p.lineTo(9.8, 12.2)
+        p.lineTo(13.2, 15.2)
+        p.lineTo(15.8, 12.8)
+        p.lineTo(19.5, 17.2)
+        painter.drawPath(p)
+
+    elif name == "table":
+        painter.drawRoundedRect(QRectF(3.5, 4.5, 17, 15), 2.2, 2.2)
+        painter.drawLine(QPointF(3.5, 9.5), QPointF(20.5, 9.5))
+        painter.drawLine(QPointF(3.5, 14.5), QPointF(20.5, 14.5))
+        painter.drawLine(QPointF(9.5, 4.5), QPointF(9.5, 19.5))
+
+    elif name == "file-chart":
+        p = QPainterPath()
+        p.moveTo(6.5, 3.5)
+        p.lineTo(14, 3.5)
+        p.lineTo(18.5, 8)
+        p.lineTo(18.5, 19)
+        p.quadTo(18.5, 20.5, 17, 20.5)
+        p.lineTo(6.5, 20.5)
+        p.quadTo(5, 20.5, 5, 19)
+        p.lineTo(5, 5)
+        p.quadTo(5, 3.5, 6.5, 3.5)
+        p.closeSubpath()
+        painter.drawPath(p)
+        p2 = QPainterPath()
+        p2.moveTo(13.8, 3.5)
+        p2.lineTo(13.8, 8.2)
+        p2.lineTo(18.5, 8.2)
+        painter.drawPath(p2)
+        painter.drawLine(QPointF(8.6, 17.2), QPointF(8.6, 14.0))
+        painter.drawLine(QPointF(12.0, 17.2), QPointF(12.0, 11.6))
+        painter.drawLine(QPointF(15.4, 17.2), QPointF(15.4, 13.0))
+
+    elif name == "folder":
+        p = QPainterPath()
+        p.moveTo(3, 7)
+        p.quadTo(3, 5, 5, 5)
+        p.lineTo(9.5, 5)
+        p.lineTo(11.5, 7.5)
+        p.lineTo(19, 7.5)
+        p.quadTo(21, 7.5, 21, 9.5)
+        p.lineTo(21, 17.5)
+        p.quadTo(21, 19.5, 19, 19.5)
+        p.lineTo(5, 19.5)
+        p.quadTo(3, 19.5, 3, 17.5)
+        p.closeSubpath()
+        painter.drawPath(p)
+
+    elif name in ("gear", "settings"):
+        painter.drawEllipse(QPointF(12, 12), 2.8, 2.8)
+        painter.drawEllipse(QPointF(12, 12), 6.0, 6.0)
+        for deg in range(0, 360, 45):
+            rad = math.radians(deg)
+            x1 = 12.0 + math.cos(rad) * 6.3
+            y1 = 12.0 + math.sin(rad) * 6.3
+            x2 = 12.0 + math.cos(rad) * 8.7
+            y2 = 12.0 + math.sin(rad) * 8.7
+            painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+
     painter.restore()
 
 
@@ -391,7 +588,7 @@ def _render_pixmap(name: str, color_hex: str, size: int = 16, dpr: float = 2.0) 
     return pixmap_obj
 
 
-@lru_cache(maxsize=256)
+@lru_cache(maxsize=512)
 def _cached_icon(name: str, mode: str, size: int, primary: bool,
                  color: str | None) -> QIcon:
     pal = theme_tokens.palette_for(mode)

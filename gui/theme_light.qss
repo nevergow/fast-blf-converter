@@ -151,6 +151,11 @@ QToolButton#panelActionBtn:disabled {
     border-color: transparent;
 }
 
+QToolButton#panelActionBtn::menu-indicator {
+    image: none;
+    width: 0px;
+}
+
 QFrame#controlPanel {
     background-color: #FFFFFF;
     border: 1px solid #DDE1E6;
@@ -258,13 +263,13 @@ QToolBar QLabel {
 }
 
 QLabel#brandMark {
-    background-color: #E15759;
+    background-color: #2C323B;
     color: #FFFFFF;
-    border-radius: 4px;
-    padding: 3px 8px;
-    font-size: 11.5px;
+    border-radius: 6px;
+    padding: 0px;
+    font-size: 11px;
     font-weight: 700;
-    letter-spacing: 0.9px;
+    letter-spacing: 0.5px;
 }
 
 QToolBar QToolButton {
@@ -1099,8 +1104,16 @@ QLabel#warnHint:disabled {
     color: #A6600B;
     border: 1px solid #EDC989;
     border-radius: 5px;
-    padding: 7px 12px;
-    font-size: 12.5px;
+    padding: 5px 10px;
+    font-size: 12px;
+}
+
+QWidget#mainCentral > QLabel#warnHint,
+QWidget#mainCentral > QLabel#warnHint:disabled {
+    border: none;
+    border-bottom: 1px solid #EDC989;
+    border-radius: 0px;
+    padding: 2px 4px;
 }
 
 /* ----------------------------------------------------------- 其他控件 ---- */
@@ -1349,4 +1362,905 @@ QListWidget#plotLegend::item:hover {
 
 QListWidget#plotLegend::item:selected {
     background-color: #E5EEF8;
+}
+
+/* ============================================================================
+   v3 两层双模式工作台（Global Top Bar · Preview · Convert · Slide Drawers）
+   注：QWidget#modeSwitch 与 QPushButton#convertProgressBtn 由 ui_kit 自绘，
+       此处刻意不覆盖其 background / border。
+   ========================================================================== */
+
+/* ------------------------------------------- Tier 1 · 全局顶栏与主壳层 --- */
+QWidget#mainCentral,
+QWidget#workspaceHost,
+QStackedWidget#workspaceStack {
+    background-color: #F4F5F7;
+}
+
+QWidget#previewPage,
+QWidget#convertPage {
+    background-color: #FFFFFF;
+}
+
+QWidget#settingsScrim {
+    background: transparent;
+}
+
+QFrame#globalTopBar {
+    background-color: #F9FAFB;
+    border: none;
+    border-bottom: 1px solid #E1E4E8;
+}
+
+QFrame#topBarDivider {
+    background-color: #E1E4E8;
+    border: none;
+    min-width: 1px;
+    max-width: 1px;
+}
+
+QLabel#sessionLabel {
+    background: transparent;
+    color: #2C323B;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+QToolButton#presetPill {
+    height: 26px;
+    padding: 0 9px;
+    border: 1px solid #E1E4E8;
+    border-radius: 6px;
+    background-color: #FFFFFF;
+    color: #555F6C;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+QToolButton#presetPill:hover {
+    background-color: #EEF1F5;
+    border-color: #C5CCD6;
+    color: #2C323B;
+}
+
+QToolButton#presetPill:pressed {
+    background-color: #EBF3FA;
+    border-color: #2B6CB0;
+    color: #1F568F;
+}
+
+QToolButton#presetPill:disabled {
+    color: #B8C0CA;
+    background-color: transparent;
+    border-color: #E1E4E8;
+}
+
+QToolButton#presetPill::menu-indicator {
+    image: none;
+    width: 0px;
+}
+
+QToolButton#topIconBtn,
+QToolButton#themeToggle {
+    padding: 0px;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background-color: transparent;
+}
+
+QToolButton#topIconBtn:hover,
+QToolButton#themeToggle:hover {
+    background-color: #EEF1F5;
+    border-color: transparent;
+}
+
+QToolButton#topIconBtn:pressed,
+QToolButton#themeToggle:pressed {
+    background-color: #E5EEF8;
+}
+
+QToolButton#topIconBtn:checked,
+QToolButton#themeToggle:checked {
+    background-color: #EBF3FA;
+    border-color: #B9D4EE;
+}
+
+QToolButton#topIconBtn:disabled,
+QToolButton#themeToggle:disabled {
+    color: #B8C0CA;
+    background-color: transparent;
+}
+
+/* ------------------------------------------- Preview · 侧栏与 BLF 手风琴 -- */
+QFrame#previewSidebar {
+    background-color: #FFFFFF;
+    border: none;
+    border-right: 1px solid #E1E4E8;
+}
+
+QWidget#previewSidebarInner,
+QWidget#previewTreeSlot {
+    background-color: #FFFFFF;
+    border: none;
+}
+
+QFrame#previewSideTop {
+    background-color: #FFFFFF;
+    border: none;
+    border-bottom: 1px solid #E1E4E8;
+}
+
+QLineEdit#previewSearchEdit,
+QLineEdit#convertSearchEdit {
+    background-color: #FFFFFF;
+    color: #2C323B;
+    border: 1px solid #E1E4E8;
+    border-radius: 7px;
+    padding: 0 8px;
+    min-height: 26px;
+    max-height: 28px;
+    font-size: 12.5px;
+}
+
+QLineEdit#previewSearchEdit:hover,
+QLineEdit#convertSearchEdit:hover {
+    border-color: #C5CCD6;
+    background-color: #FFFFFF;
+}
+
+QLineEdit#previewSearchEdit:focus,
+QLineEdit#convertSearchEdit:focus {
+    border-color: #2B6CB0;
+    background-color: #FFFFFF;
+}
+
+QLineEdit#previewSearchEdit:disabled,
+QLineEdit#convertSearchEdit:disabled {
+    background-color: #F4F5F7;
+    color: #B8C0CA;
+    border-color: #E5E8EC;
+}
+
+QFrame#blfAccordion {
+    background-color: #F9FAFB;
+    border: none;
+    border-bottom: 1px solid #E1E4E8;
+}
+
+QFrame#blfAccordionHeaderBar {
+    background: transparent;
+    border: none;
+}
+
+QToolButton#blfAccordionToggle {
+    background-color: transparent;
+    border: none;
+    border-radius: 5px;
+    padding: 3px 4px;
+    color: #555F6C;
+    font-size: 12px;
+    font-weight: 500;
+    text-align: left;
+}
+
+QToolButton#blfAccordionToggle:hover {
+    color: #2C323B;
+    background-color: #EEF1F5;
+}
+
+QToolButton#blfAccordionAddBtn,
+QToolButton#blfMiniRemoveBtn {
+    background-color: transparent;
+    border: none;
+    border-radius: 5px;
+    padding: 0px;
+}
+
+QToolButton#blfAccordionAddBtn:hover {
+    background-color: #EEF1F5;
+}
+
+QToolButton#blfAccordionAddBtn:pressed {
+    background-color: #E5EEF8;
+}
+
+QToolButton#blfMiniRemoveBtn:hover {
+    background-color: rgba(209, 67, 72, 31);
+}
+
+QScrollArea#blfAccordionBody,
+QWidget#blfAccordionList {
+    background-color: #F9FAFB;
+    border: none;
+}
+
+QLabel#blfAccordionEmpty {
+    background: transparent;
+    color: #6B7482;
+    font-size: 11.5px;
+    padding: 4px 2px;
+}
+
+QWidget#blfMiniRow {
+    background-color: transparent;
+    border-radius: 6px;
+}
+
+QWidget#blfMiniRow:hover {
+    background-color: #F3F6FA;
+}
+
+QLabel#blfMiniName {
+    background: transparent;
+    color: #2C323B;
+    font-size: 12px;
+}
+
+QLabel#blfMiniSize {
+    background: transparent;
+    color: #6B7482;
+    font-size: 11px;
+    font-family: "Consolas", "Cascadia Mono", "Menlo", "Courier New", monospace;
+}
+
+/* ------------------------------------------- Preview · 嵌入波形工作区 ----- */
+QWidget#previewWorkspace {
+    background-color: #FAFBFC;
+}
+
+QWidget#previewWorkspace QScrollArea#plotScroll {
+    border-radius: 0px;
+}
+
+QFrame#plotLocalBar {
+    background-color: #FFFFFF;
+    border: none;
+    border-bottom: 1px solid #E1E4E8;
+}
+
+QFrame#plotBarDivider {
+    background-color: #E1E4E8;
+    border: none;
+    min-width: 1px;
+    max-width: 1px;
+}
+
+QToolButton#plotToolBtn {
+    background-color: transparent;
+    color: #555F6C;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 0 7px;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+QToolButton#plotToolBtn:hover {
+    background-color: #EEF1F5;
+    color: #2C323B;
+    border-color: #E1E4E8;
+}
+
+QToolButton#plotToolBtn:pressed {
+    background-color: #E5EEF8;
+}
+
+QToolButton#plotToolBtn:checked {
+    background-color: #EBF3FA;
+    color: #1F568F;
+    border-color: #B9D4EE;
+}
+
+QToolButton#plotToolBtn:disabled {
+    color: #B8C0CA;
+    background-color: transparent;
+    border-color: transparent;
+}
+
+QToolButton#plotToolBtn::menu-indicator {
+    image: none;
+    width: 0px;
+}
+
+QFrame#plotModeSegment {
+    background-color: #F4F5F7;
+    border: 1px solid #E1E4E8;
+    border-radius: 6px;
+}
+
+QToolButton#plotModeBtn {
+    background-color: transparent;
+    color: #555F6C;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 0 9px;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+QToolButton#plotModeBtn:hover {
+    color: #2C323B;
+}
+
+QToolButton#plotModeBtn:checked {
+    background-color: #FFFFFF;
+    color: #2B6CB0;
+    border-color: #E1E4E8;
+    font-weight: 600;
+}
+
+QToolButton#plotModeBtn:disabled {
+    color: #B8C0CA;
+}
+
+QToolButton#plotToggleChip {
+    background-color: transparent;
+    color: #555F6C;
+    border: 1px solid #E1E4E8;
+    border-radius: 6px;
+    padding: 0 9px;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+QToolButton#plotToggleChip:hover {
+    background-color: #EEF1F5;
+    color: #2C323B;
+    border-color: #C5CCD6;
+}
+
+QToolButton#plotToggleChip:checked {
+    background-color: #EBF3FA;
+    color: #1F568F;
+    border-color: #B9D4EE;
+    font-weight: 600;
+}
+
+QToolButton#plotToggleChip:disabled {
+    color: #B8C0CA;
+    border-color: #E1E4E8;
+}
+
+QFrame#plotStaleBar {
+    background-color: #EBF3FA;
+    border: none;
+    border-bottom: 1px solid #B9D4EE;
+}
+
+QLabel#plotStaleText {
+    background: transparent;
+    color: #1F568F;
+    font-size: 12px;
+}
+
+QPushButton#plotStaleRefreshBtn {
+    background-color: #FFFFFF;
+    color: #2B6CB0;
+    border: 1px solid #B9D4EE;
+    border-radius: 4px;
+    padding: 0 10px;
+    min-width: 0px;
+    min-height: 20px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+QPushButton#plotStaleRefreshBtn:hover {
+    background-color: #EEF1F5;
+}
+
+QLabel#plotInlineNotice {
+    background-color: #F9FAFB;
+    color: #C97A16;
+    border: none;
+    border-bottom: 1px solid #E1E4E8;
+    font-size: 11.5px;
+}
+
+QWidget#plotEmptyState {
+    background-color: #FAFBFC;
+}
+
+QLabel#plotEmptyText {
+    background: transparent;
+    color: #6B7482;
+    font-size: 13px;
+}
+
+/* 游标读数抽屉与图表样式抽屉 */
+QWidget#cursorReadoutDrawer,
+QWidget#chartStyleDrawer,
+QScrollArea#chartStyleScroll,
+QWidget#chartStyleBody {
+    background-color: #FFFFFF;
+    border: none;
+}
+
+QFrame#cursorSummaryCard {
+    background-color: #F9FAFB;
+    border: 1px solid #E1E4E8;
+    border-radius: 8px;
+}
+
+QLabel#cursorDtValue {
+    color: #2C323B;
+    font-size: 13px;
+    font-weight: 700;
+    font-family: "Consolas", "Cascadia Mono", "Menlo", "Courier New", monospace;
+}
+
+QLabel#cursorFreqValue {
+    color: #6B7482;
+    font-size: 11px;
+    font-family: "Consolas", "Cascadia Mono", "Menlo", "Courier New", monospace;
+}
+
+QLabel#cursorAbMeta {
+    color: #555F6C;
+    font-size: 11px;
+    font-family: "Consolas", "Cascadia Mono", "Menlo", "Courier New", monospace;
+}
+
+QToolButton#cursorClearBtn {
+    color: #555F6C;
+    background-color: transparent;
+    border: 1px solid #E1E4E8;
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-size: 11px;
+}
+
+QToolButton#cursorClearBtn:hover {
+    color: #2C323B;
+    background-color: #EEF1F5;
+    border-color: #C5CCD6;
+}
+
+QFrame#cursorTableHeader {
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid #E1E4E8;
+}
+
+QLabel#cursorColHeader {
+    color: #6B7482;
+    font-size: 10.5px;
+    font-weight: 600;
+    font-family: "Consolas", "Cascadia Mono", "Menlo", "Courier New", monospace;
+}
+
+QScrollArea#cursorTableScroll,
+QWidget#cursorTableBody {
+    background: transparent;
+    border: none;
+}
+
+QFrame#cursorReadoutRow {
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid #E1E4E8;
+    border-radius: 6px;
+}
+
+QFrame#cursorReadoutRow:hover {
+    background-color: #F3F6FA;
+}
+
+QLabel#cursorRowName {
+    color: #2C323B;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QLabel#cursorRowUnit {
+    color: #6B7482;
+    font-size: 11px;
+}
+
+QLabel#cursorVal {
+    color: #555F6C;
+    font-size: 11px;
+    font-family: "Consolas", "Cascadia Mono", "Menlo", "Courier New", monospace;
+}
+
+QLabel#cursorDelta {
+    color: #2B6CB0;
+    font-size: 11px;
+    font-weight: 600;
+    font-family: "Consolas", "Cascadia Mono", "Menlo", "Courier New", monospace;
+}
+
+QLabel#cursorEmptyLabel {
+    color: #6B7482;
+    font-size: 12px;
+    padding: 24px 8px;
+}
+
+QLabel#styleFieldLabel {
+    color: #555F6C;
+    font-size: 12px;
+}
+
+QLabel#styleMonoVal {
+    color: #2C323B;
+    font-size: 11px;
+    font-family: "Consolas", "Cascadia Mono", "Menlo", "Courier New", monospace;
+}
+
+QFrame#styleSegGroup {
+    background-color: #F9FAFB;
+    border: 1px solid #E1E4E8;
+    border-radius: 6px;
+}
+
+QToolButton#styleSegBtn {
+    background-color: transparent;
+    color: #555F6C;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+QToolButton#styleSegBtn:hover {
+    color: #2C323B;
+    background-color: #EEF1F5;
+}
+
+QToolButton#styleSegBtn:checked {
+    background-color: #FFFFFF;
+    color: #2B6CB0;
+    border-color: #E1E4E8;
+    font-weight: 600;
+}
+
+QPushButton#styleCustomColorBtn {
+    background-color: #FFFFFF;
+    color: #555F6C;
+    border: 1px solid #E1E4E8;
+    border-radius: 5px;
+    min-width: 0px;
+    min-height: 0px;
+    padding: 0px;
+    font-size: 11px;
+}
+
+QPushButton#styleCustomColorBtn:hover {
+    background-color: #EEF1F5;
+    border-color: #C5CCD6;
+    color: #2C323B;
+}
+
+QLineEdit#styleNumInput {
+    background-color: #FFFFFF;
+    color: #2C323B;
+    border: 1px solid #E1E4E8;
+    border-radius: 5px;
+    padding: 4px 6px;
+    min-height: 20px;
+    font-size: 11px;
+    font-family: "Consolas", "Cascadia Mono", "Menlo", "Courier New", monospace;
+}
+
+QLineEdit#styleNumInput:focus {
+    border-color: #2B6CB0;
+}
+
+QSlider#styleWidthSlider::groove:horizontal {
+    height: 4px;
+    background-color: #E1E4E8;
+    border-radius: 2px;
+}
+
+QSlider#styleWidthSlider::sub-page:horizontal {
+    background-color: #2B6CB0;
+    border-radius: 2px;
+}
+
+QSlider#styleWidthSlider::handle:horizontal {
+    background-color: #FFFFFF;
+    border: 1px solid #2B6CB0;
+    width: 12px;
+    height: 12px;
+    margin: -5px 0;
+    border-radius: 6px;
+}
+
+QSlider#styleWidthSlider::handle:horizontal:hover {
+    background-color: #EBF3FA;
+    border-color: #3479C2;
+}
+
+/* ------------------------------------------- Convert · 双栏与局部工具栏 --- */
+QSplitter#convertSplitter {
+    background-color: #FFFFFF;
+}
+
+QSplitter#convertSplitter::handle {
+    background-color: #E1E4E8;
+    width: 1px;
+}
+
+QSplitter#convertSplitter::handle:hover,
+QSplitter#convertSplitter::handle:pressed {
+    background-color: #2B6CB0;
+    border-radius: 0px;
+}
+
+QFrame#convertQueuePanel,
+QFrame#convertTreePanel {
+    background-color: #FFFFFF;
+    border: none;
+    border-radius: 0px;
+}
+
+QFrame#convertQueueHeader,
+QFrame#convertLocalBar {
+    background-color: #FFFFFF;
+    border: none;
+    border-bottom: 1px solid #E1E4E8;
+}
+
+QFrame#convertQueueHeader QToolButton#panelActionBtn,
+QFrame#convertLocalBar QToolButton#panelActionBtn[popupMode="2"] {
+    padding: 0px;
+}
+
+QFrame#convertQueueFooter {
+    background-color: #FFFFFF;
+    border: none;
+}
+
+QFrame#convertQueuePanel QTreeWidget {
+    background-color: #FFFFFF;
+    border: none;
+    border-radius: 0px;
+    padding: 2px 4px;
+    outline: none;
+}
+
+QPushButton#dashedAddButton {
+    height: 34px;
+    min-height: 30px;
+    padding: 0 12px;
+    border: 1px dashed #C5CCD6;
+    border-radius: 8px;
+    background-color: transparent;
+    color: #555F6C;
+    font-size: 12.5px;
+    font-weight: 500;
+}
+
+QPushButton#dashedAddButton:hover {
+    border-color: #2B6CB0;
+    color: #2B6CB0;
+    background-color: #EBF3FA;
+}
+
+QPushButton#dashedAddButton:pressed {
+    border-color: #215792;
+    color: #1F568F;
+    background-color: #E5EEF8;
+}
+
+QPushButton#dashedAddButton:disabled {
+    border-color: #E1E4E8;
+    color: #B8C0CA;
+    background-color: transparent;
+}
+
+QToolButton#paramsPill {
+    height: 28px;
+    padding: 0 10px;
+    border: 1px solid #E1E4E8;
+    border-radius: 7px;
+    background-color: #FFFFFF;
+    color: #2C323B;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+QToolButton#paramsPill:hover {
+    background-color: #EEF1F5;
+    border-color: #C5CCD6;
+}
+
+QToolButton#paramsPill:pressed {
+    background-color: #E5EEF8;
+    border-color: #2B6CB0;
+}
+
+QToolButton#paramsPill:checked {
+    background-color: #EBF3FA;
+    border-color: #B9D4EE;
+    color: #1F568F;
+    font-weight: 600;
+}
+
+QToolButton#paramsPill:disabled {
+    color: #B8C0CA;
+    background-color: transparent;
+    border-color: #E1E4E8;
+}
+
+QToolButton#cancelTaskBtn {
+    padding: 0px;
+    border: 1px solid #E1E4E8;
+    border-radius: 7px;
+    background-color: #FFFFFF;
+}
+
+QToolButton#cancelTaskBtn:hover {
+    border-color: #D14348;
+    background-color: rgba(209, 67, 72, 31);
+}
+
+QToolButton#cancelTaskBtn:pressed {
+    border-color: #D14348;
+    background-color: rgba(209, 67, 72, 54);
+}
+
+QToolButton#cancelTaskBtn:disabled {
+    border-color: #E1E4E8;
+    background-color: transparent;
+}
+
+QFrame#convertTreeHeader {
+    background-color: #F9FAFB;
+    border: none;
+    border-bottom: 1px solid #E1E4E8;
+}
+
+QLabel#treeColHeader {
+    background: transparent;
+    color: #6B7482;
+    font-size: 11px;
+    font-weight: 500;
+}
+
+QWidget#convertTreeSlot {
+    background-color: #FFFFFF;
+    border: none;
+}
+
+QTreeView#sharedSignalTree {
+    background-color: #FFFFFF;
+    alternate-background-color: #FAFBFC;
+    border: none;
+    border-radius: 0px;
+    outline: none;
+    padding: 2px 4px;
+}
+
+QTreeView#sharedSignalTree::item {
+    height: 28px;
+    padding: 1px 4px;
+    border-radius: 5px;
+}
+
+QTreeView#sharedSignalTree::item:hover {
+    background-color: #F3F6FA;
+}
+
+QTreeView#sharedSignalTree::item:selected {
+    background-color: #E5EEF8;
+    color: #1A2027;
+}
+
+QTreeView#sharedSignalTree::item:selected:!active {
+    background-color: #EDF2F7;
+    color: #2C323B;
+}
+
+/* ------------------------------------------- Slide Drawers · 抽屉面板 ---- */
+QWidget#SlideDrawerInner,
+QWidget#slideDrawer {
+    background-color: #FFFFFF;
+    border: none;
+    border-left: 1px solid #E1E4E8;
+}
+
+QWidget#SlideDrawerHeader,
+QFrame#drawerHeader {
+    background-color: #F9FAFB;
+    border: none;
+    border-bottom: 1px solid #E1E4E8;
+}
+
+QLabel#SlideDrawerTitle,
+QLabel#drawerTitle {
+    background: transparent;
+    color: #2C323B;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+QToolButton#SlideDrawerCloseBtn {
+    background-color: transparent;
+    border: none;
+    border-radius: 5px;
+    padding: 0px;
+}
+
+QToolButton#SlideDrawerCloseBtn:hover {
+    background-color: #EEF1F5;
+}
+
+QStackedWidget#SlideDrawerStack {
+    background-color: #FFFFFF;
+    border: none;
+}
+
+QScrollArea#drawerScroll,
+QWidget#settingsDrawerBody,
+QWidget#convertParamsBody,
+QWidget#resampleSubGroup {
+    background-color: #FFFFFF;
+    border: none;
+}
+
+QLabel#drawerSectionTitle {
+    background: transparent;
+    color: #6B7482;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding-top: 4px;
+}
+
+QFrame#drawerDivider {
+    background-color: #E1E4E8;
+    border: none;
+    max-height: 1px;
+    min-height: 1px;
+}
+
+QPushButton#settingsSegBtn {
+    border: 1px solid #E1E4E8;
+    border-radius: 6px;
+    padding: 5px 12px;
+    min-width: 0px;
+    min-height: 20px;
+    background-color: #FFFFFF;
+    color: #555F6C;
+    font-size: 12.5px;
+    font-weight: 500;
+}
+
+QPushButton#settingsSegBtn:hover {
+    background-color: #EEF1F5;
+    border-color: #C5CCD6;
+    color: #2C323B;
+}
+
+QPushButton#settingsSegBtn:checked {
+    background-color: #EBF3FA;
+    border-color: #B9D4EE;
+    color: #1F568F;
+    font-weight: 600;
+}
+
+QPushButton#settingsSegBtn:disabled {
+    color: #B8C0CA;
+    background-color: #F7F8FA;
+    border-color: #E5E8EC;
+}
+
+QFrame#exportEstimateCard {
+    background-color: #F9FAFB;
+    border: 1px solid #E1E4E8;
+    border-radius: 8px;
+    padding: 8px 10px;
+}
+
+QLabel#exportEstimateValue {
+    background: transparent;
+    color: #2C323B;
+    font-size: 12.5px;
+    font-weight: 600;
+}
+
+QLabel#settingsErrorLabel {
+    background: transparent;
+    color: #D14348;
+    font-size: 12px;
 }
