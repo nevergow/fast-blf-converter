@@ -340,6 +340,7 @@ def test_plot_canvas_sparse_buckets_connect_lines(qapp) -> None:
         win.resize(800, 420)
         win.show()
         qapp.processEvents()
+        win.canvas.fit_all()
         for style_name in ("line", "step"):
             win.canvas.set_series_line_style("ch2/BMS/PackCurrent", style_name)
             entry = win.canvas._ensure_geometry("ch2/BMS/PackCurrent")
@@ -527,4 +528,413 @@ def test_v3_plot_maximize_collapses_both_sides_and_preserves_ab_cursors(
         assert win.preview_workspace.btn_maximize.isChecked() is False
     finally:
         win.close()
+
+
+def test_bug1_curve_stays_visible_when_zoomed_between_samples(qapp) -> None:
+    """Bug #1 回归：放大到相邻采样点之间（窗内 0 帧）时，折线与阶梯曲线均不得消失；车道跨行框选仅缩 X。"""
+    from PySide6.QtCore import QPointF, QRectF
+
+    canvas = plot_view.PlotCanvas()
+    try:
+        canvas.resize(640, 360)
+        canvas.set_static_data({
+            "t_min": 0.0, "t_max": 2.0, "t_min_str": "", "t_max_str": "",
+            "series": [
+                {"channel": 1, "message": "M", "signal": "SigA", "unit": "V",
+                 "t": [0.0, 1.0, 2.0], "min": [10.0, 50.0, 20.0],
+                 "max": [10.0, 50.0, 20.0], "mean": [10.0, 50.0, 20.0]},
+                {"channel": 1, "message": "M", "signal": "SigB", "unit": "A",
+                 "t": [0.0, 1.0, 2.0], "min": [0.0, 5.0, 10.0],
+                 "max": [0.0, 5.0, 10.0], "mean": [0.0, 5.0, 10.0]},
+            ],
+        }, max_initial=None)
+        key = "ch1/M/SigA"
+        # 严格缩放到帧 0 (t=0.0) 与帧 1 (t=1.0) 之间的空白窗 [0.4, 0.6]
+        canvas._view = [0.4, 0.6]
+        canvas._cache = canvas._cache_from_static()
+        canvas._data_version += 1
+        canvas._geometry.clear()
+        cache = canvas._cache[key]
+        for line_style in ("line", "step"):
+            canvas.set_series_line_style(key, line_style)
+            entry = canvas._ensure_geometry(key)
+            assert entry is not None
+            assert entry["path"].elementCount() >= 2, f"{line_style} 模式下窗内 0 帧线段不得消失"
+            assert entry["path"].boundingRect().width() > 100.0
+            # 读数在窗内 0 帧处也能精确插值/保持
+            val = canvas._sample_at_time(cache, 0.5, line_style=line_style)
+            assert val is not None
+            if line_style == "line":
+                assert abs(val - 30.0) < 1e-6
+            else:
+                assert abs(val - 10.0) < 1e-6
+
+        # 纯锚点缓存（模拟 PlotSession.view 窗内 0 帧返回 left/right 锚点）
+        canvas._cache[key] = plot_view.SeriesCache(
+            key, [], [], [], [],
+            left_anchor=(0.0, 10.0), right_anchor=(1.0, 50.0),
+        )
+        canvas._data_version += 1
+        canvas._geometry.clear()
+        canvas.set_series_line_style(key, "line")
+        entry_anchor = canvas._ensure_geometry(key)
+        assert entry_anchor is not None
+        assert entry_anchor["path"].elementCount() >= 2, "纯左右锚点缓存也必须画出跨窗线段"
+        assert entry_anchor["path"].boundingRect().width() > 100.0
+
+        # 车道模式下跨车道框选应自动识别为仅缩 X 轴
+        canvas.set_mode("lanes")
+        lanes = canvas._lane_rects()
+        assert len(lanes) == 2
+        p_top = QPointF(120.0, lanes[0][1].center().y())
+        p_bot = QPointF(300.0, lanes[1][1].center().y())
+        assert canvas._selection_is_x_only(QRectF(p_top, p_bot).normalized()) is True
+    finally:
+        canvas.close()
+
+
+def test_bug2_and_bug6_preview_splitters_and_blf_panel_prominent(
+    qapp, tmp_path: Path, monkeypatch
+) -> None:
+    """Bug #2 & #6 回归：预览侧栏支持横向/纵向拖拽缩放，BLF 文件栏默认展开且与 DBC 栏平级。"""
+    theme_tokens.set_reduce_motion(True)
+    win = _make_window(tmp_path, monkeypatch)
+    try:
+        win.resize(1280, 820)
+        win.switch_workspace("preview", animate=False)
+        win.show()
+        qapp.processEvents()
+
+        assert win.preview_splitter.count() == 2
+        assert win.preview_sidebar_splitter.count() == 3
+        assert win.blf_panel.isVisible() is True
+        assert win.dbc_side_panel.isVisible() is True
+        assert win.selected_panel.isVisible() is True
+        assert win.btn_blf_accordion_add.isVisible() is True
+
+        # 验证水平与垂直 splitter 均可拖拽调尺寸
+        win.preview_splitter.setSizes([380, 890])
+        qapp.processEvents()
+        assert win.preview_sidebar.width() >= 340
+
+        win.preview_sidebar_splitter.setSizes([180, 280, 260])
+        qapp.processEvents()
+        assert win.blf_panel.height() >= 140
+        assert win.selected_panel.height() >= 200
+    finally:
+        win.close()
+
+
+def test_bug3_drag_hover_selects_channel_and_drops_dbc(
+    qapp, tmp_path: Path, monkeypatch
+) -> None:
+    """Bug #3 回归：拖入 .dbc 悬停在通道行上实时高亮并选中该通道，松手即绑定到该通道。"""
+    theme_tokens.set_reduce_motion(True)
+    win = _make_window(tmp_path, monkeypatch)
+    try:
+        win.resize(1200, 760)
+        win.switch_workspace("preview", animate=False)
+        win.show()
+        qapp.processEvents()
+
+        ch3_item = win._channel_item(3)
+        ch3_proxy = win.signal_proxy.mapFromSource(win.signal_model.indexFromItem(ch3_item))
+        rect = win.signal_view.visualRect(ch3_proxy)
+        assert not rect.isNull()
+
+        hovered = win.signal_view.highlight_drop_at_viewport_pos(rect.center())
+        assert hovered == 3
+        assert win.signal_view.drop_hover_channel() == 3
+        assert win.signal_view.currentIndex() == ch3_proxy
+
+        dbc = tmp_path / "powertrain.dbc"
+        dbc.write_text('VERSION ""\n', encoding="utf-8")
+        assert win._handle_external_files_drop([str(dbc)], hovered) is True
+        assert win.dbc_by_channel.get(3) == str(dbc.resolve())
+    finally:
+        win.close()
+
+
+def test_bug4_chart_style_drawer_fits_without_clipping(qapp) -> None:
+    """Bug #4 回归：加载全局 QSS 后 ChartStyleDrawer 内容宽度严格不超 304px 抽屉，不再右缘裁切。"""
+    for mode in (theme_tokens.DARK_MODE, theme_tokens.LIGHT_MODE):
+        gui_main.load_theme(qapp, mode)
+        ws = plot_view.PreviewWorkspace()
+        try:
+            ws.resize(1100, 680)
+            ws.set_static_data({
+                "t_min": 0.0, "t_max": 2.0, "t_min_str": "", "t_max_str": "",
+                "series": [
+                    {"channel": 1, "message": "VeryLongMessageNameForCanFdBus",
+                     "signal": "ExtremelyLongSignalNameThatPreviouslyOverflowedDrawerWidth",
+                     "unit": "km/h",
+                     "t": [0.0, 1.0, 2.0], "min": [0.0, 50.0, 80.0],
+                     "max": [0.0, 50.0, 80.0], "mean": [0.0, 50.0, 80.0]},
+                ],
+            })
+            ws.show()
+            ws.drawer.open_page("style", animate=False)
+            qapp.processEvents()
+
+            vp_w = ws.style_drawer._scroll.viewport().width()
+            body_w = ws.style_drawer._body.sizeHint().width()
+            assert body_w <= ws.drawer.target_width(), (
+                f"{mode} 模式下 style_drawer body sizeHint={body_w}px 超出抽屉宽度 {ws.drawer.target_width()}px"
+            )
+            for btn, _color in ws.style_drawer._swatch_buttons:
+                assert btn.width() <= 26, f"色块被全局 QPushButton min-width 撑大：{btn.width()}px"
+                assert btn.geometry().right() <= vp_w + 2
+        finally:
+            ws.shutdown()
+            ws.close()
+    gui_main.load_theme(qapp, theme_tokens.LIGHT_MODE)
+
+
+def test_bug5_blf_files_can_be_deleted_in_both_modes(
+    qapp, tmp_path: Path, monkeypatch
+) -> None:
+    """Bug #5 回归：已添加的 BLF 文件在预览栏与转换队列中均可单个删除与一键清空。"""
+    theme_tokens.set_reduce_motion(True)
+    win = _make_window(tmp_path, monkeypatch)
+    try:
+        f1 = tmp_path / "a.blf"
+        f2 = tmp_path / "b.blf"
+        f1.write_bytes(b"LOGG" + b"\x00" * 16)
+        f2.write_bytes(b"LOGG" + b"\x00" * 32)
+        assert win.add_blf_paths([str(f1), str(f2)]) == 2
+        assert win.blf_side_list.count() == 2
+        assert win.file_tree.topLevelItemCount() == 2
+        assert win._blf_side_stack.currentIndex() == 1
+        assert win.btn_queue_remove.isEnabled() is True
+        assert win.btn_blf_side_clear.isEnabled() is True
+
+        # 单个删除
+        win._remove_single_file(str(f1.resolve()))
+        assert len(win.entries) == 1
+        assert win.blf_side_list.count() == 1
+        assert win.file_tree.topLevelItemCount() == 1
+
+        # 清空全部
+        win.clear_files()
+        assert len(win.entries) == 0
+        assert win.blf_side_list.count() == 0
+        assert win._blf_side_stack.currentIndex() == 0
+    finally:
+        win.close()
+
+
+def test_bug7_preview_requires_explicit_start_no_auto_import(
+    qapp, tmp_path: Path, monkeypatch
+) -> None:
+    """Bug #7 回归：切预览/扫描完成/勾选信号绝不自动导入 BLF，必须点击显式「开始预览」按钮。"""
+    theme_tokens.set_reduce_motion(True)
+    win = _make_window(tmp_path, monkeypatch)
+    started: list[bool] = []
+    monkeypatch.setattr(win, "start_plot_preview", lambda *a, **kw: started.append(True))
+    try:
+        win.quiet_dialogs = False
+        win.show()
+        dbc = tmp_path / "demo.dbc"
+        dbc.write_text('VERSION ""\n', encoding="utf-8")
+        blf = tmp_path / "demo.blf"
+        blf.write_bytes(b"LOGG" + b"\x00" * 16)
+
+        # 未加 BLF 时开始按钮禁用
+        _populate_demo_tree(win, dbc)
+        win.switch_workspace("preview", animate=False)
+        qapp.processEvents()
+        assert win.preview_workspace.btn_empty_start.isEnabled() is False
+
+        # 加入 BLF 后仍不自动加载，但显式「开始预览」按钮启用
+        win.add_blf_paths([str(blf)])
+        win._on_auto_preview_timeout()
+        qapp.processEvents()
+        assert started == [], "绝不能在添加 BLF / 勾选信号后自动触发 start_plot_preview"
+        assert win.preview_workspace.btn_start_preview.isEnabled() is True
+        assert win.preview_workspace.btn_empty_start.isEnabled() is True
+
+        # 点击开始预览按钮触发加载
+        win.preview_workspace.btn_empty_start.click()
+        assert started == [True]
+    finally:
+        win.close()
+
+
+def test_bug8_selected_signals_panel_more_than_3_double_click_and_drag(
+    qapp, tmp_path: Path, monkeypatch
+) -> None:
+    """Bug #8 回归：独立「已选信号」栏、解除 3 信号默认上限、双击选信号、拖入添加与拖拽排序。"""
+    theme_tokens.set_reduce_motion(True)
+    win = _make_window(tmp_path, monkeypatch)
+    try:
+        dbc = tmp_path / "six.dbc"
+        dbc.write_text('VERSION ""\n', encoding="utf-8")
+        win.dbc_by_channel[1] = str(dbc)
+        win.channel_summary = {
+            "1": {
+                "dbc": str(dbc),
+                "messages": [
+                    {
+                        "id": 0x100, "id_hex": "0x100", "name": "MsgA",
+                        "frame_count": 100, "cycle_ms": 10.0,
+                        "signals": [
+                            {"name": f"S{i}", "unit": "V", "bit_len": 16,
+                             "byte_order": "little", "is_signed": False,
+                             "factor": 1.0, "offset": 0.0}
+                            for i in range(1, 7)
+                        ],
+                    }
+                ],
+            }
+        }
+        win._populate_signal_tree()
+        win.switch_workspace("preview", animate=False)
+        assert win.selected_panel.count() == 6
+
+        # 1) 解除 3 信号默认上限：PreviewWorkspace 一次展示全部 6 条信号（≤ WORKSPACE_DEFAULT_MAX_VISIBLE=12）
+        ts = [0.0, 1.0, 2.0]
+        win.preview_workspace.set_static_data({
+            "t_min": 0.0, "t_max": 2.0, "t_min_str": "", "t_max_str": "",
+            "series": [
+                {"channel": 1, "message": "MsgA", "signal": f"S{i}", "unit": "V",
+                 "t": ts, "min": [float(i)] * 3, "max": [float(i)] * 3, "mean": [float(i)] * 3}
+                for i in range(1, 7)
+            ],
+        })
+        assert win.preview_workspace.canvas.visible_count() == 6
+
+        # 2) 双击 DBC 树信号：已选 → 取消勾选并从已选栏移除；再双击 → 重新勾选并回到已选栏
+        s6_item = win._find_signal_item("ch1/MsgA/S6")
+        assert s6_item is not None
+        s6_idx = win.signal_proxy.mapFromSource(win.signal_model.indexFromItem(s6_item))
+        win._on_signal_double_clicked(s6_idx)
+        assert win.selected_panel.count() == 5
+        assert "ch1/MsgA/S6" not in win.selected_panel.keys()
+        win._on_signal_double_clicked(s6_idx)
+        assert win.selected_panel.count() == 6
+        assert "ch1/MsgA/S6" in win.selected_panel.keys()
+
+        # 3) 从已选栏移出 S5，再模拟从 DBC 树拖入到第 0 行
+        win._on_selected_remove_requested(["ch1/MsgA/S5"])
+        assert win.selected_panel.count() == 5
+        assert win._find_signal_item("ch1/MsgA/S5").checkState() == Qt.CheckState.Unchecked
+        win._on_signals_dragged_in(["ch1/MsgA/S5"], 0)
+        assert win.selected_panel.count() == 6
+        assert win.selected_panel.keys()[0] == "ch1/MsgA/S5"
+        assert win.preview_workspace.canvas.keys()[0] == "ch1/MsgA/S5"
+
+        # 4) 在已选栏切换画布可见性（Option A：不取消 DBC 勾选）
+        win._on_selected_visibility_toggled("ch1/MsgA/S1", False)
+        assert win.preview_workspace.is_signal_visible("ch1/MsgA/S1") is False
+        assert win._find_signal_item("ch1/MsgA/S1").checkState() == Qt.CheckState.Checked
+    finally:
+        win.close()
+
+
+def test_ux_collapsible_sidebar_sections_and_ergonomics(
+    qapp, tmp_path: Path, monkeypatch
+) -> None:
+    """交互顺手性回归：BLF / DBC / 已选信号三栏均可折叠展开、Ctrl+F 自动展开 DBC、+DBC 选通道、画布 Shift+滚轮平移。"""
+    theme_tokens.set_reduce_motion(True)
+    win = _make_window(tmp_path, monkeypatch)
+    try:
+        win.resize(1280, 820)
+        win.switch_workspace("preview", animate=False)
+        win.show()
+        qapp.processEvents()
+
+        # 默认三栏全部展开
+        assert win.is_sidebar_section_collapsed("blf") is False
+        assert win.is_sidebar_section_collapsed("dbc") is False
+        assert win.is_sidebar_section_collapsed("selected") is False
+
+        # 折叠 BLF 与 DBC：高度缩至 34px 标题栏，主体隐藏，释放空间给已选信号栏
+        win.set_sidebar_section_collapsed("blf", True)
+        win.set_sidebar_section_collapsed("dbc", True)
+        qapp.processEvents()
+        assert win.blf_panel.height() <= 36
+        assert win._blf_side_stack.isVisible() is False
+        assert win.dbc_side_panel.height() <= 36
+        assert win.dbc_side_body.isVisible() is False
+        assert win.selected_panel.height() >= 450
+
+        # Ctrl+F 搜索时自动展开已折叠的 DBC 栏
+        win._focus_search_edit()
+        qapp.processEvents()
+        assert win.is_sidebar_section_collapsed("dbc") is False
+        assert win.dbc_side_body.isVisible() is True
+
+        # 折叠再展开「已选信号」栏
+        win.selected_panel.btn_collapse.click()
+        qapp.processEvents()
+        assert win.is_sidebar_section_collapsed("selected") is True
+        assert win.selected_panel.height() <= 36
+        win.selected_panel.btn_collapse.click()
+        qapp.processEvents()
+        assert win.is_sidebar_section_collapsed("selected") is False
+        assert win.selected_panel.height() >= 110
+
+        # +DBC 快捷按钮：Ch1 已绑定时自动选首个未绑定通道 Ch2
+        picked: list[int] = []
+        monkeypatch.setattr(win, "add_dbc_dialog", lambda ch: picked.append(int(ch)))
+        win.dbc_by_channel[1] = str(tmp_path / "c1.dbc")
+        win.signal_view.setCurrentIndex(win.signal_proxy.index(-1, -1))
+        win.add_dbc_quick_dialog()
+        assert picked == [2]
+
+        # 画布 Shift+滚轮横向平移不改变窗口跨度但移动时间范围
+        canvas = win.preview_workspace.canvas
+        canvas.set_static_data({
+            "t_min": 0.0, "t_max": 10.0, "t_min_str": "", "t_max_str": "",
+            "series": [
+                {"channel": 1, "message": "M", "signal": "S", "unit": "V",
+                 "t": [0.0, 5.0, 10.0], "min": [0.0, 10.0, 5.0],
+                 "max": [0.0, 10.0, 5.0], "mean": [0.0, 10.0, 5.0]},
+            ],
+        }, max_initial=None)
+        canvas.set_view_window(2.0, 4.0, coarse=False, push_undo=False)
+        before_v = list(canvas._view)
+        canvas.pan_pixels(-100.0, fetch=False)
+        assert canvas._view[0] > before_v[0]
+        assert abs((canvas._view[1] - canvas._view[0]) - 2.0) < 1e-6
+    finally:
+        win.close()
+
+
+def test_ux_dbc_auto_parses_without_blf_and_shows_parsing_status(
+    qapp, tmp_path: Path, monkeypatch
+) -> None:
+    """绑定 DBC 后即使尚未添加 BLF 也自动触发解析，DBC 栏提供直出刷新按钮并显示解析中状态。"""
+    theme_tokens.set_reduce_motion(True)
+    win = _make_window(tmp_path, monkeypatch)
+    parsed: list[bool] = []
+    monkeypatch.setattr(win, "start_parse_signals", lambda: parsed.append(True))
+    try:
+        win.quiet_dialogs = False
+        win.show()
+        qapp.processEvents()
+        assert win.preview_btn_rescan.isEnabled() is False
+
+        dbc = tmp_path / "only_dbc.dbc"
+        dbc.write_text('VERSION ""\n', encoding="utf-8")
+        win.bind_dbc_to_channel(1, str(dbc))
+        # 无 BLF 时也应自动启动防抖解析定时器，且直出解析按钮启用
+        assert len(win.entries) == 0
+        assert win._auto_parse_timer.isActive() is True
+        assert win.preview_btn_rescan.isEnabled() is True
+
+        win._on_auto_parse_timeout()
+        assert parsed == [True]
+
+        # 标记解析中状态应直接反映在 DBC 节点文案上
+        win._mark_dbc_nodes_status(gui_main.DBC_STATUS_PARSING)
+        ch1 = win._channel_item(1)
+        dbc_node = ch1.child(0)
+        assert gui_main.DBC_STATUS_PARSING in dbc_node.text()
+    finally:
+        win._auto_parse_timer.stop()
+        win.close()
+
+
+
 

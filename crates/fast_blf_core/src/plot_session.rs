@@ -511,6 +511,8 @@ impl SessionInner {
         struct PendingSeries {
             key: String,
             values: Vec<Option<BucketAgg>>,
+            left: Option<(f64, f64)>,
+            right: Option<(f64, f64)>,
         }
         let mut pending: Vec<PendingSeries> = Vec::new();
         let mut diag = ViewDiag::default();
@@ -527,6 +529,9 @@ impl SessionInner {
                 ));
                 continue;
             };
+            if message_meta.frames == 0 {
+                continue;
+            }
             let path = message_meta.path(&snapshot.dir);
             let file = match File::open(&path) {
                 Ok(file) => file,
@@ -555,16 +560,61 @@ impl SessionInner {
             };
             let first = boundaries.first().copied().unwrap_or(0);
             let last_exclusive = boundaries.last().copied().unwrap_or(0);
+            let signals: Vec<Arc<SignalPlan>> = entries
+                .iter()
+                .map(|(_, _, signal)| Arc::clone(signal))
+                .collect();
+
+            // 窗口外紧邻左右锚点：放大到两帧之间（窗口内 0 帧）或稀疏视图边缘时，
+            // 前端仍可把线段/阶梯连续绘制穿出视口，绝不出现缩放后曲线凭空消失。
+            let left_anchors = if first > 0 {
+                decode_neighbor_anchors(
+                    &file,
+                    message_meta,
+                    &signals,
+                    first - 1,
+                    -1,
+                    raw_min,
+                    format,
+                    &mut diag,
+                )
+            } else {
+                vec![None; signals.len()]
+            };
+            let right_anchors = if last_exclusive < message_meta.frames {
+                decode_neighbor_anchors(
+                    &file,
+                    message_meta,
+                    &signals,
+                    last_exclusive,
+                    1,
+                    raw_min,
+                    format,
+                    &mut diag,
+                )
+            } else {
+                vec![None; signals.len()]
+            };
+
             if last_exclusive <= first {
+                if left_anchors.iter().all(Option::is_none)
+                    && right_anchors.iter().all(Option::is_none)
+                {
+                    continue;
+                }
+                for (index, (key, _, _)) in entries.iter().enumerate() {
+                    pending.push(PendingSeries {
+                        key: key.clone(),
+                        values: vec![None; n_out],
+                        left: left_anchors.get(index).copied().flatten(),
+                        right: right_anchors.get(index).copied().flatten(),
+                    });
+                }
                 continue;
             }
             let i0 = first;
             let i1 = last_exclusive - 1;
             let (level_index, _, _, _) = choose_level(&entries[0].1.pyramid, i0, i1, width_px);
-            let signals: Vec<Arc<SignalPlan>> = entries
-                .iter()
-                .map(|(_, _, signal)| Arc::clone(signal))
-                .collect();
             // P0 修复：每个信号传入**各自**的包络金字塔切片，绝不用第 0 个信号覆盖同报文其余信号。
             let signal_levels: Vec<&[Level]> = entries
                 .iter()
@@ -582,13 +632,13 @@ impl SessionInner {
             for bucket in 0..n_out {
                 let start = boundaries.get(bucket).copied().unwrap_or(0);
                 let next = boundaries.get(bucket + 1).copied().unwrap_or(0);
-                let end = next.saturating_sub(1);
-                if start > end {
+                if next <= start {
                     for series in &mut values {
                         series.push(None);
                     }
                     continue;
                 }
+                let end = next - 1;
                 // 同报文的全部信号共享一次边界帧读取与桶对齐，但每个信号各自读取自己的金字塔。
                 let aggs = exact_range_multi(
                     &signal_levels,
@@ -613,6 +663,8 @@ impl SessionInner {
                 pending.push(PendingSeries {
                     key: key.clone(),
                     values,
+                    left: left_anchors.get(index).copied().flatten(),
+                    right: right_anchors.get(index).copied().flatten(),
                 });
             }
         }
@@ -625,6 +677,8 @@ impl SessionInner {
                 min: Vec::new(),
                 max: Vec::new(),
                 mean: Vec::new(),
+                left: series.left,
+                right: series.right,
             })
             .collect();
         for bucket in 0..n_out {
@@ -1244,6 +1298,12 @@ impl PlotSession {
             dict.set_item("min", PyList::new(py, item.min.iter().copied())?)?;
             dict.set_item("max", PyList::new(py, item.max.iter().copied())?)?;
             dict.set_item("mean", PyList::new(py, item.mean.iter().copied())?)?;
+            if let Some((t, v)) = item.left {
+                dict.set_item("left", PyList::new(py, [t, v])?)?;
+            }
+            if let Some((t, v)) = item.right {
+                dict.set_item("right", PyList::new(py, [t, v])?)?;
+            }
             series.append(dict)?;
         }
         out.set_item("series", series)?;
@@ -1320,6 +1380,81 @@ fn to_raw_seconds(t: f64, raw_min: f64, format: TimeFormat) -> f64 {
         TimeFormat::UnixS => t,
         TimeFormat::RelativeS | TimeFormat::RelativeMs | TimeFormat::Absolute => t + raw_min,
     }
+}
+
+fn from_raw_seconds(raw_t: f64, raw_min: f64, format: TimeFormat) -> f64 {
+    match format {
+        TimeFormat::UnixS => raw_t,
+        TimeFormat::RelativeS | TimeFormat::RelativeMs | TimeFormat::Absolute => raw_t - raw_min,
+    }
+}
+
+/// 从 `start_index` 起沿 `step`（-1 向左，+1 向右）探测最近一条有效样本作为窗口边界锚点。
+/// 普通信号在首帧即命中（1 次读盘）；多路复用信号最多向前/后扫描 16 帧。
+#[allow(clippy::too_many_arguments)]
+fn decode_neighbor_anchors(
+    file: &File,
+    message: &CachedMessageMeta,
+    signals: &[Arc<SignalPlan>],
+    start_index: u64,
+    step: i64,
+    raw_min: f64,
+    format: TimeFormat,
+    diag: &mut ViewDiag,
+) -> Vec<Option<(f64, f64)>> {
+    const MAX_PROBE: u64 = 16;
+    let mut anchors: Vec<Option<(f64, f64)>> = vec![None; signals.len()];
+    if signals.is_empty() || message.frames == 0 {
+        return anchors;
+    }
+    let path = Path::new(&message.file);
+    let mut remaining = signals.len();
+    for offset in 0..MAX_PROBE {
+        let index = if step < 0 {
+            match start_index.checked_sub(offset) {
+                Some(idx) => idx,
+                None => break,
+            }
+        } else {
+            let idx = start_index.saturating_add(offset);
+            if idx >= message.frames {
+                break;
+            }
+            idx
+        };
+        let record = match frame_cache::read_record_at_file(file, message, index, path) {
+            Ok(rec) => rec,
+            Err(err) => {
+                diag.record(format!("{}（{}）", err.message, message.file));
+                break;
+            }
+        };
+        let display_t = from_raw_seconds(record.timestamp, raw_min, format);
+        if !display_t.is_finite() {
+            continue;
+        }
+        let data_len = record.data_len.min(record.dlc as usize);
+        for (sig_idx, signal) in signals.iter().enumerate() {
+            if anchors[sig_idx].is_some() {
+                continue;
+            }
+            match decode_signal_bytes_opt(signal, record.dlc, &record.payload[..data_len]) {
+                Ok(Some(value)) if value.is_finite() => {
+                    anchors[sig_idx] = Some((display_t, value));
+                    remaining -= 1;
+                }
+                Ok(_) => {}
+                Err(err) => diag.record(format!(
+                    "解码 Ch{}/{} 失败：{}（{}）",
+                    message.channel, signal.name, err.message, message.file
+                )),
+            }
+        }
+        if remaining == 0 {
+            break;
+        }
+    }
+    anchors
 }
 
 /// `absolute` 口径下的一个时间刻度（与 `series_for_plot` 的 `t_axis` 同形）。
@@ -1953,6 +2088,8 @@ struct ViewSeries {
     min: Vec<f64>,
     max: Vec<f64>,
     mean: Vec<f64>,
+    left: Option<(f64, f64)>,
+    right: Option<(f64, f64)>,
 }
 
 struct ViewData {
@@ -3023,5 +3160,45 @@ mod tests {
             "FIXB_B2 budget={PYRAMID_BUDGET_LIMIT}B single={single_bytes}B evictions={evictions} evicted_bytes={evicted_bytes} rebuilds={rebuilds} pyramid_bytes={}B",
             final_info.pyramid_bytes
         );
+    }
+
+    /// 回归：放大到相邻两个采样点之间的空白时间窗口（窗内 0 帧）时，仍必须返回该信号
+    /// 以及紧邻左/右边界锚点 `(t, v)`，否则前端连线会在放大时整条消失。
+    #[test]
+    fn zoom_between_samples_emits_boundary_anchors() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let meta = write_b2_segment(dir.path(), "ch1_id256.bin", 0x100, 10, 0);
+        let key = "ch1/Msg0/Sig".to_string();
+        let inner = b2_session(dir.path(), vec![meta], std::slice::from_ref(&key));
+        inner.lock_state().active.insert(key.clone());
+
+        // 1) 窗内 0 帧：t ∈ [0.0022, 0.0028]，严格落在帧 2 (t=0.002) 与帧 3 (t=0.003) 之间
+        let between = inner
+            .compute_view(0.0022, 0.0028, 200)
+            .expect("窗内 0 帧 view 不应失败");
+        assert_eq!(between.series.len(), 1, "窗内 0 帧时不得丢弃信号");
+        let s = &between.series[0];
+        assert_eq!(s.key, key);
+        assert!(
+            s.min.iter().all(|v| v.is_nan()),
+            "窗内 0 帧时桶内应全为 NaN"
+        );
+        let (lt, lv) = s.left.expect("必须提供左边界锚点");
+        let (rt, rv) = s.right.expect("必须提供右边界锚点");
+        assert!((lt - 0.002).abs() < 1e-9, "左锚点时间应为 0.002，实际 {lt}");
+        assert!((rt - 0.003).abs() < 1e-9, "右锚点时间应为 0.003，实际 {rt}");
+        assert!(lv.is_finite() && rv.is_finite(), "锚点数值必须有限");
+
+        // 2) 窗内恰好 1 帧：t ∈ [0.0015, 0.0025]，包含帧 2，且左右锚点分别为帧 1 与帧 3
+        let single = inner
+            .compute_view(0.0015, 0.0025, 200)
+            .expect("窗内 1 帧 view 不应失败");
+        assert_eq!(single.series.len(), 1);
+        let s1 = &single.series[0];
+        assert!(s1.min.iter().any(|v| v.is_finite()), "窗内应含有效采样桶");
+        let (lt1, _) = s1.left.expect("窗内 1 帧也必须提供左边界锚点");
+        let (rt1, _) = s1.right.expect("窗内 1 帧也必须提供右边界锚点");
+        assert!((lt1 - 0.001).abs() < 1e-9, "左锚点应为 0.001，实际 {lt1}");
+        assert!((rt1 - 0.003).abs() < 1e-9, "右锚点应为 0.003，实际 {rt1}");
     }
 }

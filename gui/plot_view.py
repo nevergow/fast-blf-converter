@@ -36,17 +36,17 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, QRect, QRectF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
-    QBrush, QColor, QDoubleValidator, QFont, QFontMetrics, QIcon, QKeySequence,
+    QBrush, QColor, QDoubleValidator, QDrag, QFont, QFontMetrics, QIcon, QKeySequence,
     QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QShortcut,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QColorDialog, QComboBox,
     QFileDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMenu, QPushButton, QScrollArea,
-    QSizePolicy, QSlider, QSplitter, QStackedWidget, QToolButton, QVBoxLayout,
-    QWidget,
+    QSizePolicy, QSlider, QSplitter, QStackedWidget, QStyle, QStyledItemDelegate,
+    QStyleOptionViewItem, QToolButton, QVBoxLayout, QWidget,
 )
 
 try:
@@ -105,6 +105,12 @@ MIN_SPAN_RATIO = 1e-6
 MAX_FETCH_WIDTH = 4000
 
 _ABS_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?$")
+
+#: 从 DBC 信号树拖拽到已选信号栏 / 画布的统一自定义 MIME 类型。
+SIGNAL_DRAG_MIME = "application/x-fastblf-signals"
+
+#: 预览工作区初次加载默认自动显示的最大信号条数（超过时仍可在「已选信号」栏一键全显/逐条勾选）。
+WORKSPACE_DEFAULT_MAX_VISIBLE = 12
 
 #: 关闭预览时若后台 ``add_signals`` 还没跑完，先脱离父对象并在这里保活，
 #: 避免 QThread 在窗口销毁后被 C++ 析构（等待太久又会卡住关闭按钮）。
@@ -413,6 +419,8 @@ class SeriesCache:
     mins: list
     maxs: list
     means: list
+    left_anchor: tuple[float, float] | None = None
+    right_anchor: tuple[float, float] | None = None
 
 
 @dataclass
@@ -837,6 +845,8 @@ class PlotCanvas(QWidget):
     viewport_changed = Signal(float, float, float, float)
     #: 车道/曲线左键点击选中信号（仅点击无拖动且非 A/B 模式时触发）。
     series_clicked = Signal(str)
+    #: 右键单击（未拖拽框选）请求画布快捷菜单，携带全局坐标。
+    context_menu_requested = Signal(QPoint)
 
     def __init__(self, parent: QWidget | None = None, *,
                  time_format: str = "relative_s") -> None:
@@ -1068,7 +1078,8 @@ class PlotCanvas(QWidget):
                     initial_keys: list[str] | None = None,
                     format_meta: dict | None = None,
                     styles: dict[str, SeriesStyle] | None = None,
-                    settings: dict | None = None) -> None:
+                    settings: dict | None = None,
+                    max_initial: int | None = 3) -> None:
         """注入 ``PlotSession`` 并完成首次取数（只在打开会话时调用）。"""
         self._session = session
         self._static_data = None
@@ -1093,7 +1104,7 @@ class PlotCanvas(QWidget):
         self._active_keys = set(first)
         self._apply_format_meta(format_meta)
         self._apply_session_range(self._info)
-        self._set_initial_visible(initial_keys or self._keys)
+        self._set_initial_visible(initial_keys or self._keys, max_initial=max_initial)
         self._y_override.clear()
         self._readout_t = None
         self._select_anchor = None
@@ -1107,7 +1118,8 @@ class PlotCanvas(QWidget):
         self._request_view(self._actual_width(), force=True)
 
     def set_static_data(self, data: dict | None, time_format: str | None = None,
-                        settings: dict | None = None) -> None:
+                        settings: dict | None = None,
+                        *, max_initial: int | None = 3) -> None:
         """静态回退通道（"不建缓存继续"）：一份一次性抽稀数据，不持有会话。"""
         self._session = None
         self._static_data = dict(data or {})
@@ -1131,9 +1143,23 @@ class PlotCanvas(QWidget):
             }
         self._stats = {}
         for key, item in zip(self._keys, series):
+            vmin = item.get("vmin")
+            vmax = item.get("vmax")
+            if not (_finite(vmin) and _finite(vmax)):
+                vals = [
+                    float(v)
+                    for arr in (item.get("min") or [], item.get("max") or [])
+                    for v in arr
+                    if _finite(v)
+                ]
+                if vals:
+                    vmin, vmax = min(vals), max(vals)
+            cnt = int(item.get("count") or 0)
+            if cnt <= 0 and (item.get("t") or []):
+                cnt = len(item.get("t") or [])
             self._stats[key] = {
-                "key": key, "count": int(item.get("count") or 0),
-                "vmin": item.get("vmin"), "vmax": item.get("vmax"),
+                "key": key, "count": cnt,
+                "vmin": vmin, "vmax": vmax,
                 "mean": item.get("mean_all"), "first": item.get("first"),
                 "last": item.get("last"),
             }
@@ -1152,7 +1178,7 @@ class PlotCanvas(QWidget):
         if self._full[1] <= self._full[0]:
             self._full[1] = self._full[0] + 1.0
         self._set_initial_window()
-        self._set_initial_visible(self._keys)
+        self._set_initial_visible(self._keys, max_initial=max_initial)
         self._y_override.clear()
         self._readout_t = None
         self._select_anchor = None
@@ -1221,13 +1247,15 @@ class PlotCanvas(QWidget):
             self._view = [self._full[0], self._full[1]]
         self._emit_viewport()
 
-    def _set_initial_visible(self, ordered_keys: list[str]) -> None:
-        """E4：初始最多 3 条，按传入的勾选顺序取前 3。"""
+    def _set_initial_visible(self, ordered_keys: list[str], *,
+                             max_initial: int | None = 3) -> None:
+        """设置首屏可见信号：``max_initial=None`` 时全部显示，否则按顺序取前 ``max_initial`` 条。"""
         chosen: list[str] = []
+        limit = None if max_initial is None else max(1, int(max_initial))
         for key in ordered_keys:
             if key in self._keys and key not in chosen:
                 chosen.append(key)
-            if len(chosen) >= 3:
+            if limit is not None and len(chosen) >= limit:
                 break
         for key in self._keys:
             self._visible[key] = key in chosen
@@ -1324,11 +1352,24 @@ class PlotCanvas(QWidget):
         raw_times = list(result.get("t") or [])
         # P0 修复：当会话口径为 unix_s 时，内核返回的 t 为绝对 Unix 秒，而画布内部 _view
         # 始终使用 [0, span] 相对秒空间，必须统一减去 _raw_min 避免波形与读数偏移到画布外。
-        if self._time_format == "unix_s" and self._raw_min != 0.0 and raw_times:
-            offset = self._raw_min
+        use_offset = (self._time_format == "unix_s" and self._raw_min != 0.0)
+        offset = self._raw_min if use_offset else 0.0
+        if use_offset and raw_times:
             times = [float(v) - offset for v in raw_times]
         else:
             times = [float(v) for v in raw_times]
+
+        def _parse_anchor(raw) -> tuple[float, float] | None:
+            if not raw or len(raw) < 2:
+                return None
+            try:
+                at, av = float(raw[0]) - offset, float(raw[1])
+            except (TypeError, ValueError):
+                return None
+            if math.isfinite(at) and math.isfinite(av):
+                return (at, av)
+            return None
+
         cache: dict[str, SeriesCache] = {}
         for item in (result.get("series") or []):
             key = str(item.get("key") or "")
@@ -1339,24 +1380,63 @@ class PlotCanvas(QWidget):
                 list(item.get("min") or []),
                 list(item.get("max") or []),
                 list(item.get("mean") or []),
+                left_anchor=_parse_anchor(item.get("left")),
+                right_anchor=_parse_anchor(item.get("right")),
             )
         return cache
 
     def _cache_from_static(self) -> dict[str, SeriesCache]:
         cache: dict[str, SeriesCache] = {}
         data = self._static_data or {}
+        t0, t1 = self._view[0], self._view[1]
         for item in (data.get("series") or []):
             key = _series_key(item)
             times = [float(value) for value in (item.get("t") or [])]
             if not times:
                 continue
-            start = max(0, bisect.bisect_left(times, self._view[0]) - 1)
-            end = min(len(times), bisect.bisect_right(times, self._view[1]) + 2)
+            mins_all = list(item.get("min") or [])
+            maxs_all = list(item.get("max") or [])
+            means_all = list(item.get("mean") or [])
+            lo_idx = bisect.bisect_left(times, t0)
+            hi_idx = bisect.bisect_right(times, t1)
+
+            def _point_val(idx: int) -> float | None:
+                if idx < 0 or idx >= len(times):
+                    return None
+                v = means_all[idx] if idx < len(means_all) else None
+                if _finite(v):
+                    return float(v)
+                lo_v = mins_all[idx] if idx < len(mins_all) else None
+                hi_v = maxs_all[idx] if idx < len(maxs_all) else None
+                if _finite(lo_v) and _finite(hi_v):
+                    return (float(lo_v) + float(hi_v)) * 0.5
+                if _finite(lo_v):
+                    return float(lo_v)
+                if _finite(hi_v):
+                    return float(hi_v)
+                return None
+
+            left_anchor = None
+            for idx in range(lo_idx - 1, max(-1, lo_idx - 17), -1):
+                val = _point_val(idx)
+                if val is not None and math.isfinite(times[idx]):
+                    left_anchor = (times[idx], val)
+                    break
+            right_anchor = None
+            for idx in range(hi_idx, min(len(times), hi_idx + 16)):
+                val = _point_val(idx)
+                if val is not None and math.isfinite(times[idx]):
+                    right_anchor = (times[idx], val)
+                    break
+
             cache[key] = SeriesCache(
-                key, times[start:end],
-                list(item.get("min") or [])[start:end],
-                list(item.get("max") or [])[start:end],
-                list(item.get("mean") or [])[start:end],
+                key,
+                times[lo_idx:hi_idx],
+                mins_all[lo_idx:hi_idx],
+                maxs_all[lo_idx:hi_idx],
+                means_all[lo_idx:hi_idx],
+                left_anchor=left_anchor,
+                right_anchor=right_anchor,
             )
         return cache
 
@@ -1672,10 +1752,12 @@ class PlotCanvas(QWidget):
         """当前窗口缓存里的 min/max 并集；常值信号用 pad 兜底，绝不显示 0..1。"""
         lo: float | None = None
         hi: float | None = None
+        t0, t1 = self._view
         for key in keys:
             cache = self._cache.get(key)
             if cache is None:
                 continue
+            found_in_window = False
             for values in (cache.mins, cache.maxs):
                 for value in values:
                     if not _finite(value):
@@ -1683,6 +1765,23 @@ class PlotCanvas(QWidget):
                     number = float(value)
                     lo = number if lo is None else min(lo, number)
                     hi = number if hi is None else max(hi, number)
+                    found_in_window = True
+            if not found_in_window:
+                # 窗口落在相邻两帧之间时，按左右锚点在视口边界的值参与 FIT Y
+                la, ra = cache.left_anchor, cache.right_anchor
+                if la is not None and ra is not None and ra[0] > la[0]:
+                    dt = ra[0] - la[0]
+                    for tb in (t0, t1):
+                        v = la[1] + (ra[1] - la[1]) * ((tb - la[0]) / dt)
+                        if math.isfinite(v):
+                            lo = v if lo is None else min(lo, v)
+                            hi = v if hi is None else max(hi, v)
+                elif la is not None and math.isfinite(la[1]):
+                    lo = la[1] if lo is None else min(lo, la[1])
+                    hi = la[1] if hi is None else max(hi, la[1])
+                elif ra is not None and math.isfinite(ra[1]):
+                    lo = ra[1] if lo is None else min(lo, ra[1])
+                    hi = ra[1] if hi is None else max(hi, ra[1])
         if lo is None or hi is None:
             return None
         if not (math.isfinite(lo) and math.isfinite(hi)):
@@ -2016,6 +2115,10 @@ class PlotCanvas(QWidget):
             cache = self._cache.get(key)
             if cache is not None:
                 vals = [float(v) for v in (cache.mins + cache.maxs) if _finite(v)]
+                if not vals:
+                    for anchor in (cache.left_anchor, cache.right_anchor):
+                        if anchor is not None and math.isfinite(anchor[1]):
+                            vals.append(float(anchor[1]))
                 if vals:
                     lo, hi = min(vals), max(vals)
         if not (_finite(lo) and _finite(hi)):
@@ -2110,6 +2213,60 @@ class PlotCanvas(QWidget):
             return rect.top() + 1.0, rect.bottom() - 1.0
         return top, bottom
 
+    @staticmethod
+    def _clip_segment_rect(
+        x1: float, y1: float, x2: float, y2: float,
+        xmin: float, ymin: float, xmax: float, ymax: float,
+    ) -> tuple[float, float, float, float] | None:
+        """Liang-Barsky 精确线段裁剪，避免深度缩放后百万级越界坐标触发 Qt 绘制丢线。"""
+        if (xmin <= x1 <= xmax and xmin <= x2 <= xmax
+                and ymin <= y1 <= ymax and ymin <= y2 <= ymax):
+            return x1, y1, x2, y2
+        dx = x2 - x1
+        dy = y2 - y1
+        t0, t1 = 0.0, 1.0
+        for p, q in (
+            (-dx, x1 - xmin),
+            (dx, xmax - x1),
+            (-dy, y1 - ymin),
+            (dy, ymax - y1),
+        ):
+            if abs(p) < 1e-18:
+                if q < 0.0:
+                    return None
+            else:
+                r = q / p
+                if p < 0.0:
+                    if r > t1:
+                        return None
+                    if r > t0:
+                        t0 = r
+                else:
+                    if r < t0:
+                        return None
+                    if r < t1:
+                        t1 = r
+        return (x1 + t0 * dx, y1 + t0 * dy, x1 + t1 * dx, y1 + t1 * dy)
+
+    @classmethod
+    def _add_clipped_segment(
+        cls,
+        path: QPainterPath,
+        x1: float, y1: float, x2: float, y2: float,
+        clip_bounds: tuple[float, float, float, float],
+        last_pt: tuple[float, float] | None,
+    ) -> tuple[float, float] | None:
+        seg = cls._clip_segment_rect(x1, y1, x2, y2, *clip_bounds)
+        if seg is None:
+            return None
+        cx1, cy1, cx2, cy2 = seg
+        if (last_pt is None
+                or abs(last_pt[0] - cx1) > 1e-3
+                or abs(last_pt[1] - cy1) > 1e-3):
+            path.moveTo(cx1, cy1)
+        path.lineTo(cx2, cy2)
+        return (cx2, cy2)
+
     def _ensure_geometry(self, key: str) -> dict | None:
         cache = self._cache.get(key)
         rect = self._rect_for_key(key)
@@ -2131,57 +2288,145 @@ class PlotCanvas(QWidget):
             scale = rect.height() / (hi - lo)
         x0 = rect.left()
         width = rect.width()
+        x1 = x0 + width
         t0, t1 = self._view
         span = max(1e-12, t1 - t0)
+        clip_bounds = (x0 - 4.0, rect.top() - 128.0, x1 + 4.0, rect.bottom() + 128.0)
+
+        def _tx(t_val: float) -> float:
+            return x0 + (t_val - t0) / span * width
+
+        def _vy(v_val: float) -> float:
+            return bottom - (v_val - lo) * scale
+
+        def _interp_x(ta: float, va: float, tb: float, vb: float,
+                      t_clip: float) -> float:
+            dt = tb - ta
+            if abs(dt) < 1e-18:
+                return va
+            return va + (vb - va) * ((t_clip - ta) / dt)
+
         # 仅按当前线型按需构建几何（省去无用 QPainterPath 开销）
         path = QPainterPath()
         mean = QPainterPath()
         scatter = QPolygonF()
-        valid_points: list[QPointF] = []
-        previous: tuple[float, float, float, float] | None = None
+        in_window_pts: list[tuple[float, float, float, float]] = []
         times = cache.times
         mins, maxs, means = cache.mins, cache.maxs, cache.means
         count = min(len(times), len(mins), len(maxs), len(means))
         for index in range(count):
             t = float(times[index])
             vmin, vmax, vmean = mins[index], maxs[index], means[index]
-            if not (_finite(vmin) and _finite(vmax)):
-                # 空像素桶（该时间片内没有 CAN 帧到达）不是断线；保留 previous，
-                # 避免 50ms/100ms/1000ms 低频信号或放大视口时相邻采样点无法连线而整条消失。
+            if not (math.isfinite(t) and _finite(vmin) and _finite(vmax)):
                 continue
-            x = x0 + (t - t0) / span * width
-            ymin = bottom - (float(vmin) - lo) * scale
-            ymax = bottom - (float(vmax) - lo) * scale
-            ymean = bottom - (float(vmean) - lo) * scale if _finite(vmean) else (ymin + ymax) * 0.5
-            if active_style == "scatter":
-                scatter.append(QPointF(x, ymean))
-            elif active_style == "step":
-                if previous is None:
-                    path.moveTo(x, ymin)
-                    mean.moveTo(x, ymean)
-                else:
-                    prev_x, _prev_ymin, _prev_ymax, prev_ymean = previous
-                    # ZOH：沿上一桶代表值水平走到当前 x，再连接当前桶 min/max 竖线
-                    path.moveTo(prev_x, prev_ymean)
-                    path.lineTo(x, prev_ymean)
-                    path.lineTo(x, ymin)
-                    mean.lineTo(x, ymean)
+            fmin, fmax = float(vmin), float(vmax)
+            fmean = float(vmean) if _finite(vmean) else (fmin + fmax) * 0.5
+            in_window_pts.append((t, fmin, fmax, fmean))
+
+        left_anchor = cache.left_anchor
+        right_anchor = cache.right_anchor
+        if active_style == "scatter":
+            for t, _fmin, _fmax, fmean in in_window_pts:
+                if t0 <= t <= t1:
+                    px, py = _tx(t), _vy(fmean)
+                    if clip_bounds[1] <= py <= clip_bounds[3]:
+                        scatter.append(QPointF(px, py))
+            single_pt = None
+        elif active_style == "step":
+            path_last: tuple[float, float] | None = None
+            mean_last: tuple[float, float] | None = None
+            prev_t: float | None = None
+            prev_ymean: float | None = None
+            if left_anchor is not None and math.isfinite(left_anchor[1]):
+                ly = _vy(left_anchor[1])
+                prev_t = t0
+                prev_ymean = ly
+                if not in_window_pts and right_anchor is not None:
+                    # 窗口完全落在相邻两帧之间：ZOH 水平保持穿出整个视口
+                    path_last = self._add_clipped_segment(
+                        path, x0, ly, x1, ly, clip_bounds, path_last)
+                    mean_last = self._add_clipped_segment(
+                        mean, x0, ly, x1, ly, clip_bounds, mean_last)
+            for t, fmin, fmax, fmean in in_window_pts:
+                px = _tx(t)
+                ymin, ymax, ymean = _vy(fmin), _vy(fmax), _vy(fmean)
+                if prev_t is not None and prev_ymean is not None:
+                    px_prev = _tx(prev_t)
+                    path_last = self._add_clipped_segment(
+                        path, px_prev, prev_ymean, px, prev_ymean, clip_bounds, path_last)
+                    path_last = self._add_clipped_segment(
+                        path, px, prev_ymean, px, ymin, clip_bounds, path_last)
+                    mean_last = self._add_clipped_segment(
+                        mean, px_prev, prev_ymean, px, prev_ymean, clip_bounds, mean_last)
+                    mean_last = self._add_clipped_segment(
+                        mean, px, prev_ymean, px, ymean, clip_bounds, mean_last)
                 if abs(ymax - ymin) > 0.25:
-                    path.moveTo(x, ymax)
-                    path.lineTo(x, ymin)
+                    path_last = self._add_clipped_segment(
+                        path, px, ymax, px, ymin, clip_bounds, path_last)
+                prev_t = t
+                prev_ymean = ymean
+            if in_window_pts and right_anchor is not None and prev_t is not None and prev_ymean is not None:
+                px_prev = _tx(prev_t)
+                if px_prev < x1:
+                    path_last = self._add_clipped_segment(
+                        path, px_prev, prev_ymean, x1, prev_ymean, clip_bounds, path_last)
+                    mean_last = self._add_clipped_segment(
+                        mean, px_prev, prev_ymean, x1, prev_ymean, clip_bounds, mean_last)
+            if path.isEmpty() and len(in_window_pts) == 1:
+                t_only, _fmin, _fmax, fmean = in_window_pts[0]
+                single_pt = QPointF(_tx(t_only), _vy(fmean))
             else:
-                if previous is None:
-                    path.moveTo(x, ymin)
-                    mean.moveTo(x, ymean)
-                else:
-                    path.lineTo(x, ymin)
-                    mean.lineTo(x, ymean)
-                if abs(ymax - ymin) > 0.25:
-                    path.lineTo(x, ymax)
-            if len(valid_points) < 2:
-                valid_points.append(QPointF(x, ymean))
-            previous = (x, ymin, ymax, ymean)
-        single_pt = valid_points[0] if len(valid_points) == 1 else None
+                single_pt = None
+        else:
+            # 折线模式：先拼接左右窗外锚点，再按 [t0, t1] 精确线性插值裁剪，杜绝越界丢线与两帧间消失
+            logical: list[tuple[float, float, float, float, bool]] = []
+            if left_anchor is not None:
+                lt, lv = left_anchor
+                if not in_window_pts or lt < in_window_pts[0][0]:
+                    logical.append((lt, lv, lv, lv, True))
+            for t, fmin, fmax, fmean in in_window_pts:
+                logical.append((t, fmin, fmax, fmean, False))
+            if right_anchor is not None:
+                rt, rv = right_anchor
+                if not in_window_pts or rt > in_window_pts[-1][0]:
+                    logical.append((rt, rv, rv, rv, True))
+
+            path_last = None
+            mean_last = None
+            prev_seg: tuple[float, float, float, float] | None = None
+            for t, fmin, fmax, fmean, is_anchor in logical:
+                if prev_seg is not None:
+                    pt, _pmin, pmax, pmean = prev_seg
+                    # 若整段在 [t0, t1] 之外则跳过；跨越 t0/t1 时精确插值到边界
+                    if t >= t0 and pt <= t1:
+                        ta, va = pt, pmax
+                        tb, vb = t, fmin
+                        ma, mb = pmean, fmean
+                        if ta < t0 and tb > ta:
+                            va = _interp_x(ta, va, tb, vb, t0)
+                            ma = _interp_x(ta, ma, tb, mb, t0)
+                            ta = t0
+                        if tb > t1 and tb > ta:
+                            vb = _interp_x(ta, va, tb, vb, t1)
+                            mb = _interp_x(ta, ma, tb, mb, t1)
+                            tb = t1
+                        path_last = self._add_clipped_segment(
+                            path, _tx(ta), _vy(va), _tx(tb), _vy(vb), clip_bounds, path_last)
+                        mean_last = self._add_clipped_segment(
+                            mean, _tx(ta), _vy(ma), _tx(tb), _vy(mb), clip_bounds, mean_last)
+                if not is_anchor and t0 <= t <= t1:
+                    px = _tx(t)
+                    ymin, ymax = _vy(fmin), _vy(fmax)
+                    if abs(ymax - ymin) > 0.25:
+                        path_last = self._add_clipped_segment(
+                            path, px, ymin, px, ymax, clip_bounds, path_last)
+                prev_seg = (t, fmin, fmax, fmean)
+            if path.isEmpty() and len(in_window_pts) == 1:
+                t_only, _fmin, _fmax, fmean = in_window_pts[0]
+                single_pt = QPointF(_tx(t_only), _vy(fmean))
+            else:
+                single_pt = None
+
         entry = {
             "data": self._data_version,
             "layout": self._layout_version,
@@ -2631,13 +2876,26 @@ class PlotCanvas(QWidget):
             return QRectF()
         return box.intersected(plot)
 
+    def _selection_is_x_only(self, box: QRectF) -> bool:
+        """纵向不足 16px，或车道模式下跨越多条车道时，仅缩放时间轴（避免误截断各车道 Y 轴导致曲线消失）。"""
+        if box.height() < 16.0:
+            return True
+        if self._mode == "lanes":
+            hit_lanes = sum(
+                1 for _key, lane in self._lane_rects()
+                if min(lane.bottom(), box.bottom()) - max(lane.top(), box.top()) >= 4.0
+            )
+            if hit_lanes >= 2:
+                return True
+        return False
+
     def _draw_selection(self, painter: QPainter) -> None:
-        """B：虚线框 + 半透明填充；纵向不足 16px 时自动切换为水平仅缩放时间轴。"""
+        """B：虚线框 + 半透明填充；纵向不足 16px 或跨车道时自动切换为水平仅缩放时间轴。"""
         box = self._selection_rect()
         if box.width() < 1:
             return
         plot = self._time_rect()
-        x_only = box.height() < 16.0
+        x_only = self._selection_is_x_only(box)
         draw_box = QRectF(box.left(), plot.top(), box.width(), plot.height()) if x_only else box
         if draw_box.height() < 1:
             return
@@ -2693,6 +2951,30 @@ class PlotCanvas(QWidget):
                 return float(high)
         return None
 
+    @classmethod
+    def _sample_at_time(cls, cache: SeriesCache | None, t: float, *,
+                        line_style: str = "line") -> float | None:
+        """按时间取读数：优先命中窗口内桶；窗口内无样本时用左右边界锚点插值/保持。"""
+        if cache is None:
+            return None
+        if cache.times:
+            val = cls._bucket_sample(cache, cls._nearest_index(cache.times, t))
+            if val is not None:
+                return val
+        la, ra = cache.left_anchor, cache.right_anchor
+        if line_style == "step":
+            if la is not None and math.isfinite(la[1]):
+                return float(la[1])
+            return None
+        if la is not None and ra is not None and ra[0] > la[0]:
+            v = la[1] + (ra[1] - la[1]) * ((t - la[0]) / (ra[0] - la[0]))
+            return float(v) if math.isfinite(v) else None
+        if la is not None and math.isfinite(la[1]):
+            return float(la[1])
+        if ra is not None and math.isfinite(ra[1]):
+            return float(ra[1])
+        return None
+
     def _readout_text(self) -> str:
         """E：``t = …`` + 各可见信号实时数值；若激活 A/B 双游标则追加 Δt / 1/Δt / Δy。"""
         parts: list[str] = []
@@ -2704,10 +2986,11 @@ class PlotCanvas(QWidget):
             parts.append(f"Δt(A→B) = {dt_str}{freq_str}")
             for label, key in self._readout_groups()[:4]:
                 cache = self._cache.get(key)
-                if cache is None or not cache.times:
+                if cache is None:
                     continue
-                va = self._bucket_sample(cache, self._nearest_index(cache.times, self._cursor_a))
-                vb = self._bucket_sample(cache, self._nearest_index(cache.times, self._cursor_b))
+                ls = self.style(key).line_style
+                va = self._sample_at_time(cache, self._cursor_a, line_style=ls)
+                vb = self._sample_at_time(cache, self._cursor_b, line_style=ls)
                 if va is not None and vb is not None:
                     lo, hi = self._y_range(key)
                     parts.append(f"Δ{label} = {_fmt_readout(vb - va, lo, hi)}")
@@ -2726,12 +3009,11 @@ class PlotCanvas(QWidget):
         shown = 0
         for label, key in groups:
             cache = self._cache.get(key)
-            if cache is None or not cache.times:
+            if cache is None:
                 continue
-            index = self._nearest_index(cache.times, hover_t)
-            if index < 0:
+            value = self._sample_at_time(cache, hover_t, line_style=self.style(key).line_style)
+            if value is None:
                 continue
-            value = self._bucket_sample(cache, index)
             lo, hi = self._y_range(key)
             parts.append(f"{label} = {_fmt_readout(value, lo, hi)}")
             shown += 1
@@ -2762,13 +3044,14 @@ class PlotCanvas(QWidget):
             val_a: float | None = None
             val_b: float | None = None
             delta: float | None = None
-            if cache is not None and cache.times:
+            if cache is not None:
+                ls = style.line_style
                 if hover_t is not None:
-                    hover_val = self._bucket_sample(cache, self._nearest_index(cache.times, hover_t))
+                    hover_val = self._sample_at_time(cache, hover_t, line_style=ls)
                 if ca is not None:
-                    val_a = self._bucket_sample(cache, self._nearest_index(cache.times, ca))
+                    val_a = self._sample_at_time(cache, ca, line_style=ls)
                 if cb is not None:
-                    val_b = self._bucket_sample(cache, self._nearest_index(cache.times, cb))
+                    val_b = self._sample_at_time(cache, cb, line_style=ls)
                 if val_a is not None and val_b is not None:
                     delta = float(val_b - val_a)
             rows.append({
@@ -2815,7 +3098,19 @@ class PlotCanvas(QWidget):
 
     # ----------------------------------------------------------- 交互 ----
     def wheelEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        self.wheel_at(event.position(), event.angleDelta().y())
+        delta = event.angleDelta()
+        dx, dy = delta.x(), delta.y()
+        if abs(dx) > abs(dy) and dx != 0:
+            # 触控板双指横向滑动：平滑平移时间轴
+            self.pan_pixels(dx * 0.65, fetch=True, coarse=True)
+            event.accept()
+            return
+        if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) and dy != 0:
+            # Shift + 滚轮：横向平移时间轴
+            self.pan_pixels(dy * 0.65, fetch=True, coarse=True)
+            event.accept()
+            return
+        self.wheel_at(event.position(), dy)
         event.accept()
 
     def wheel_at(self, position: QPointF, delta: int) -> None:
@@ -2882,7 +3177,7 @@ class PlotCanvas(QWidget):
             self.update()
             event.accept()
             return
-        if event.button() == Qt.MouseButton.LeftButton:
+        if event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
             self._select_anchor = None
             self._select_pos = None
             self._drag_anchor = position
@@ -2937,11 +3232,18 @@ class PlotCanvas(QWidget):
             self._select_anchor = None
             self._select_pos = None
             self.setCursor(Qt.CursorShape.ArrowCursor)
+            if (release == Qt.MouseButton.RightButton
+                    and abs(position.x() - anchor.x()) < 4.0
+                    and abs(position.y() - anchor.y()) < 4.0):
+                self.update()
+                self.context_menu_requested.emit(event.globalPosition().toPoint())
+                event.accept()
+                return
             self._commit_selection(anchor, position)
             self.update()
             event.accept()
             return
-        if release == Qt.MouseButton.LeftButton:
+        if release in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
             was_dragging = self._drag_anchor is not None
             did_move = self._drag_moved
             self._drag_anchor = None
@@ -2955,7 +3257,8 @@ class PlotCanvas(QWidget):
                 self._coarse = False
                 self._request_view(self._actual_width(), force=True)
                 self._publish_readout()
-            elif was_dragging and not did_move and not self._ab_enabled:
+            elif (release == Qt.MouseButton.LeftButton
+                  and was_dragging and not did_move and not self._ab_enabled):
                 # 纯点击（无拖动）：在车道模式下选中该曲线并通知外部样式抽屉。
                 hit_key = self._hit_lane_key(event.position())
                 if hit_key:
@@ -2982,9 +3285,10 @@ class PlotCanvas(QWidget):
         if t1 <= t0:
             return
         self._push_undo()
+        box = QRectF(left, top, width, height)
         self._view = [t0, t1]
         self._prune_view()
-        if height >= 16.0:
+        if not self._selection_is_x_only(box):
             self._apply_y_selection(top, bottom)
         # X 变了：必须重新取数。
         self._pan_timer.stop()
@@ -3575,7 +3879,8 @@ class PreviewWindow(QWidget):
         self.canvas.set_session(
             session, self._info, self._stats, allowed_keys=allowed,
             initial_keys=first, format_meta=self._format_meta,
-            settings=settings or self._view_settings)
+            settings=settings or self._view_settings,
+            max_initial=3)
         self._initial_keys = first
         self._sync_panel()
         self._sync_combos()
@@ -3598,7 +3903,8 @@ class PreviewWindow(QWidget):
         self._cache_bytes = 0
         self._cache_hit = False
         self.canvas.set_static_data(self._static_data, self._time_format,
-                                    settings=settings or self._view_settings)
+                                    settings=settings or self._view_settings,
+                                    max_initial=3)
         self._sync_panel()
         self._sync_combos()
         self._update_top_info()
@@ -4916,13 +5222,16 @@ class ChartStyleDrawer(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll = scroll
         outer.addWidget(scroll, 1)
 
         body = QWidget(scroll)
         body.setObjectName("chartStyleBody")
+        body.setMinimumWidth(0)
+        self._body = body
         lay = QVBoxLayout(body)
-        lay.setContentsMargins(12, 12, 12, 16)
-        lay.setSpacing(12)
+        lay.setContentsMargins(14, 12, 14, 20)
+        lay.setSpacing(10)
 
         # ---- Section 1: 当前选中曲线 ----
         sec1 = QLabel("当前选中曲线", body)
@@ -4932,15 +5241,21 @@ class ChartStyleDrawer(QWidget):
         self.combo_target = QComboBox(body)
         self.combo_target.setObjectName("styleTargetCombo")
         self.combo_target.setIconSize(QSize(10, 10))
+        self.combo_target.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_target.setMinimumContentsLength(8)
+        self.combo_target.setMinimumWidth(0)
+        self.combo_target.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.combo_target.currentIndexChanged.connect(self._on_target_index_changed)
         lay.addWidget(self.combo_target)
 
-        # 颜色色板（2×6 Tableau 10 + 自定义色按钮）
+        # 颜色色板（2×6 Tableau 色板 + 自定义色按钮，显式约束 24px 避免继承全局按钮 68px 最小宽导致抽屉裁切）
         lbl_col = QLabel("曲线颜色", body)
         lbl_col.setObjectName("styleFieldLabel")
         lay.addWidget(lbl_col)
 
         swatch_wrap = QWidget(body)
+        swatch_wrap.setMinimumWidth(0)
         swatch_grid = QGridLayout(swatch_wrap)
         swatch_grid.setContentsMargins(0, 0, 0, 0)
         swatch_grid.setHorizontalSpacing(6)
@@ -4950,14 +5265,14 @@ class ChartStyleDrawer(QWidget):
         for idx, hex_col in enumerate(palette):
             btn = QPushButton(swatch_wrap)
             btn.setObjectName("styleColorSwatch")
-            btn.setFixedSize(22, 22)
+            btn.setFixedSize(24, 24)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _checked=False, i=idx: self._on_swatch_clicked(i))
             swatch_grid.addWidget(btn, idx // 6, idx % 6)
             self._swatch_buttons.append((btn, hex_col))
         self._btn_custom_color = QPushButton("…", swatch_wrap)
         self._btn_custom_color.setObjectName("styleCustomColorBtn")
-        self._btn_custom_color.setFixedSize(22, 22)
+        self._btn_custom_color.setFixedSize(24, 24)
         self._btn_custom_color.setToolTip("自定义颜色…")
         self._btn_custom_color.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_custom_color.clicked.connect(self._on_pick_custom_color)
@@ -5002,6 +5317,8 @@ class ChartStyleDrawer(QWidget):
 
         self.slider_width = QSlider(Qt.Orientation.Horizontal, body)
         self.slider_width.setObjectName("styleWidthSlider")
+        self.slider_width.setMinimumWidth(0)
+        self.slider_width.setFixedHeight(22)
         self.slider_width.setRange(10, 35)  # 1.0 .. 3.5 px
         self.slider_width.setSingleStep(1)
         self.slider_width.setPageStep(5)
@@ -5027,6 +5344,7 @@ class ChartStyleDrawer(QWidget):
         lay.addWidget(self.chk_y_auto)
 
         self._y_manual_wrap = QWidget(body)
+        self._y_manual_wrap.setMinimumWidth(0)
         y_grid = QGridLayout(self._y_manual_wrap)
         y_grid.setContentsMargins(0, 2, 0, 0)
         y_grid.setHorizontalSpacing(8)
@@ -5037,8 +5355,10 @@ class ChartStyleDrawer(QWidget):
         lbl_ymax.setObjectName("styleFieldLabel")
         self.edit_y_min = QLineEdit(self._y_manual_wrap)
         self.edit_y_min.setObjectName("styleNumInput")
+        self.edit_y_min.setMinimumWidth(0)
         self.edit_y_max = QLineEdit(self._y_manual_wrap)
         self.edit_y_max.setObjectName("styleNumInput")
+        self.edit_y_max.setMinimumWidth(0)
         for edit in (self.edit_y_min, self.edit_y_max):
             val = QDoubleValidator(edit)
             val.setNotation(QDoubleValidator.Notation.StandardNotation)
@@ -5049,6 +5369,8 @@ class ChartStyleDrawer(QWidget):
         y_grid.addWidget(lbl_ymax, 0, 1)
         y_grid.addWidget(self.edit_y_min, 1, 0)
         y_grid.addWidget(self.edit_y_max, 1, 1)
+        y_grid.setColumnStretch(0, 1)
+        y_grid.setColumnStretch(1, 1)
         self._y_manual_wrap.setVisible(False)
         lay.addWidget(self._y_manual_wrap)
 
@@ -5065,6 +5387,11 @@ class ChartStyleDrawer(QWidget):
 
         self.combo_time = QComboBox(body)
         self.combo_time.setObjectName("styleTimeCombo")
+        self.combo_time.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_time.setMinimumContentsLength(8)
+        self.combo_time.setMinimumWidth(0)
+        self.combo_time.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._populate_time_choices()
         self.combo_time.currentIndexChanged.connect(self._on_time_combo_changed)
         lay.addWidget(self.combo_time)
@@ -5253,7 +5580,8 @@ class ChartStyleDrawer(QWidget):
             bc = sel_ring if is_sel else ring
             btn.setStyleSheet(
                 f"QPushButton#styleColorSwatch {{ background-color: {hex_col}; "
-                f"border: {bw} solid {bc}; border-radius: 5px; padding: 0px; }}"
+                f"border: {bw} solid {bc}; border-radius: 5px; padding: 0px; "
+                f"min-width: 0px; min-height: 0px; }}"
                 f"QPushButton#styleColorSwatch:hover {{ border: 2px solid {sel_ring}; }}"
             )
 
@@ -5370,9 +5698,11 @@ class ChartStyleDrawer(QWidget):
             f"QToolButton#styleSegBtn:checked {{ background: {pal.surface}; color: {pal.accent}; "
             f"border: 1px solid {pal.border}; font-weight: 600; }}"
             f"QPushButton#styleCustomColorBtn {{ background: {pal.control}; color: {pal.text_secondary}; "
-            f"border: 1px solid {pal.border}; border-radius: 5px; font-size: 11px; padding: 0px; }}"
+            f"border: 1px solid {pal.border}; border-radius: 5px; font-size: 11px; padding: 0px; "
+            f"min-width: 24px; max-width: 24px; min-height: 24px; max-height: 24px; }}"
             f"QPushButton#styleCustomColorBtn:hover {{ border-color: {pal.border_hover}; "
             f"color: {pal.text_primary}; background: {pal.hover}; }}"
+            f"QComboBox#styleTargetCombo, QComboBox#styleTimeCombo {{ min-width: 0px; }}"
             f"QLineEdit#styleNumInput {{ background: {pal.control}; color: {pal.text_primary}; "
             f"border: 1px solid {pal.border}; border-radius: 5px; padding: 4px 6px; "
             f"font-family: {mono}; font-size: 11px; }}"
@@ -5397,6 +5727,729 @@ class ChartStyleDrawer(QWidget):
 
 
 # ---------------------------------------------------------------------------
+# 新增组件 3.5：SelectedSignalsPanel（独立「已选信号」管理栏：勾选显隐 / 改色 / 拖拽排序 / 拖入添加 / 双击独奏）
+# ---------------------------------------------------------------------------
+_SEL_KEY_ROLE = Qt.ItemDataRole.UserRole + 1
+_SEL_NAME_ROLE = Qt.ItemDataRole.UserRole + 2
+_SEL_UNIT_ROLE = Qt.ItemDataRole.UserRole + 3
+_SEL_CTX_ROLE = Qt.ItemDataRole.UserRole + 4
+_SEL_COLOR_ROLE = Qt.ItemDataRole.UserRole + 5
+_SEL_VIS_ROLE = Qt.ItemDataRole.UserRole + 6
+_SEL_PENDING_ROLE = Qt.ItemDataRole.UserRole + 7
+
+
+class _SelectedSignalDelegate(QStyledItemDelegate):
+    """高性能自绘委托：零子控件开销，支持千级已选信号毫秒级刷新与精确热区点击。"""
+
+    ROW_H = 32
+    CHK_X = 6
+    CHK_SIZE = 14
+    DOT_X = 25
+    DOT_SIZE = 10
+    RM_SIZE = 20
+    RM_RIGHT_PAD = 4
+
+    @classmethod
+    def check_rect(cls, rect: QRect) -> QRect:
+        top = rect.top() + (rect.height() - cls.CHK_SIZE) // 2
+        return QRect(rect.left() + cls.CHK_X, top, cls.CHK_SIZE, cls.CHK_SIZE)
+
+    @classmethod
+    def dot_rect(cls, rect: QRect) -> QRect:
+        top = rect.top() + (rect.height() - cls.DOT_SIZE) // 2
+        return QRect(rect.left() + cls.DOT_X, top, cls.DOT_SIZE, cls.DOT_SIZE)
+
+    @classmethod
+    def remove_rect(cls, rect: QRect) -> QRect:
+        top = rect.top() + (rect.height() - cls.RM_SIZE) // 2
+        left = rect.right() - cls.RM_RIGHT_PAD - cls.RM_SIZE + 1
+        return QRect(left, top, cls.RM_SIZE, cls.RM_SIZE)
+
+    def sizeHint(self, option: QStyleOptionViewItem, index) -> QSize:  # noqa: N802
+        sz = super().sizeHint(option, index)
+        return QSize(sz.width(), self.ROW_H)
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:  # noqa: N802
+        pal = theme_tokens.current()
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        r = opt.rect
+        hovered = bool(opt.state & QStyle.StateFlag.State_MouseOver)
+        selected = bool(opt.state & QStyle.StateFlag.State_Selected)
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        # 行背景
+        if selected:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(pal.row_selected))
+            painter.drawRoundedRect(QRectF(r).adjusted(2, 1, -2, -1), 5.0, 5.0)
+        elif hovered:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(pal.row_hover))
+            painter.drawRoundedRect(QRectF(r).adjusted(2, 1, -2, -1), 5.0, 5.0)
+
+        visible = bool(index.data(_SEL_VIS_ROLE))
+        pending = bool(index.data(_SEL_PENDING_ROLE))
+        color_hex = str(index.data(_SEL_COLOR_ROLE) or "").strip()
+        name = str(index.data(_SEL_NAME_ROLE) or index.data(_SEL_KEY_ROLE) or "")
+        unit = str(index.data(_SEL_UNIT_ROLE) or "").strip()
+        ctx = str(index.data(_SEL_CTX_ROLE) or "").strip()
+
+        # 1) 左侧可见性复选框
+        cr = self.check_rect(r)
+        if visible:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(pal.accent_hover if hovered else pal.accent))
+            painter.drawRoundedRect(QRectF(cr).adjusted(0.5, 0.5, -0.5, -0.5), 3.5, 3.5)
+            mark_pen = QPen(QColor(pal.chk_mark), 1.8)
+            mark_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            mark_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(mark_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            mark = QPainterPath()
+            mark.moveTo(cr.left() + 3.0, cr.center().y() + 0.4)
+            mark.lineTo(cr.center().x() - 0.6, cr.bottom() - 3.0)
+            mark.lineTo(cr.right() - 2.6, cr.top() + 3.0)
+            painter.drawPath(mark)
+        else:
+            painter.setPen(QPen(QColor(pal.chk_border_hover if hovered else pal.chk_border_unchecked), 1.4))
+            painter.setBrush(QColor(pal.chk_bg_unchecked))
+            painter.drawRoundedRect(QRectF(cr).adjusted(0.75, 0.75, -0.75, -0.75), 3.5, 3.5)
+
+        # 2) 曲线色块
+        dr = self.dot_rect(r)
+        dot_color = QColor(color_hex) if (color_hex and QColor(color_hex).isValid()) else QColor(pal.border_hover)
+        painter.save()
+        if not visible:
+            painter.setOpacity(0.32)
+        painter.setPen(QPen(QColor(pal.border), 0.8))
+        painter.setBrush(dot_color)
+        painter.drawRoundedRect(QRectF(dr), 3.0, 3.0)
+        painter.restore()
+
+        # 3) 右侧移除 × 按钮
+        rr = self.remove_rect(r)
+        view = opt.widget
+        hover_rm = (
+            hovered and view is not None
+            and getattr(view, "_hover_part", "") == "remove"
+            and getattr(view, "_hover_row", -1) == index.row()
+        )
+        if hover_rm:
+            painter.setPen(Qt.PenStyle.NoPen)
+            err_bg = QColor(pal.error)
+            err_bg.setAlpha(36)
+            painter.setBrush(err_bg)
+            painter.drawRoundedRect(QRectF(rr), 4.0, 4.0)
+        rm_color = pal.error if hover_rm else (pal.text_secondary if hovered else pal.text_muted)
+        pm = ui_icons.pixmap("x", size=11, color=rm_color)
+        painter.save()
+        painter.setOpacity(0.95 if hovered else 0.55)
+        painter.drawPixmap(
+            QPointF(rr.left() + (rr.width() - 11) * 0.5, rr.top() + (rr.height() - 11) * 0.5),
+            pm,
+        )
+        painter.restore()
+
+        # 4) 文本区（主名 + 单位 + 右侧状态/来源标签）
+        text_left = dr.right() + 7
+        text_right = rr.left() - 4
+        avail_w = max(0, text_right - text_left)
+        if avail_w > 12:
+            if pending:
+                tag_font = _scaled_font(opt.font, -2.5, weight=QFont.Weight.DemiBold)
+                tag_fm = QFontMetrics(tag_font)
+                tag_text = "待加载"
+                tag_w = tag_fm.horizontalAdvance(tag_text) + 10
+                if avail_w > tag_w + 40:
+                    tag_rect = QRectF(text_right - tag_w, r.top() + (r.height() - 16) * 0.5, tag_w, 16)
+                    painter.setPen(QPen(QColor(pal.accent_soft_border), 0.9))
+                    painter.setBrush(QColor(pal.accent_soft_bg))
+                    painter.drawRoundedRect(tag_rect, 4.0, 4.0)
+                    painter.setFont(tag_font)
+                    painter.setPen(QColor(pal.accent_soft_text))
+                    painter.drawText(tag_rect, int(Qt.AlignmentFlag.AlignCenter), tag_text)
+                    text_right -= int(tag_w) + 6
+                    avail_w = max(0, text_right - text_left)
+
+            name_font = _scaled_font(opt.font, -0.5, weight=QFont.Weight.DemiBold if visible else QFont.Weight.Normal)
+            ctx_font = _scaled_font(opt.font, -2.5)
+            name_fm = QFontMetrics(name_font)
+            ctx_fm = QFontMetrics(ctx_font)
+            label = f"{name} [{unit}]" if unit else name
+
+            if ctx and avail_w >= 120:
+                # 双行紧凑排布：上行信号名，下行通道·报文
+                top_r = QRect(text_left, r.top() + 2, avail_w, 16)
+                bot_r = QRect(text_left, r.top() + 17, avail_w, 13)
+                painter.setFont(name_font)
+                painter.setPen(QColor(pal.text_primary if visible else pal.text_muted))
+                painter.drawText(
+                    top_r,
+                    int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                    name_fm.elidedText(label, Qt.TextElideMode.ElideRight, avail_w),
+                )
+                painter.setFont(ctx_font)
+                painter.setPen(QColor(pal.text_muted))
+                painter.drawText(
+                    bot_r,
+                    int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                    ctx_fm.elidedText(ctx, Qt.TextElideMode.ElideRight, avail_w),
+                )
+            else:
+                painter.setFont(name_font)
+                painter.setPen(QColor(pal.text_primary if visible else pal.text_muted))
+                painter.drawText(
+                    QRect(text_left, r.top(), avail_w, r.height()),
+                    int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                    name_fm.elidedText(label, Qt.TextElideMode.ElideRight, avail_w),
+                )
+
+        painter.restore()
+
+
+class _SelectedSignalList(QListWidget):
+    """支持内部拖拽排序、从 DBC 树拖入信号、点击热区与 Delete 键移除的已选信号列表。"""
+
+    visibility_toggled = Signal(str, bool)
+    color_pick_requested = Signal(str)
+    remove_requested = Signal(list)
+    signal_selected = Signal(str)
+    signal_hovered = Signal(str)
+    signal_double_clicked = Signal(str)
+    signals_dropped = Signal(list, int)
+    order_changed = Signal(list)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("selectedSignalsList")
+        self.setItemDelegate(_SelectedSignalDelegate(self))
+        self.setUniformItemSizes(True)
+        self.setAlternatingRowColors(False)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self._hover_row: int = -1
+        self._hover_part: str = ""
+        self._hovered_key: str = ""
+        self._drop_active: bool = False
+        self.model().rowsMoved.connect(self._on_internal_rows_moved)
+
+    def _hit_part(self, item: QListWidgetItem, pos: QPoint) -> str:
+        rect = self.visualItemRect(item)
+        if _SelectedSignalDelegate.check_rect(rect).adjusted(-3, -4, 3, 4).contains(pos):
+            return "check"
+        if _SelectedSignalDelegate.dot_rect(rect).adjusted(-2, -4, 2, 4).contains(pos):
+            return "dot"
+        if _SelectedSignalDelegate.remove_rect(rect).adjusted(-2, -3, 2, 3).contains(pos):
+            return "remove"
+        return "body"
+
+    def _on_internal_rows_moved(self, *_args) -> None:
+        keys = [
+            str(self.item(i).data(_SEL_KEY_ROLE) or "")
+            for i in range(self.count())
+            if self.item(i) is not None
+        ]
+        keys = [k for k in keys if k]
+        if keys:
+            self.order_changed.emit(keys)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position().toPoint()
+            item = self.itemAt(pos)
+            if item is not None:
+                key = str(item.data(_SEL_KEY_ROLE) or "")
+                part = self._hit_part(item, pos)
+                if part == "check" and key:
+                    cur = bool(item.data(_SEL_VIS_ROLE))
+                    self.visibility_toggled.emit(key, not cur)
+                    event.accept()
+                    return
+                if part == "dot" and key:
+                    self.color_pick_requested.emit(key)
+                    event.accept()
+                    return
+                if part == "remove" and key:
+                    self.remove_requested.emit([key])
+                    event.accept()
+                    return
+                if key:
+                    self.signal_selected.emit(key)
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position().toPoint()
+            item = self.itemAt(pos)
+            if item is not None:
+                part = self._hit_part(item, pos)
+                key = str(item.data(_SEL_KEY_ROLE) or "")
+                if part == "body" and key:
+                    self.signal_double_clicked.emit(key)
+                    event.accept()
+                    return
+                if part in ("check", "dot", "remove"):
+                    event.accept()
+                    return
+        super().mouseDoubleClickEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        pos = event.position().toPoint()
+        item = self.itemAt(pos)
+        new_row = self.row(item) if item is not None else -1
+        new_part = self._hit_part(item, pos) if item is not None else ""
+        new_key = str(item.data(_SEL_KEY_ROLE) or "") if item is not None else ""
+        if new_part in ("check", "dot", "remove"):
+            self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+        if new_row != self._hover_row or new_part != self._hover_part:
+            self._hover_row = new_row
+            self._hover_part = new_part
+            self.viewport().update()
+        if new_key != self._hovered_key:
+            self._hovered_key = new_key
+            self.signal_hovered.emit(new_key)
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+        if self._hover_row != -1 or self._hover_part:
+            self._hover_row = -1
+            self._hover_part = ""
+            self.viewport().update()
+        if self._hovered_key:
+            self._hovered_key = ""
+            self.signal_hovered.emit("")
+        super().leaveEvent(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            keys = [
+                str(it.data(_SEL_KEY_ROLE) or "")
+                for it in self.selectedItems()
+                if it is not None and it.data(_SEL_KEY_ROLE)
+            ]
+            if keys:
+                self.remove_requested.emit(keys)
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    @staticmethod
+    def _decode_signal_mime(mime: QMimeData) -> list[str]:
+        if not mime.hasFormat(SIGNAL_DRAG_MIME):
+            return []
+        try:
+            raw = bytes(mime.data(SIGNAL_DRAG_MIME)).decode("utf-8")
+            parsed = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            return []
+        if not isinstance(parsed, list):
+            return []
+        return [str(k) for k in parsed if k]
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if event.mimeData().hasFormat(SIGNAL_DRAG_MIME):
+            self._drop_active = True
+            self.setProperty("dropActive", True)
+            self.style().unpolish(self)
+            self.style().polish(self)
+            event.acceptProposedAction()
+            return
+        if event.source() is self:
+            super().dragEnterEvent(event)
+            return
+        event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        if event.mimeData().hasFormat(SIGNAL_DRAG_MIME):
+            event.acceptProposedAction()
+            return
+        if event.source() is self:
+            super().dragMoveEvent(event)
+            return
+        event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        if self._drop_active:
+            self._drop_active = False
+            self.setProperty("dropActive", False)
+            self.style().unpolish(self)
+            self.style().polish(self)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        if self._drop_active:
+            self._drop_active = False
+            self.setProperty("dropActive", False)
+            self.style().unpolish(self)
+            self.style().polish(self)
+        if event.mimeData().hasFormat(SIGNAL_DRAG_MIME):
+            keys = self._decode_signal_mime(event.mimeData())
+            if keys:
+                item = self.itemAt(event.position().toPoint())
+                row = self.row(item) if item is not None else self.count()
+                self.signals_dropped.emit(keys, row)
+                event.acceptProposedAction()
+                return
+            event.ignore()
+            return
+        if event.source() is self:
+            super().dropEvent(event)
+            self._on_internal_rows_moved()
+            return
+        event.ignore()
+
+
+class SelectedSignalsPanel(QFrame):
+    """独立「已选信号」管理栏：一目了然查看/管理所有已选曲线，支持双击、拖拽、全显与清空。"""
+
+    visibility_toggled = Signal(str, bool)
+    all_visibility_toggled = Signal(bool)
+    remove_requested = Signal(list)
+    clear_all_requested = Signal()
+    color_changed = Signal(str, str)
+    signal_selected = Signal(str)
+    signal_hovered = Signal(str)
+    signal_double_clicked = Signal(str)
+    signals_dropped = Signal(list, int)
+    order_changed = Signal(list)
+    locate_requested = Signal(str)
+    collapse_toggled = Signal(bool)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("selectedSignalsPanel")
+        self.setAcceptDrops(True)
+        self._items_by_key: dict[str, QListWidgetItem] = {}
+        self._order: list[str] = []
+        self._session_active: bool = False
+        self._collapsed: bool = False
+        self._guard: bool = False
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        header = QFrame(self)
+        header.setObjectName("sidebarSectionHeader")
+        header.setFixedHeight(34)
+        h_row = QHBoxLayout(header)
+        h_row.setContentsMargins(6, 0, 6, 0)
+        h_row.setSpacing(4)
+
+        self.btn_collapse = QToolButton(header)
+        self.btn_collapse.setObjectName("sectionCollapseBtn")
+        self.btn_collapse.setText("已选信号")
+        self.btn_collapse.setIcon(ui_icons.icon("chevron-down", size=12))
+        self.btn_collapse.setIconSize(QSize(12, 12))
+        self.btn_collapse.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_collapse.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_collapse.setToolTip("点击折叠或展开「已选信号」栏")
+        self.btn_collapse.clicked.connect(lambda: self.set_collapsed(not self._collapsed, emit=True))
+        h_row.addWidget(self.btn_collapse, 0)
+
+        self.lbl_count = QLabel("0", header)
+        self.lbl_count.setObjectName("panelSubtleBadge")
+        h_row.addWidget(self.lbl_count, 0)
+
+        h_row.addStretch(1)
+
+        self.chk_all_visible = TriStateCheckBox("全显", header)
+        self.chk_all_visible.setObjectName("selectedAllVisibleChk")
+        self.chk_all_visible.setToolTip("一键在画布显示或隐藏全部已选信号（不取消导出勾选）")
+        self.chk_all_visible.clicked.connect(self._on_all_visible_clicked)
+        h_row.addWidget(self.chk_all_visible, 0)
+
+        self.btn_clear = QToolButton(header)
+        self.btn_clear.setObjectName("panelActionBtn")
+        self.btn_clear.setIcon(ui_icons.icon("trash", size=13))
+        self.btn_clear.setIconSize(QSize(13, 13))
+        self.btn_clear.setFixedSize(24, 24)
+        self.btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_clear.setToolTip("清空全部已选信号")
+        self.btn_clear.clicked.connect(self.clear_all_requested.emit)
+        h_row.addWidget(self.btn_clear, 0)
+
+        outer.addWidget(header, 0)
+
+        self.list = _SelectedSignalList(self)
+        self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self._on_context_menu)
+        self.list.visibility_toggled.connect(self.visibility_toggled.emit)
+        self.list.color_pick_requested.connect(self._pick_color)
+        self.list.remove_requested.connect(self.remove_requested.emit)
+        self.list.signal_selected.connect(self.signal_selected.emit)
+        self.list.signal_hovered.connect(self.signal_hovered.emit)
+        self.list.signal_double_clicked.connect(self.signal_double_clicked.emit)
+        self.list.signals_dropped.connect(self.signals_dropped.emit)
+        self.list.order_changed.connect(self._on_order_changed)
+        outer.addWidget(self.list, 1)
+
+        # 空态提示浮层（透传鼠标事件，拖拽到任意位置均可命中 dropEvent）
+        self._empty_label = QLabel("双击或拖拽 DBC 信号至此\n也可直接勾选信号树", self.list.viewport())
+        self._empty_label.setObjectName("selectedEmptyHint")
+        self._empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_label.setWordWrap(True)
+        self._empty_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.list.viewport().installEventFilter(self)
+
+        self._sync_header()
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if watched is self.list.viewport() and event.type() == QEvent.Type.Resize:
+            self._empty_label.setGeometry(self.list.viewport().rect().adjusted(10, 8, -10, -8))
+        return super().eventFilter(watched, event)
+
+    def keys(self) -> list[str]:
+        return list(self._order)
+
+    def count(self) -> int:
+        return len(self._order)
+
+    def set_items(self, items: list[dict], *, session_active: bool = False) -> None:
+        """全量同步已选信号条目：每项含 key/name/unit/channel/message/color/visible/pending。"""
+        self._session_active = bool(session_active)
+        self._guard = True
+        try:
+            selected_keys = {
+                str(it.data(_SEL_KEY_ROLE) or "")
+                for it in self.list.selectedItems()
+                if it is not None
+            }
+            self.list.setUpdatesEnabled(False)
+            try:
+                self.list.clear()
+                self._items_by_key.clear()
+                self._order = []
+                for entry in items:
+                    key = str(entry.get("key") or "")
+                    if not key or key in self._items_by_key:
+                        continue
+                    name = str(entry.get("signal") or entry.get("name") or key)
+                    unit = str(entry.get("unit") or "").strip()
+                    ch = entry.get("channel")
+                    msg = str(entry.get("message") or "").strip()
+                    ctx = f"Ch{ch} · {msg}" if (ch is not None and msg) else (msg or (f"Ch{ch}" if ch is not None else ""))
+                    color = str(entry.get("color") or "")
+                    visible = bool(entry.get("visible", True))
+                    pending = bool(entry.get("pending", False))
+                    li = QListWidgetItem(self.list)
+                    li.setData(_SEL_KEY_ROLE, key)
+                    li.setData(_SEL_NAME_ROLE, name)
+                    li.setData(_SEL_UNIT_ROLE, unit)
+                    li.setData(_SEL_CTX_ROLE, ctx)
+                    li.setData(_SEL_COLOR_ROLE, color)
+                    li.setData(_SEL_VIS_ROLE, visible)
+                    li.setData(_SEL_PENDING_ROLE, pending)
+                    tip = f"{name} [{unit}]" if unit else name
+                    if ctx:
+                        tip += f"\n{ctx}"
+                    if pending:
+                        tip += "\n尚未载入当前波形会话，点击「开始预览 / 刷新」加载"
+                    else:
+                        tip += "\n点击勾选框显隐曲线 · 点击色块改色 · 双击独奏 · 拖拽排序"
+                    li.setToolTip(tip)
+                    li.setSizeHint(QSize(0, _SelectedSignalDelegate.ROW_H))
+                    self.list.addItem(li)
+                    if key in selected_keys:
+                        li.setSelected(True)
+                    self._items_by_key[key] = li
+                    self._order.append(key)
+            finally:
+                self.list.setUpdatesEnabled(True)
+        finally:
+            self._guard = False
+        self._sync_header()
+        self.list.viewport().update()
+
+    def update_visuals(self, visible_keys: set[str], color_map: dict[str, str], *,
+                       session_active: bool, session_known_keys: set[str] | None = None) -> None:
+        """轻量更新显隐态、配色与待加载状态（不重建列表，不丢滚动位置）。"""
+        self._session_active = bool(session_active)
+        known = session_known_keys if session_known_keys is not None else set(color_map.keys())
+        for key, li in self._items_by_key.items():
+            if session_active:
+                in_session = key in known
+                li.setData(_SEL_VIS_ROLE, key in visible_keys)
+                li.setData(_SEL_COLOR_ROLE, color_map.get(key, ""))
+                li.setData(_SEL_PENDING_ROLE, not in_session)
+            else:
+                li.setData(_SEL_VIS_ROLE, key in visible_keys)
+                li.setData(_SEL_COLOR_ROLE, color_map.get(key, ""))
+                li.setData(_SEL_PENDING_ROLE, False)
+        self._sync_header()
+        self.list.viewport().update()
+
+    def _sync_header(self) -> None:
+        total = len(self._order)
+        vis = sum(
+            1 for li in self._items_by_key.values()
+            if bool(li.data(_SEL_VIS_ROLE))
+        )
+        if total == 0:
+            self.lbl_count.setText("0")
+            self.lbl_count.setObjectName("panelSubtleBadge")
+        elif self._session_active:
+            self.lbl_count.setText(f"{vis}/{total}")
+            self.lbl_count.setObjectName("panelBadge")
+        else:
+            self.lbl_count.setText(str(total))
+            self.lbl_count.setObjectName("panelBadge")
+        self.lbl_count.style().unpolish(self.lbl_count)
+        self.lbl_count.style().polish(self.lbl_count)
+
+        if total == 0:
+            state = Qt.CheckState.Unchecked
+        elif vis == total:
+            state = Qt.CheckState.Checked
+        elif vis == 0:
+            state = Qt.CheckState.Unchecked
+        else:
+            state = Qt.CheckState.PartiallyChecked
+        self.chk_all_visible.blockSignals(True)
+        try:
+            self.chk_all_visible.setTristate(True)
+            self.chk_all_visible.setCheckState(state)
+            self.chk_all_visible.setEnabled(total > 0)
+        finally:
+            self.chk_all_visible.blockSignals(False)
+        self.btn_clear.setEnabled(total > 0)
+        self._empty_label.setVisible(total == 0)
+        if total == 0:
+            self._empty_label.setGeometry(self.list.viewport().rect().adjusted(10, 8, -10, -8))
+
+    def _on_all_visible_clicked(self, checked: bool) -> None:
+        if self._guard or not self._order:
+            return
+        self.all_visibility_toggled.emit(bool(checked))
+
+    def _on_order_changed(self, new_order: list[str]) -> None:
+        if self._guard:
+            return
+        self._order = list(new_order)
+        self.order_changed.emit(list(new_order))
+
+    def _pick_color(self, key: str) -> None:
+        li = self._items_by_key.get(key)
+        cur_hex = str(li.data(_SEL_COLOR_ROLE) or "") if li is not None else ""
+        current = QColor(cur_hex) if (cur_hex and QColor(cur_hex).isValid()) else QColor(series_color(0))
+        chosen = QColorDialog.getColor(current, self, "选择曲线颜色")
+        if chosen.isValid():
+            if li is not None:
+                li.setData(_SEL_COLOR_ROLE, chosen.name())
+                self.list.viewport().update()
+            self.color_changed.emit(key, chosen.name())
+
+    def _on_context_menu(self, pos: QPoint) -> None:
+        item = self.list.itemAt(pos)
+        menu = QMenu(self)
+        if item is not None:
+            key = str(item.data(_SEL_KEY_ROLE) or "")
+            vis = bool(item.data(_SEL_VIS_ROLE))
+            act_vis = menu.addAction(
+                ui_icons.icon("eye-off" if vis else "eye", size=13),
+                "在画布中隐藏" if vis else "在画布中显示",
+            )
+            act_solo = None
+            act_color = None
+            if self._session_active:
+                act_solo = menu.addAction(ui_icons.icon("waveform", size=13), "仅看此曲线（独奏）")
+                act_color = menu.addAction(ui_icons.icon("sliders-h", size=13), "修改曲线颜色…")
+            act_locate = menu.addAction(ui_icons.icon("search", size=13), "在 DBC 树中定位")
+            menu.addSeparator()
+            act_rm = menu.addAction(ui_icons.icon("remove", size=13), "移出已选信号")
+            hidden_keys = [
+                k for k in self._order
+                if (li := self._items_by_key.get(k)) is not None and not bool(li.data(_SEL_VIS_ROLE))
+            ]
+            act_rm_hidden = (
+                menu.addAction(ui_icons.icon("eye-off", size=13), f"移出所有隐藏信号（{len(hidden_keys)}）")
+                if hidden_keys else None
+            )
+            act_clear = menu.addAction(ui_icons.icon("trash", size=13), "清空全部已选")
+            chosen = menu.exec(self.list.viewport().mapToGlobal(pos))
+            if chosen is act_vis and key:
+                self.visibility_toggled.emit(key, not vis)
+            elif act_solo is not None and chosen is act_solo and key:
+                self.signal_double_clicked.emit(key)
+            elif act_color is not None and chosen is act_color and key:
+                self._pick_color(key)
+            elif chosen is act_locate and key:
+                self.locate_requested.emit(key)
+            elif chosen is act_rm and key:
+                self.remove_requested.emit([key])
+            elif act_rm_hidden is not None and chosen is act_rm_hidden:
+                self.remove_requested.emit(hidden_keys)
+            elif chosen is act_clear:
+                self.clear_all_requested.emit()
+        elif self._order:
+            hidden_keys = [
+                k for k in self._order
+                if (li := self._items_by_key.get(k)) is not None and not bool(li.data(_SEL_VIS_ROLE))
+            ]
+            act_rm_hidden = (
+                menu.addAction(ui_icons.icon("eye-off", size=13), f"移出所有隐藏信号（{len(hidden_keys)}）")
+                if hidden_keys else None
+            )
+            act_clear = menu.addAction(ui_icons.icon("trash", size=13), "清空全部已选")
+            chosen = menu.exec(self.list.viewport().mapToGlobal(pos))
+            if act_rm_hidden is not None and chosen is act_rm_hidden:
+                self.remove_requested.emit(hidden_keys)
+            elif chosen is act_clear:
+                self.clear_all_requested.emit()
+
+    def is_collapsed(self) -> bool:
+        return bool(self._collapsed)
+
+    def set_collapsed(self, collapsed: bool, *, emit: bool = False) -> None:
+        flag = bool(collapsed)
+        if flag == self._collapsed:
+            return
+        self._collapsed = flag
+        self.list.setVisible(not flag)
+        self.btn_collapse.setIcon(
+            ui_icons.icon("chevron-right" if flag else "chevron-down", size=12)
+        )
+        if emit:
+            self.collapse_toggled.emit(flag)
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if event.mimeData().hasFormat(SIGNAL_DRAG_MIME):
+            if self._collapsed:
+                self.set_collapsed(False, emit=True)
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        if event.mimeData().hasFormat(SIGNAL_DRAG_MIME):
+            keys = _SelectedSignalList._decode_signal_mime(event.mimeData())  # noqa: SLF001
+            if keys:
+                self.signals_dropped.emit(keys, len(self._order))
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
+
+    def apply_theme(self) -> None:
+        self.btn_collapse.setIcon(
+            ui_icons.icon("chevron-right" if self._collapsed else "chevron-down", size=12)
+        )
+        self.btn_clear.setIcon(ui_icons.icon("trash", size=13))
+        self.list.viewport().update()
+
+
+# ---------------------------------------------------------------------------
 # 新增组件 4：PreviewWorkspace（嵌入主窗口的预览工作区 · Tier-2 工具栏 + 零底栏）
 # ---------------------------------------------------------------------------
 class PreviewWorkspace(QWidget):
@@ -5406,6 +6459,9 @@ class PreviewWorkspace(QWidget):
     maximize_toggle_requested = Signal(bool)
     export_html_requested = Signal()
     refresh_requested = Signal()
+    start_preview_requested = Signal()
+    cancel_preview_requested = Signal()
+    signals_dropped = Signal(list)
     plot_state_changed = Signal(set, dict)
     settings_changed = Signal(dict)
     time_format_changed = Signal(str)
@@ -5419,6 +6475,7 @@ class PreviewWorkspace(QWidget):
                  parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("previewWorkspace")
+        self.setAcceptDrops(True)
 
         self._session = None
         self._info: dict = {}
@@ -5475,12 +6532,15 @@ class PreviewWorkspace(QWidget):
         outer.setSpacing(0)
 
         # ---- Tier-2 Local Plot Toolbar (42px) ----
+        self.setMinimumWidth(420)
         self.local_bar = QFrame(self)
         self.local_bar.setObjectName("plotLocalBar")
         self.local_bar.setFixedHeight(42)
+        self.local_bar.setMinimumWidth(0)
+        self.local_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         bar = QHBoxLayout(self.local_bar)
-        bar.setContentsMargins(10, 0, 10, 0)
-        bar.setSpacing(6)
+        bar.setContentsMargins(8, 0, 8, 0)
+        bar.setSpacing(4)
 
         self.btn_sidebar = QToolButton(self.local_bar)
         self.btn_sidebar.setObjectName("plotToolBtn")
@@ -5490,6 +6550,30 @@ class PreviewWorkspace(QWidget):
         self.btn_sidebar.setToolTip("展开或折叠左侧信号面板")
         self.btn_sidebar.clicked.connect(self.sidebar_toggle_requested.emit)
         bar.addWidget(self.btn_sidebar)
+
+        bar.addWidget(self._make_vsep(self.local_bar))
+
+        # 显式「开始预览」主按钮 + 加载中止按钮（默认不自动导入 BLF，避免全选信号卡死）
+        if ui_kit is not None and hasattr(ui_kit, "ProgressButton"):
+            self.btn_start_preview = ui_kit.ProgressButton("开始预览", self.local_bar)
+            self.btn_start_preview.setMinimumWidth(92)
+            self.btn_start_preview.setFixedHeight(28)
+        else:
+            self.btn_start_preview = QPushButton("开始预览", self.local_bar)
+            self.btn_start_preview.setFixedHeight(28)
+        self.btn_start_preview.setObjectName("previewStartBtn")
+        self.btn_start_preview.setToolTip("按当前已选信号加载 BLF 波形数据（避免全选自动导入卡顿）")
+        self.btn_start_preview.clicked.connect(self.start_preview_requested.emit)
+        bar.addWidget(self.btn_start_preview)
+
+        self.btn_cancel_preview = QToolButton(self.local_bar)
+        self.btn_cancel_preview.setObjectName("cancelTaskBtn")
+        self.btn_cancel_preview.setFixedSize(28, 28)
+        self.btn_cancel_preview.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_cancel_preview.setToolTip("中止当前预览数据加载")
+        self.btn_cancel_preview.setVisible(False)
+        self.btn_cancel_preview.clicked.connect(self.cancel_preview_requested.emit)
+        bar.addWidget(self.btn_cancel_preview)
 
         bar.addWidget(self._make_vsep(self.local_bar))
 
@@ -5678,20 +6762,35 @@ class PreviewWorkspace(QWidget):
 
         self._stage_stack = QStackedWidget(main_col)
 
-        # Page 0：极简空态画布
+        # Page 0：极简空态画布 + 显式「开始预览」引导按钮
         self._empty_page = QWidget(self._stage_stack)
         self._empty_page.setObjectName("plotEmptyState")
         e_lay = QVBoxLayout(self._empty_page)
         e_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        e_lay.setSpacing(10)
+        e_lay.setSpacing(12)
         self._empty_icon = QLabel(self._empty_page)
         self._empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         e_lay.addWidget(self._empty_icon)
-        self._empty_text = QLabel("拖入 BLF 与 DBC 文件，或在左侧勾选信号即可查看波形",
+        self._empty_text = QLabel("在左侧添加 BLF 与 DBC，勾选或拖入需要查看的信号后点击「开始预览」",
                                   self._empty_page)
         self._empty_text.setObjectName("plotEmptyText")
         self._empty_text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_text.setWordWrap(True)
         e_lay.addWidget(self._empty_text)
+        self._empty_sub = QLabel("为避免全选信号自动导入导致卡顿，预览数据需手动点击开始加载",
+                                 self._empty_page)
+        self._empty_sub.setObjectName("hintLabel")
+        self._empty_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_sub.setWordWrap(True)
+        e_lay.addWidget(self._empty_sub)
+        self.btn_empty_start = QPushButton("开始预览", self._empty_page)
+        self.btn_empty_start.setObjectName("primaryButton")
+        self.btn_empty_start.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_empty_start.setFixedHeight(34)
+        self.btn_empty_start.setMinimumWidth(144)
+        self.btn_empty_start.setEnabled(False)
+        self.btn_empty_start.clicked.connect(self.start_preview_requested.emit)
+        e_lay.addWidget(self.btn_empty_start, 0, Qt.AlignmentFlag.AlignHCenter)
         self._stage_stack.addWidget(self._empty_page)
 
         # Page 1：PlotScrollArea(PlotCanvas) 直到底边，零底栏
@@ -5701,7 +6800,7 @@ class PreviewWorkspace(QWidget):
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.canvas = PlotCanvas(self.scroll, time_format=self._time_format)
-        self.canvas.set_empty_message("暂无可见信号 · 请在左侧勾选信号查看波形")
+        self.canvas.set_empty_message("暂无可见信号 · 请在左侧「已选信号」栏勾选或拖入信号")
         self.scroll.setWidget(self.canvas)
         self._stage_stack.addWidget(self.scroll)
         self._stage_stack.setCurrentIndex(0)
@@ -5730,6 +6829,7 @@ class PreviewWorkspace(QWidget):
         self.canvas.cursor_data_changed.connect(self.cursor_drawer.update_data)
         self.canvas.viewport_changed.connect(self._on_canvas_viewport_changed)
         self.canvas.series_clicked.connect(self._on_canvas_series_clicked)
+        self.canvas.context_menu_requested.connect(self._on_canvas_context_menu)
 
         self.cursor_drawer.row_hovered.connect(self.canvas.set_highlight_key)
         self.cursor_drawer.clear_requested.connect(self.canvas.clear_ab_cursors)
@@ -5900,6 +7000,47 @@ class PreviewWorkspace(QWidget):
     def _on_canvas_series_clicked(self, key: str) -> None:
         self.style_drawer.select_series(key)
 
+    def _on_canvas_context_menu(self, global_pos: QPoint) -> None:
+        """画布右键单击快捷菜单（右键拖拽 >=4px 仍执行框选放大，互不冲突）。"""
+        if not self.has_data():
+            return
+        menu = QMenu(self)
+        act_fit_all = menu.addAction(ui_icons.icon("fit-all", size=13), "全量复位 (R)")
+        act_fit_x = menu.addAction(ui_icons.icon("fit-x", size=13), "适配时间轴 (X)")
+        act_fit_y = menu.addAction(ui_icons.icon("fit-y", size=13), "适配当前窗口 Y 轴")
+        menu.addSeparator()
+        act_undo = menu.addAction(ui_icons.icon("undo", size=13), "撤销缩放 (Ctrl+Z)")
+        act_redo = menu.addAction(ui_icons.icon("redo", size=13), "重做缩放 (Ctrl+Y)")
+        menu.addSeparator()
+        ab_on = bool(self.canvas._ab_enabled)  # noqa: SLF001
+        act_ab = menu.addAction(
+            ui_icons.icon("ruler", size=13),
+            "关闭 A/B 游标" if ab_on else "开启 A/B 游标测量",
+        )
+        act_style = menu.addAction(ui_icons.icon("sliders-h", size=13), "打开图表与曲线样式")
+        menu.addSeparator()
+        act_png = menu.addAction(ui_icons.icon("image", size=13), "保存波形截图 (PNG)…")
+        act_csv = menu.addAction(ui_icons.icon("table", size=13), "导出当前时间窗口 (CSV)…")
+        chosen = menu.exec(global_pos)
+        if chosen is act_fit_all:
+            self.canvas.fit_all()
+        elif chosen is act_fit_x:
+            self.canvas.fit_x()
+        elif chosen is act_fit_y:
+            self.canvas.fit_y()
+        elif chosen is act_undo:
+            self.canvas.undo_view()
+        elif chosen is act_redo:
+            self.canvas.redo_view()
+        elif chosen is act_ab:
+            self.btn_ab.setChecked(not ab_on)
+        elif chosen is act_style:
+            self.btn_style.setChecked(True)
+        elif chosen is act_png:
+            self.export_view_png()
+        elif chosen is act_csv:
+            self.export_window_csv()
+
     def _on_style_color_changed(self, key: str, color: str) -> None:
         self.canvas.set_series_color(key, color)
         if self._overview_populated and self.canvas.is_full_view():
@@ -6047,11 +7188,12 @@ class PreviewWorkspace(QWidget):
         allowed = self._allowed_keys()
         first = [key for key in self._initial_keys if key in set(allowed)]
         if not first:
-            first = allowed[:3]
+            first = allowed[:WORKSPACE_DEFAULT_MAX_VISIBLE]
         self.canvas.set_session(
             session, self._info, self._stats, allowed_keys=allowed,
             initial_keys=first, format_meta=self._format_meta,
-            settings=settings or self._view_settings)
+            settings=settings or self._view_settings,
+            max_initial=None)
         self._initial_keys = first
         self._stage_stack.setCurrentIndex(1)
         self._set_toolbar_enabled(True)
@@ -6083,7 +7225,8 @@ class PreviewWorkspace(QWidget):
         self._stale_bar.setVisible(False)
 
         self.canvas.set_static_data(self._static_data, self._time_format,
-                                    settings=settings or self._view_settings)
+                                    settings=settings or self._view_settings,
+                                    max_initial=None)
         self.minimap.set_overview(self.canvas.overview_series(3))
         self._overview_populated = True
         self._stage_stack.setCurrentIndex(1)
@@ -6241,6 +7384,12 @@ class PreviewWorkspace(QWidget):
         if key in self.canvas._styles:  # noqa: SLF001
             return self.canvas._styles[key].color  # noqa: SLF001
         return ""
+
+    def set_signal_color(self, key: str, color: str) -> None:
+        if key not in self.canvas._styles or not QColor(color).isValid():  # noqa: SLF001
+            return
+        self._on_style_color_changed(key, color)
+        self._sync_style_drawer()
 
     def visible_keys(self) -> set[str]:
         return set(self.canvas.visible_keys())
@@ -6644,6 +7793,94 @@ class PreviewWorkspace(QWidget):
         except Exception:  # noqa: BLE001
             pass
 
+    def set_preview_ready_state(
+        self,
+        blf_count: int,
+        selected_count: int,
+        *,
+        kernel_ready: bool = True,
+        busy: bool = False,
+        loading_preview: bool = False,
+    ) -> None:
+        """同步工具栏「开始预览」按钮、取消按钮与空态引导文案。"""
+        can_start = bool(kernel_ready and blf_count > 0 and selected_count > 0 and not busy)
+        has_data = self.has_data()
+        label = "刷新预览" if has_data else "开始预览"
+        if hasattr(self.btn_start_preview, "set_idle"):
+            if not loading_preview:
+                self.btn_start_preview.set_idle(label)
+        else:
+            if not loading_preview:
+                self.btn_start_preview.setText(label)
+        self.btn_start_preview.setEnabled(loading_preview or can_start)
+        self.btn_cancel_preview.setVisible(loading_preview)
+        self.btn_cancel_preview.setEnabled(loading_preview)
+
+        if not kernel_ready:
+            tip = "Rust 内核未就绪"
+        elif loading_preview:
+            tip = "正在加载 BLF 预览数据…"
+        elif blf_count <= 0:
+            tip = "请先在左侧添加至少一个 .blf 文件"
+        elif selected_count <= 0:
+            tip = "请在左侧 DBC 信号栏勾选、双击或拖拽至少一个信号"
+        else:
+            tip = f"加载 {blf_count} 个 BLF 中已选的 {selected_count} 个信号波形"
+        self.btn_start_preview.setToolTip(tip)
+
+        # 同步空态引导区
+        self.btn_empty_start.setEnabled(can_start)
+        if loading_preview:
+            self._empty_text.setText("正在加载预览数据，请稍候…")
+            self._empty_sub.setText("可随时点击上方 × 按钮中止加载")
+            self.btn_empty_start.setText("正在加载…")
+        elif blf_count <= 0:
+            self._empty_text.setText("请先在左侧「BLF 文件」栏添加 .blf 日志文件")
+            self._empty_sub.setText("支持直接将 .blf 文件或文件夹拖入窗口，再为对应通道绑定 DBC")
+            self.btn_empty_start.setText("开始预览")
+        elif selected_count <= 0:
+            self._empty_text.setText(f"已添加 {blf_count} 个 BLF，请选择需要查看的信号")
+            self._empty_sub.setText("在左侧 DBC 信号栏勾选、双击或拖拽信号至「已选信号」栏 / 此画布")
+            self.btn_empty_start.setText("开始预览")
+        else:
+            self._empty_text.setText(
+                f"已就绪：{blf_count} 个 BLF · 已选 {selected_count} 个信号"
+            )
+            self._empty_sub.setText(
+                "点击下方「开始预览」按需加载波形（支持在左侧「已选信号」栏精简、排序或双击管理）"
+            )
+            self.btn_empty_start.setText(f"开始预览（{selected_count} 个信号）")
+
+    def set_preview_loading_progress(self, fraction: float, text: str = "") -> None:
+        if hasattr(self.btn_start_preview, "set_progress"):
+            self.btn_start_preview.set_progress(fraction, text)
+        elif text:
+            self.btn_start_preview.setText(text)
+        self.btn_cancel_preview.setVisible(True)
+        self.btn_cancel_preview.setEnabled(True)
+
+    # --------------------------------------------------- 拖入信号至画布 ----
+    def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.mimeData().hasFormat(SIGNAL_DRAG_MIME):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.mimeData().hasFormat(SIGNAL_DRAG_MIME):
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.mimeData().hasFormat(SIGNAL_DRAG_MIME):
+            keys = _SelectedSignalList._decode_signal_mime(event.mimeData())  # noqa: SLF001
+            if keys:
+                self.signals_dropped.emit(keys)
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
+
     # --------------------------------------------------- 主题刷新 ----
     def apply_theme(self) -> None:
         pal = theme_tokens.current()
@@ -6654,6 +7891,9 @@ class PreviewWorkspace(QWidget):
 
         # 刷新图标
         self.btn_sidebar.setIcon(ui_icons.icon("panel-left", size=14))
+        self.btn_cancel_preview.setIcon(ui_icons.icon("x", size=13, color=pal.error))
+        if hasattr(self.btn_start_preview, "apply_theme"):
+            self.btn_start_preview.apply_theme()
         self.btn_fit_all.setIcon(ui_icons.icon("fit-all", size=13))
         self.btn_fit_x.setIcon(ui_icons.icon("fit-x", size=13))
         self.btn_fit_y.setIcon(ui_icons.icon("fit-y", size=13))

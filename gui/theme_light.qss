@@ -1914,6 +1914,12 @@ QToolButton#styleSegBtn:checked {
     font-weight: 600;
 }
 
+QPushButton#styleColorSwatch {
+    min-width: 0px;
+    min-height: 0px;
+    padding: 0px;
+}
+
 QPushButton#styleCustomColorBtn {
     background-color: #FFFFFF;
     color: #555F6C;
@@ -1976,15 +1982,187 @@ QSplitter#convertSplitter {
     background-color: #FFFFFF;
 }
 
-QSplitter#convertSplitter::handle {
-    background-color: #E1E4E8;
-    width: 1px;
+QSplitter#convertSplitter::handle,
+QSplitter#previewSplitter::handle {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+                                stop:0 transparent, stop:0.39 transparent,
+                                stop:0.40 #E1E4E8, stop:0.60 #E1E4E8,
+                                stop:0.61 transparent, stop:1 transparent);
+    width: 5px;
 }
 
 QSplitter#convertSplitter::handle:hover,
-QSplitter#convertSplitter::handle:pressed {
-    background-color: #2B6CB0;
+QSplitter#convertSplitter::handle:pressed,
+QSplitter#previewSplitter::handle:hover,
+QSplitter#previewSplitter::handle:pressed {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+                                stop:0 transparent, stop:0.20 transparent,
+                                stop:0.21 #2B6CB0, stop:0.79 #2B6CB0,
+                                stop:0.80 transparent, stop:1 transparent);
     border-radius: 0px;
+}
+
+QSplitter#previewSplitter {
+    background-color: #F4F5F7;
+}
+
+QSplitter#previewSidebarSplitter {
+    background-color: #FFFFFF;
+}
+
+QSplitter#previewSidebarSplitter::handle:vertical {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                                stop:0 transparent, stop:0.39 transparent,
+                                stop:0.40 #E1E4E8, stop:0.60 #E1E4E8,
+                                stop:0.61 transparent, stop:1 transparent);
+    height: 5px;
+}
+
+QSplitter#previewSidebarSplitter::handle:vertical:hover,
+QSplitter#previewSidebarSplitter::handle:vertical:pressed {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                                stop:0 transparent, stop:0.20 transparent,
+                                stop:0.21 #2B6CB0, stop:0.79 #2B6CB0,
+                                stop:0.80 transparent, stop:1 transparent);
+}
+
+QFrame#previewBlfPanel,
+QFrame#previewDbcPanel,
+QFrame#selectedSignalsPanel {
+    background-color: #FFFFFF;
+    border: none;
+}
+
+QFrame#sidebarSectionHeader {
+    background-color: #F9FAFB;
+    border: none;
+    border-bottom: 1px solid #E1E4E8;
+}
+
+QLabel#sidebarSectionTitle {
+    background: transparent;
+    color: #2C323B;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QToolButton#sectionCollapseBtn {
+    background-color: transparent;
+    border: none;
+    border-radius: 5px;
+    padding: 3px 6px 3px 3px;
+    color: #2C323B;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QToolButton#sectionCollapseBtn:hover {
+    background-color: #EEF1F5;
+    color: #161A20;
+}
+
+QToolButton#sectionCollapseBtn:pressed {
+    background-color: #E5EEF8;
+}
+
+QPushButton#dbcQuickAddBtn {
+    min-width: 0px;
+    min-height: 20px;
+    padding: 0 9px;
+    border: 1px solid #B9D4EE;
+    border-radius: 5px;
+    background-color: #EBF3FA;
+    color: #1F568F;
+    font-size: 11.5px;
+    font-weight: 600;
+}
+
+QPushButton#dbcQuickAddBtn:hover {
+    background-color: #DCEAF8;
+    border-color: #2B6CB0;
+    color: #164474;
+}
+
+QPushButton#dbcQuickAddBtn:pressed {
+    background-color: #2B6CB0;
+    border-color: #2B6CB0;
+    color: #FFFFFF;
+}
+
+QPushButton#dbcQuickAddBtn:disabled {
+    background-color: transparent;
+    border-color: #E1E4E8;
+    color: #B8C0CA;
+}
+
+QPushButton#blfPrimaryAddBtn {
+    min-width: 0px;
+    min-height: 20px;
+    padding: 0 9px;
+    border: 1px solid #B9D4EE;
+    border-radius: 5px;
+    background-color: #EBF3FA;
+    color: #1F568F;
+    font-size: 11.5px;
+    font-weight: 600;
+}
+
+QPushButton#blfPrimaryAddBtn:hover {
+    background-color: #DCEAF8;
+    border-color: #2B6CB0;
+    color: #164474;
+}
+
+QPushButton#blfPrimaryAddBtn:pressed {
+    background-color: #2B6CB0;
+    border-color: #2B6CB0;
+    color: #FFFFFF;
+}
+
+QPushButton#blfPrimaryAddBtn:disabled {
+    background-color: transparent;
+    border-color: #E1E4E8;
+    color: #B8C0CA;
+}
+
+QListWidget#previewBlfList,
+QListWidget#selectedSignalsList {
+    background-color: #FFFFFF;
+    border: none;
+    outline: none;
+    padding: 2px 4px;
+}
+
+QListWidget#previewBlfList::item {
+    border-radius: 5px;
+    margin: 1px 0;
+}
+
+QListWidget#previewBlfList::item:selected {
+    background-color: #E5EEF8;
+}
+
+QListWidget#selectedSignalsList[dropActive="true"] {
+    border: 1.5px dashed #2B6CB0;
+    background-color: #F4F9FE;
+}
+
+QLabel#selectedEmptyHint {
+    background: transparent;
+    color: #6B7482;
+    font-size: 11.5px;
+}
+
+QCheckBox#selectedAllVisibleChk {
+    spacing: 5px;
+    padding: 0 2px;
+    color: #555F6C;
+    font-size: 11.5px;
+}
+
+QCheckBox#selectedAllVisibleChk::indicator {
+    width: 14px;
+    height: 14px;
 }
 
 QFrame#convertQueuePanel,
@@ -2002,7 +2180,8 @@ QFrame#convertLocalBar {
 }
 
 QFrame#convertQueueHeader QToolButton#panelActionBtn,
-QFrame#convertLocalBar QToolButton#panelActionBtn[popupMode="2"] {
+QFrame#convertLocalBar QToolButton#panelActionBtn,
+QFrame#sidebarSectionHeader QToolButton#panelActionBtn {
     padding: 0px;
 }
 
