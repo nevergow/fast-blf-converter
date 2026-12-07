@@ -1588,7 +1588,7 @@ QWidget#blfMiniRow {
 }
 
 QWidget#blfMiniRow:hover {
-    background-color: #252B35;
+    background-color: transparent;
 }
 
 QLabel#blfMiniName {
@@ -2137,10 +2137,50 @@ QListWidget#selectedSignalsList {
 QListWidget#previewBlfList::item {
     border-radius: 5px;
     margin: 1px 0;
+    border: 1px solid transparent;
+}
+
+QListWidget#previewBlfList::item:hover {
+    background-color: #252B35;
 }
 
 QListWidget#previewBlfList::item:selected {
-    background-color: #25364A;
+    background-color: #253B55;
+    border: 1px solid #4E89C5;
+}
+
+QListWidget#previewBlfList::item:selected:hover {
+    background-color: #2C4666;
+    border: 1px solid #5B9BD5;
+}
+
+QFrame#previewBlfPanel[dropActive="true"],
+QFrame#convertQueuePanel[dropActive="true"] {
+    border: 1.5px dashed #4E89C5;
+    background-color: #1A2636;
+}
+
+QPushButton#dashedAddButton[dropActive="true"] {
+    border: 2px dashed #5B9BD5;
+    background-color: #1D2E42;
+    color: #93C5FD;
+}
+
+QListWidget#previewBlfList[dropActive="true"],
+QTreeWidget#blfFileTree[dropActive="true"] {
+    border: 1.5px dashed #4E89C5;
+    background-color: #1A2431;
+}
+
+QToolButton#parseToggleBtn[parsing="true"] {
+    background-color: rgba(239, 68, 68, 0.14);
+    border: 1px solid rgba(239, 68, 68, 0.45);
+    border-radius: 5px;
+}
+
+QToolButton#parseToggleBtn[parsing="true"]:hover {
+    background-color: rgba(239, 68, 68, 0.25);
+    border-color: #EF4444;
 }
 
 QListWidget#selectedSignalsList[dropActive="true"] {

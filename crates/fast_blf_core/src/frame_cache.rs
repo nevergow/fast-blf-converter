@@ -21,11 +21,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use blf_asc::BlfReader;
 use serde::{Deserialize, Serialize};
 
 use crate::decoder::{read_file_timing, MessagePlan, Progress};
 use crate::error::{CoreError, BLF_OPEN, DISK_FULL};
+use crate::fast_blf;
 
 /// 缓存格式版本；任何编码变化都必须递增，旧目录自然失效。
 pub const CACHE_FORMAT_VERSION: &str = "fblf-frame-cache-v1";
@@ -203,17 +203,31 @@ pub fn validate_budget(budget_mb: u64) -> Result<(), CoreError> {
     }
 }
 
+/// 同时保持打开的段写句柄上限，彻底避免 macOS 默认 256 FD 限制导致 EMFILE。
+const MAX_OPEN_WRITERS: usize = 128;
+
 /// 打开（命中）或建立帧缓存。
 ///
 /// 语义（契约 §1.4）：
 /// * key 只由数据源（BLF 路径/size/mtime + DBC 内容）决定，与本次 `selected` 无关；
 /// * `selected` 需要的段全部已存在 → 立即命中（不读 BLF）；
 /// * 只缺一部分 → **立即返回**，缺失段由调用方转后台预取；
-/// * 当前 key 目录完全不存在（首次构建）→ 同步扫描、估算预算并建本次需要的段。
+/// * 当前 key 目录完全不存在（首次构建）→ 单遍流式并行解压落盘并实时校验预算。
 pub fn open_cache(
     options: &CacheOptions<'_>,
     messages: &[&MessagePlan],
     progress: &dyn Fn(Progress),
+) -> Result<CacheOpen, CoreError> {
+    open_cache_with_hooks(options, messages, progress, &|_| {}, &|| false)
+}
+
+/// 与 [`open_cache`] 相同，额外支持字节进度回调 `on_bytes` 与即时取消钩子 `abort`。
+pub fn open_cache_with_hooks(
+    options: &CacheOptions<'_>,
+    messages: &[&MessagePlan],
+    progress: &dyn Fn(Progress),
+    on_bytes: &dyn Fn(u64),
+    abort: &dyn Fn() -> bool,
 ) -> Result<CacheOpen, CoreError> {
     validate_budget(options.budget_mb)?;
     std::fs::create_dir_all(options.cache_dir).map_err(|err| {
@@ -271,18 +285,8 @@ pub fn open_cache(
         // meta 存在但没有任何有效段（例如上次建段中断）：按首次构建处理。
     }
 
-    // 首次构建：扫描 → 估算 → 落盘本次 selected 需要的段。
-    let scan = scan_inputs(
-        options.blf_paths,
-        options.dbc_by_channel,
-        &required,
-        true,
-        progress,
-        &|| false,
-    )?;
-    let (need_bytes, strides) = estimate_bytes(messages, &scan);
-    if need_bytes > options.budget_mb.saturating_mul(MIB) {
-        return Err(budget_error(need_bytes, options.budget_mb));
+    if abort() {
+        return Err(CoreError::cancelled("已取消：用户在缓存构建阶段取消了任务"));
     }
 
     std::fs::create_dir_all(&dir).map_err(|err| {
@@ -292,24 +296,23 @@ pub fn open_cache(
         )
     })?;
 
-    let mut meta = build_segments(
+    // 首次构建：单遍流式并行解压 + 实时预算检查 + 落盘本次 selected 需要的段。
+    let mut meta = build_segments_single_pass(
         &dir,
         options.blf_paths,
         messages,
-        &scan,
-        &strides,
+        options.budget_mb,
         progress,
+        on_bytes,
         false,
         None,
-        &|| false,
+        abort,
     )?;
     meta.created_at = now_millis();
     meta.last_used_at = meta.created_at;
     meta.key = key.clone();
     meta.dbc_hash = dbc_fingerprint(options.dbc_by_channel);
     meta.message_set = required.iter().copied().collect();
-    meta.files = scan.files.clone();
-    meta.warnings.extend(scan.warnings.clone());
     meta.cache_bytes = 0;
     write_meta(&dir, &meta)?;
 
@@ -376,31 +379,13 @@ pub fn prefetch_cache(
         return Ok((meta, evicted));
     }
 
-    let required: BTreeSet<(u32, u32)> = missing
-        .iter()
-        .map(|message| (message.channel, message.frame_id))
-        .collect();
-    let scan = scan_inputs(
-        options.blf_paths,
-        options.dbc_by_channel,
-        &required,
-        true,
-        progress,
-        abort,
-    )?;
-    let (need_bytes, strides) = estimate_bytes(&missing, &scan);
-    // 估算闸门只看“本次新增需要”的字节；已存在的段不再计入。
-    if need_bytes > options.budget_mb.saturating_mul(MIB) {
-        return Err(budget_error(need_bytes, options.budget_mb));
-    }
-
-    let additions = build_segments(
+    let additions = build_segments_single_pass(
         &dir,
         options.blf_paths,
         &missing,
-        &scan,
-        &strides,
+        options.budget_mb,
         progress,
+        &|_| {},
         true,
         Some(&meta),
         abort,
@@ -414,20 +399,19 @@ pub fn prefetch_cache(
         .map(|message| (message.channel, message.frame_id))
         .collect();
     meta.warnings.extend(additions.warnings);
-    meta.warnings.extend(scan.warnings);
-    if scan.raw_min.is_finite() {
-        meta.t_min = meta.t_min.min(scan.raw_min);
-        meta.t_max = meta.t_max.max(scan.raw_max);
-        if scan.abs_min_micros.is_some() {
+    if additions.t_min.is_finite() && additions.t_max >= additions.t_min {
+        meta.t_min = meta.t_min.min(additions.t_min);
+        meta.t_max = meta.t_max.max(additions.t_max);
+        if additions.abs_min_micros.is_some() {
             meta.abs_min_micros = match meta.abs_min_micros {
-                Some(current) => scan.abs_min_micros.map(|value| current.min(value)),
-                None => scan.abs_min_micros,
+                Some(current) => additions.abs_min_micros.map(|value| current.min(value)),
+                None => additions.abs_min_micros,
             };
         }
-        if scan.abs_max_micros.is_some() {
+        if additions.abs_max_micros.is_some() {
             meta.abs_max_micros = match meta.abs_max_micros {
-                Some(current) => scan.abs_max_micros.map(|value| current.max(value)),
-                None => scan.abs_max_micros,
+                Some(current) => additions.abs_max_micros.map(|value| current.max(value)),
+                None => additions.abs_max_micros,
             };
         }
     }
@@ -687,179 +671,8 @@ fn hash_file_head_tail(path: &Path, size: u64, hasher: &mut Sha256) {
 }
 
 // ---------------------------------------------------------------------------
-// 扫描 / 预算估算
+// 单遍流式并行建缓存（替代原两遍串行 scan_inputs + build_segments）
 // ---------------------------------------------------------------------------
-
-struct ScanOutcome {
-    files: Vec<SourceFileMeta>,
-    counts: BTreeMap<(u32, u32), u64>,
-    first_is_fd: BTreeMap<(u32, u32), bool>,
-    any_is_fd: BTreeMap<(u32, u32), bool>,
-    raw_min: f64,
-    raw_max: f64,
-    abs_min_micros: Option<i64>,
-    abs_max_micros: Option<i64>,
-    frames_total: u64,
-    warnings: Vec<String>,
-}
-
-fn scan_inputs(
-    paths: &[PathBuf],
-    _dbc_by_channel: &BTreeMap<u32, PathBuf>,
-    required: &BTreeSet<(u32, u32)>,
-    report_progress: bool,
-    progress: &dyn Fn(Progress),
-    abort: &dyn Fn() -> bool,
-) -> Result<ScanOutcome, CoreError> {
-    let mut files = Vec::with_capacity(paths.len());
-    let mut counts: BTreeMap<(u32, u32), u64> = BTreeMap::new();
-    let mut first_is_fd: BTreeMap<(u32, u32), bool> = BTreeMap::new();
-    let mut any_is_fd: BTreeMap<(u32, u32), bool> = BTreeMap::new();
-    let mut raw_min = f64::INFINITY;
-    let mut raw_max = f64::NEG_INFINITY;
-    let mut abs_min_micros = None;
-    let mut abs_max_micros = None;
-    let mut warnings = Vec::new();
-    let mut frames_processed: u64 = 0;
-
-    for path in paths {
-        let (absolute, source) = source_identity(path)?;
-        files.push(source);
-        let label = file_label(path);
-        if report_progress {
-            progress(Progress {
-                phase: 1,
-                stage: "cache".to_string(),
-                done: 0,
-                total: 1,
-                file: Some(path.to_string_lossy().to_string()),
-                frames_done: frames_processed,
-                message: format!("正在估算缓存 {label}"),
-            });
-        }
-
-        let timing = read_file_timing(path);
-        let wall_micros = timing.wall.as_ref().and_then(|wall| wall.epoch_micros());
-        let mut reader = match BlfReader::open(path) {
-            Ok(reader) => reader,
-            Err(err) => {
-                warnings.push(format!(
-                    "{} 无法打开，已跳过缓存（{err}）",
-                    absolute.display()
-                ));
-                // 本文件的 done=1 由写盘阶段统一发出，避免同一文件在进度里被计两次。
-                if report_progress {
-                    progress(Progress {
-                        phase: 1,
-                        stage: "cache".to_string(),
-                        done: 0,
-                        total: 1,
-                        file: Some(path.to_string_lossy().to_string()),
-                        frames_done: frames_processed,
-                        message: format!("缓存估算失败 {label}"),
-                    });
-                }
-                continue;
-            }
-        };
-
-        let throttle = std::time::Duration::from_millis(50);
-        let mut last_emit = std::time::Instant::now();
-        let mut emitted_first = false;
-        for message in reader.by_ref() {
-            if message.is_error_frame || message.is_remote_frame || !message.timestamp.is_finite() {
-                continue;
-            }
-            let channel = message.channel as u32 + 1;
-            let frame_id =
-                message.arbitration_id.0 | if message.is_extended_id { 1 << 31 } else { 0 };
-            let key = (channel, frame_id);
-            if required.contains(&key) {
-                *counts.entry(key).or_insert(0) += 1;
-                first_is_fd.entry(key).or_insert(message.is_fd);
-                let any = any_is_fd.entry(key).or_insert(false);
-                *any |= message.is_fd;
-            }
-            let timestamp = message.timestamp;
-            if timestamp < raw_min {
-                raw_min = timestamp;
-                abs_min_micros = if timing.wall.is_some() {
-                    absolute_micros(&timing, timestamp, wall_micros)
-                } else {
-                    None
-                };
-            }
-            if timestamp > raw_max {
-                raw_max = timestamp;
-                abs_max_micros = if timing.wall.is_some() {
-                    absolute_micros(&timing, timestamp, wall_micros)
-                } else {
-                    None
-                };
-            }
-            frames_processed += 1;
-            if !emitted_first || (frames_processed & 0x0FFF) == 0 {
-                if !emitted_first || last_emit.elapsed() >= throttle {
-                    emitted_first = true;
-                    last_emit = std::time::Instant::now();
-                    if abort() {
-                        return Err(prefetch_aborted());
-                    }
-                    if report_progress {
-                        progress(Progress {
-                            phase: 1,
-                            stage: "cache".to_string(),
-                            done: 0,
-                            total: 1,
-                            file: Some(path.to_string_lossy().to_string()),
-                            frames_done: frames_processed,
-                            message: format!("正在估算缓存 {label}"),
-                        });
-                    }
-                }
-            }
-        }
-        if let Some(err) = reader.take_error() {
-            warnings.push(format!(
-                "{} 解析告警（缓存仍已写入已读帧）：{err}",
-                absolute.display()
-            ));
-        }
-        // 本文件的「完成」留到写盘阶段再发，避免同一文件被计两次。
-    }
-
-    Ok(ScanOutcome {
-        files,
-        counts,
-        first_is_fd,
-        any_is_fd,
-        raw_min,
-        raw_max,
-        abs_min_micros,
-        abs_max_micros,
-        frames_total: frames_processed,
-        warnings,
-    })
-}
-
-fn estimate_bytes(
-    messages: &[&MessagePlan],
-    scan: &ScanOutcome,
-) -> (u64, BTreeMap<(u32, u32), usize>) {
-    let mut need = 0u64;
-    let mut strides = BTreeMap::new();
-    for message in messages {
-        let key = (message.channel, message.frame_id);
-        let frames = scan.counts.get(&key).copied().unwrap_or(0);
-        // 首帧决定 stride；若后续出现 FD 帧，契约要求“按 FD 段截断写入”，
-        // 因此只要观测到任意 FD 帧就使用 73 字节段（混合帧的经典帧补零）。
-        let is_fd = scan.any_is_fd.get(&key).copied().unwrap_or(message.is_fd);
-        let stride = if is_fd { FD_STRIDE } else { CLASSIC_STRIDE };
-        strides.insert(key, stride);
-        need = need.saturating_add(frames.saturating_mul(stride as u64));
-    }
-    (need, strides)
-}
 
 fn budget_error(need_bytes: u64, budget_mb: u64) -> CoreError {
     let need_mb = need_bytes.div_ceil(MIB);
@@ -878,42 +691,155 @@ fn budget_error(need_bytes: u64, budget_mb: u64) -> CoreError {
 struct SegmentWriter {
     meta: CachedMessageMeta,
     path: PathBuf,
-    /// 延迟到首帧命中时再打开写句柄，彻底避免一次选中 >250 条报文在 macOS 上触发 EMFILE。
+    /// 延迟到首帧命中时再打开写句柄；同时由 LRU 池限制打开句柄数 ≤ MAX_OPEN_WRITERS。
     writer: Option<BufWriter<File>>,
+    created: bool,
+    last_use_seq: u64,
     last_timestamp: f64,
     unsorted: bool,
+    first_is_fd: Option<bool>,
     warned_mismatch: bool,
     /// `data.len() < dlc` 的帧数（按真实长度裁剪，**不得静默**）。
     short_payload_frames: u64,
 }
 
 impl SegmentWriter {
-    fn ensure_writer(&mut self) -> Result<&mut BufWriter<File>, CoreError> {
+    fn open_handle(&mut self) -> Result<&mut BufWriter<File>, CoreError> {
         if self.writer.is_none() {
-            let handle = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&self.path)
-                .map_err(|err| {
-                    CoreError::new(
-                        DISK_FULL,
-                        format!("创建帧缓存文件失败：{}（{err}）", self.path.display()),
-                    )
-                })?;
+            let mut opts = OpenOptions::new();
+            opts.create(true).write(true);
+            if self.created {
+                opts.append(true);
+            } else {
+                opts.truncate(true);
+            }
+            let handle = opts.open(&self.path).map_err(|err| {
+                CoreError::new(
+                    DISK_FULL,
+                    format!("创建帧缓存文件失败：{}（{err}）", self.path.display()),
+                )
+            })?;
+            self.created = true;
             self.writer = Some(BufWriter::with_capacity(64 * 1024, handle));
         }
         Ok(self.writer.as_mut().unwrap())
     }
+
+    fn close_handle(&mut self) -> Result<(), CoreError> {
+        if let Some(mut writer) = self.writer.take() {
+            writer.flush().map_err(|err| {
+                CoreError::new(
+                    DISK_FULL,
+                    format!("刷新帧缓存失败：{}（{err}）", self.path.display()),
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// 经典 CAN（17 字节）段运行中遇到 FD 帧时，原地升级为 73 字节段并补零保留已写记录。
+    fn upgrade_classic_to_fd(&mut self) -> Result<(), CoreError> {
+        self.close_handle()?;
+        if self.created && self.meta.frames > 0 {
+            let tmp_path = self.path.with_extension("bin.fd_upgrade.tmp");
+            let src = File::open(&self.path).map_err(|err| {
+                CoreError::blf_parse(format!("升级 FD 缓存段读取失败：{}（{err}）", self.path.display()))
+            })?;
+            let dst = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .map_err(|err| {
+                    CoreError::new(
+                        DISK_FULL,
+                        format!("升级 FD 缓存段创建临时文件失败：{}（{err}）", tmp_path.display()),
+                    )
+                })?;
+            let mut reader = BufReader::with_capacity(128 * 1024, src);
+            let mut writer = BufWriter::with_capacity(128 * 1024, dst);
+            let mut src_rec = [0u8; CLASSIC_STRIDE];
+            let mut dst_rec = [0u8; FD_STRIDE];
+            for _ in 0..self.meta.frames {
+                reader.read_exact(&mut src_rec).map_err(|err| {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    CoreError::blf_parse(format!("升级 FD 缓存段读记录失败：{err}"))
+                })?;
+                dst_rec.fill(0);
+                dst_rec[..CLASSIC_STRIDE].copy_from_slice(&src_rec);
+                writer.write_all(&dst_rec).map_err(|err| {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    CoreError::new(DISK_FULL, format!("升级 FD 缓存段写记录失败：{err}"))
+                })?;
+            }
+            writer.flush().map_err(|err| {
+                let _ = std::fs::remove_file(&tmp_path);
+                CoreError::new(DISK_FULL, format!("升级 FD 缓存段刷新失败：{err}"))
+            })?;
+            drop(writer);
+            drop(reader);
+            std::fs::rename(&tmp_path, &self.path).map_err(|err| {
+                let _ = std::fs::remove_file(&tmp_path);
+                CoreError::new(DISK_FULL, format!("升级 FD 缓存段替换失败：{err}"))
+            })?;
+        }
+        self.meta.stride = FD_STRIDE as u32;
+        self.meta.is_fd = true;
+        Ok(())
+    }
 }
 
-fn build_segments(
+fn ensure_writer_with_limit<'a>(
+    writers: &'a mut std::collections::HashMap<(u32, u32), SegmentWriter>,
+    key: (u32, u32),
+    open_count: &mut usize,
+    use_seq: &mut u64,
+) -> Result<&'a mut SegmentWriter, CoreError> {
+    let already_open = writers
+        .get(&key)
+        .map(|s| s.writer.is_some())
+        .unwrap_or(false);
+    if !already_open && *open_count >= MAX_OPEN_WRITERS {
+        let victim = writers
+            .iter()
+            .filter(|(k, s)| **k != key && s.writer.is_some())
+            .min_by_key(|(_, s)| s.last_use_seq)
+            .map(|(k, _)| *k);
+        if let Some(victim_key) = victim {
+            if let Some(seg) = writers.get_mut(&victim_key) {
+                seg.close_handle()?;
+                *open_count = open_count.saturating_sub(1);
+            }
+        }
+    }
+    *use_seq = use_seq.saturating_add(1);
+    let seq = *use_seq;
+    let seg = writers.get_mut(&key).unwrap();
+    let was_none = seg.writer.is_none();
+    seg.open_handle()?;
+    if was_none {
+        *open_count = open_count.saturating_add(1);
+    }
+    seg.last_use_seq = seq;
+    Ok(seg)
+}
+
+fn cleanup_partial_segments(writers: &mut std::collections::HashMap<(u32, u32), SegmentWriter>) {
+    for (_, seg) in writers.iter_mut() {
+        let _ = seg.writer.take();
+        if seg.created {
+            let _ = std::fs::remove_file(&seg.path);
+        }
+    }
+}
+
+fn build_segments_single_pass(
     dir: &Path,
     paths: &[PathBuf],
     messages: &[&MessagePlan],
-    scan: &ScanOutcome,
-    strides: &BTreeMap<(u32, u32), usize>,
+    budget_mb: u64,
     progress: &dyn Fn(Progress),
+    on_bytes: &dyn Fn(u64),
     append: bool,
     existing: Option<&CacheMeta>,
     abort: &dyn Fn() -> bool,
@@ -921,22 +847,10 @@ fn build_segments(
     let mut writers: std::collections::HashMap<(u32, u32), SegmentWriter> =
         std::collections::HashMap::with_capacity(messages.len());
     let mut warnings: Vec<String> = Vec::new();
+    let mut files: Vec<SourceFileMeta> = Vec::with_capacity(paths.len());
 
     for message in messages {
         let key = (message.channel, message.frame_id);
-        let stride = strides.get(&key).copied().unwrap_or(if message.is_fd {
-            FD_STRIDE
-        } else {
-            CLASSIC_STRIDE
-        });
-        let file = format!("ch{}_id{}.bin", message.channel, message.frame_id);
-        let path = dir.join(&file);
-        if scan.first_is_fd.get(&key).copied() == Some(false) && stride == FD_STRIDE {
-            warnings.push(format!(
-                "报文 Ch{}/{} 首帧为经典 CAN、后续出现 FD 帧；已按 FD 段（73 字节）截断写入",
-                message.channel, message.name
-            ));
-        }
         let already = append
             && existing
                 .map(|meta| meta.has_message(message.channel, message.frame_id))
@@ -944,6 +858,13 @@ fn build_segments(
         if already {
             continue;
         }
+        let stride = if message.is_fd {
+            FD_STRIDE
+        } else {
+            CLASSIC_STRIDE
+        };
+        let file = format!("ch{}_id{}.bin", message.channel, message.frame_id);
+        let path = dir.join(&file);
         writers.insert(
             key,
             SegmentWriter {
@@ -958,17 +879,43 @@ fn build_segments(
                 },
                 path,
                 writer: None,
+                created: false,
+                last_use_seq: 0,
                 last_timestamp: f64::NEG_INFINITY,
                 unsorted: false,
+                first_is_fd: None,
                 warned_mismatch: false,
                 short_payload_frames: 0,
             },
         );
     }
 
-    // 继承扫描阶段的帧计数，保证 frames_done 在整个建缓存过程中单调递增。
-    let mut frames_processed: u64 = scan.frames_total;
+    let budget_limit = budget_mb.saturating_mul(MIB);
+    let mut budget_used: u64 = 0;
+    let mut open_count: usize = 0;
+    let mut use_seq: u64 = 0;
+    let mut raw_min = f64::INFINITY;
+    let mut raw_max = f64::NEG_INFINITY;
+    let mut abs_min_micros: Option<i64> = None;
+    let mut abs_max_micros: Option<i64> = None;
+    let mut frames_processed: u64 = 0;
+
+    let cancel_err = || {
+        if append {
+            prefetch_aborted()
+        } else {
+            CoreError::cancelled("已取消：用户在缓存构建阶段取消了任务")
+        }
+    };
+
     for path in paths {
+        if abort() {
+            cleanup_partial_segments(&mut writers);
+            return Err(cancel_err());
+        }
+        let (absolute, source) = source_identity(path)?;
+        let file_size = source.size;
+        files.push(source);
         let label = file_label(path);
         progress(Progress {
             phase: 1,
@@ -977,13 +924,169 @@ fn build_segments(
             total: 1,
             file: Some(path.to_string_lossy().to_string()),
             frames_done: frames_processed,
-            message: format!("正在写入缓存 {label}"),
+            message: format!("正在构建缓存 {label}"),
         });
 
-        let mut reader = match BlfReader::open(path) {
-            Ok(reader) => reader,
-            Err(err) => {
-                warnings.push(format!("{} 无法打开，已跳过缓存（{err}）", path.display()));
+        let timing = read_file_timing(path);
+        let wall_micros = timing.wall.as_ref().and_then(|wall| wall.epoch_micros());
+
+        let throttle = std::time::Duration::from_millis(50);
+        let mut last_emit = std::time::Instant::now();
+        let mut emitted_first = false;
+        let reported_bytes = AtomicU64::new(0);
+        let track_bytes = |delta: u64| {
+            reported_bytes.fetch_add(delta, Ordering::Relaxed);
+            on_bytes(delta);
+        };
+
+        let stream_res = fast_blf::stream_blf_frames::<CoreError>(
+            path,
+            true,
+            &track_bytes,
+            abort,
+            |msg| {
+                // 统一跳过错误帧、远程帧与非有限时间戳（防止 NaN 破坏有序段二分）。
+                if msg.is_error_frame || msg.is_remote_frame || !msg.timestamp.is_finite() {
+                    return Ok(());
+                }
+                let timestamp = msg.timestamp;
+                if timestamp < raw_min {
+                    raw_min = timestamp;
+                    abs_min_micros = if timing.wall.is_some() {
+                        absolute_micros(&timing, timestamp, wall_micros)
+                    } else {
+                        None
+                    };
+                }
+                if timestamp > raw_max {
+                    raw_max = timestamp;
+                    abs_max_micros = if timing.wall.is_some() {
+                        absolute_micros(&timing, timestamp, wall_micros)
+                    } else {
+                        None
+                    };
+                }
+
+                let channel = msg.channel as u32 + 1;
+                let frame_id = msg.arbitration_id | if msg.is_extended_id { 1 << 31 } else { 0 };
+                let key = (channel, frame_id);
+                frames_processed += 1;
+
+                if writers.contains_key(&key) {
+                    // 检查是否需要从经典 CAN (17B) 升级到 FD (73B)
+                    let needs_upgrade = {
+                        let seg = writers.get_mut(&key).unwrap();
+                        if seg.first_is_fd.is_none() {
+                            seg.first_is_fd = Some(msg.is_fd);
+                        }
+                        seg.meta.stride == CLASSIC_STRIDE as u32
+                            && (msg.is_fd || msg.data.len() > PAYLOAD_CLASSIC)
+                    };
+                    if needs_upgrade {
+                        let extra_bytes = {
+                            let seg = writers.get(&key).unwrap();
+                            seg.meta
+                                .frames
+                                .saturating_mul((FD_STRIDE - CLASSIC_STRIDE) as u64)
+                        };
+                        let projected = budget_used.saturating_add(extra_bytes);
+                        if projected > budget_limit {
+                            return Err(budget_error(projected, budget_mb));
+                        }
+                        let seg = writers.get_mut(&key).unwrap();
+                        let was_open = seg.writer.is_some();
+                        seg.upgrade_classic_to_fd()?;
+                        if was_open {
+                            open_count = open_count.saturating_sub(1);
+                        }
+                        budget_used = projected;
+                        if seg.first_is_fd == Some(false) && !seg.warned_mismatch {
+                            seg.warned_mismatch = true;
+                            warnings.push(format!(
+                                "报文 Ch{channel}/{} 首帧为经典 CAN、后续出现 FD 帧；已按 FD 段（73 字节）截断写入",
+                                seg.meta.message
+                            ));
+                        }
+                    }
+
+                    let stride_u64 = writers.get(&key).unwrap().meta.stride as u64;
+                    let next_used = budget_used.saturating_add(stride_u64);
+                    if next_used > budget_limit {
+                        return Err(budget_error(next_used, budget_mb));
+                    }
+
+                    let seg = ensure_writer_with_limit(
+                        &mut writers,
+                        key,
+                        &mut open_count,
+                        &mut use_seq,
+                    )?;
+                    let fd_segment = seg.meta.stride == FD_STRIDE as u32;
+                    if msg.is_fd != fd_segment && !seg.warned_mismatch {
+                        seg.warned_mismatch = true;
+                        warnings.push(format!(
+                            "报文 Ch{channel}/{} 首帧与后续帧的 FD 标志不一致；按 {} 字节 stride 截断写入",
+                            seg.meta.message, seg.meta.stride
+                        ));
+                    }
+                    if timestamp < seg.last_timestamp {
+                        seg.unsorted = true;
+                    }
+                    seg.last_timestamp = timestamp;
+                    let writer = seg.writer.as_mut().unwrap();
+                    let short_payload =
+                        write_record(writer, timestamp, msg.dlc, msg.data, fd_segment)?;
+                    if short_payload {
+                        seg.short_payload_frames = seg.short_payload_frames.saturating_add(1);
+                    }
+                    seg.meta.frames = seg.meta.frames.saturating_add(1);
+                    budget_used = next_used;
+                }
+
+                if !emitted_first || (frames_processed & 0x0FFF) == 0 {
+                    if !emitted_first || last_emit.elapsed() >= throttle {
+                        emitted_first = true;
+                        last_emit = std::time::Instant::now();
+                        if abort() {
+                            return Err(cancel_err());
+                        }
+                        progress(Progress {
+                            phase: 1,
+                            stage: "cache".to_string(),
+                            done: 0,
+                            total: 1,
+                            file: Some(path.to_string_lossy().to_string()),
+                            frames_done: frames_processed,
+                            message: format!("正在构建缓存 {label}"),
+                        });
+                    }
+                }
+                Ok(())
+            },
+        );
+
+        match stream_res {
+            Ok(summary) => {
+                if summary.aborted {
+                    cleanup_partial_segments(&mut writers);
+                    return Err(cancel_err());
+                }
+                if let Some(err) = summary.parse_error {
+                    warnings.push(format!(
+                        "{} 解析告警（缓存已写入已读帧）：{err}",
+                        absolute.display()
+                    ));
+                }
+            }
+            Err(Ok(open_err)) => {
+                warnings.push(format!(
+                    "{} 无法打开，已跳过缓存（{open_err}）",
+                    absolute.display()
+                ));
+                let reported = reported_bytes.load(Ordering::Relaxed);
+                if file_size > reported {
+                    on_bytes(file_size - reported);
+                }
                 progress(Progress {
                     phase: 1,
                     stage: "cache".to_string(),
@@ -995,76 +1098,15 @@ fn build_segments(
                 });
                 continue;
             }
-        };
-
-        let throttle = std::time::Duration::from_millis(50);
-        let mut last_emit = std::time::Instant::now();
-        let mut emitted_first = false;
-        for message in reader.by_ref() {
-            // 统一跳过错误帧、远程帧与非有限时间戳（防止 NaN 破坏有序段二分）。
-            if message.is_error_frame || message.is_remote_frame || !message.timestamp.is_finite() {
-                continue;
-            }
-            let channel = message.channel as u32 + 1;
-            let frame_id =
-                message.arbitration_id.0 | if message.is_extended_id { 1 << 31 } else { 0 };
-            let key = (channel, frame_id);
-            frames_processed += 1;
-
-            if let Some(segment) = writers.get_mut(&key) {
-                let fd_segment = segment.meta.stride == FD_STRIDE as u32;
-                if message.is_fd != fd_segment && !segment.warned_mismatch {
-                    segment.warned_mismatch = true;
-                    warnings.push(format!(
-                        "报文 Ch{channel}/{} 首帧与后续帧的 FD 标志不一致；按 {} 字节 stride 截断写入",
-                        segment.meta.message,
-                        segment.meta.stride
-                    ));
-                }
-                if message.timestamp < segment.last_timestamp {
-                    segment.unsorted = true;
-                }
-                segment.last_timestamp = message.timestamp;
-                let writer = segment.ensure_writer()?;
-                let short_payload = write_record(
-                    writer,
-                    message.timestamp,
-                    message.dlc,
-                    message.data.as_slice(),
-                    fd_segment,
-                )?;
-                if short_payload {
-                    segment.short_payload_frames =
-                        segment.short_payload_frames.saturating_add(1);
-                }
-                segment.meta.frames = segment.meta.frames.saturating_add(1);
-            }
-
-            if !emitted_first || (frames_processed & 0x0FFF) == 0 {
-                if !emitted_first || last_emit.elapsed() >= throttle {
-                    emitted_first = true;
-                    last_emit = std::time::Instant::now();
-                    if abort() {
-                        return Err(prefetch_aborted());
-                    }
-                    progress(Progress {
-                        phase: 1,
-                        stage: "cache".to_string(),
-                        done: 0,
-                        total: 1,
-                        file: Some(path.to_string_lossy().to_string()),
-                        frames_done: frames_processed,
-                        message: format!("正在写入缓存 {label}"),
-                    });
-                }
+            Err(Err(err)) => {
+                cleanup_partial_segments(&mut writers);
+                return Err(err);
             }
         }
-        if let Some(err) = reader.take_error() {
-            warnings.push(format!(
-                "{} 解析告警（缓存已写入已读帧）：{}",
-                path.display(),
-                crate::decoder::format_blf_parse_error(err)
-            ));
+
+        let reported = reported_bytes.load(Ordering::Relaxed);
+        if file_size > reported {
+            on_bytes(file_size - reported);
         }
         progress(Progress {
             phase: 1,
@@ -1077,20 +1119,17 @@ fn build_segments(
         });
     }
 
+    let unsorted_total = writers.values().filter(|s| s.unsorted).count() as u64;
+    let mut sorted_done = 0u64;
     let mut metas = Vec::with_capacity(writers.len());
     for (_, mut segment) in writers {
-        if let Some(mut writer) = segment.writer.take() {
-            writer.flush().map_err(|err| {
-                CoreError::new(
-                    DISK_FULL,
-                    format!(
-                        "刷新帧缓存失败：{}（{err}）",
-                        segment.path.display()
-                    ),
-                )
-            })?;
-            drop(writer);
-        } else {
+        if abort() {
+            let _ = segment.close_handle();
+            return Err(cancel_err());
+        }
+        if segment.writer.is_some() {
+            segment.close_handle()?;
+        } else if !segment.created {
             // 0 帧报文：补一个 0 字节文件以满足 `segment_is_valid` 校验（frames * stride == 0）。
             let _ = OpenOptions::new()
                 .create(true)
@@ -1099,11 +1138,27 @@ fn build_segments(
                 .open(&segment.path);
         }
         if segment.unsorted {
+            progress(Progress {
+                phase: 2,
+                stage: "sort".to_string(),
+                done: sorted_done,
+                total: unsorted_total.max(1),
+                file: Some(segment.meta.file.clone()),
+                frames_done: frames_processed,
+                message: format!(
+                    "正在排序缓存段 ({}/{}) Ch{}/{}",
+                    sorted_done + 1,
+                    unsorted_total,
+                    segment.meta.channel,
+                    segment.meta.message
+                ),
+            });
             let _chunks = sort_segment(
                 &segment.path,
                 segment.meta.stride as usize,
                 segment.meta.frames,
             )?;
+            sorted_done += 1;
         }
         if segment.short_payload_frames > 0 {
             warnings.push(short_payload_warning(
@@ -1124,19 +1179,11 @@ fn build_segments(
         created_at: now_millis(),
         last_used_at: now_millis(),
         cache_bytes: 0,
-        t_min: if scan.raw_min.is_finite() {
-            scan.raw_min
-        } else {
-            0.0
-        },
-        t_max: if scan.raw_max.is_finite() {
-            scan.raw_max
-        } else {
-            0.0
-        },
-        abs_min_micros: scan.abs_min_micros,
-        abs_max_micros: scan.abs_max_micros,
-        files: scan.files.clone(),
+        t_min: if raw_min.is_finite() { raw_min } else { 0.0 },
+        t_max: if raw_max.is_finite() { raw_max } else { 0.0 },
+        abs_min_micros,
+        abs_max_micros,
+        files,
         messages: metas,
         warnings,
     })
@@ -1833,6 +1880,54 @@ pub fn read_record_at_file(
         payload,
         data_len,
     })
+}
+
+/// 批量一次 `read_at` 读取连续 `count` 条原始记录（用于 `view` 边界帧兜底，大幅减少 `pread`）。
+pub fn read_records_range_file(
+    file: &File,
+    message: &CachedMessageMeta,
+    start: u64,
+    count: usize,
+    path: &Path,
+) -> Result<Vec<CachedRecord>, CoreError> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if start.saturating_add(count as u64) > message.frames {
+        return Err(CoreError::blf_parse(format!(
+            "帧缓存区间越界：{}..{} > {}",
+            start,
+            start.saturating_add(count as u64),
+            message.frames
+        )));
+    }
+    let stride = message.stride as usize;
+    let byte_len = count.saturating_mul(stride);
+    let mut buf = vec![0u8; byte_len];
+    read_at_exact(file, &mut buf, start.saturating_mul(stride as u64)).map_err(|err| {
+        CoreError::blf_parse(format!("批量读取帧缓存失败：{}（{err}）", path.display()))
+    })?;
+    let data_len = if stride == FD_STRIDE {
+        PAYLOAD_FD
+    } else {
+        PAYLOAD_CLASSIC
+    };
+    let mut out = Vec::with_capacity(count);
+    for idx in 0..count {
+        let off = idx * stride;
+        let rec = &buf[off..off + stride];
+        let ts_bytes: [u8; 8] = rec[0..8].try_into().unwrap();
+        let dlc = rec[8];
+        let mut payload = [0u8; PAYLOAD_FD];
+        payload[..data_len].copy_from_slice(&rec[9..9 + data_len]);
+        out.push(CachedRecord {
+            timestamp: f64::from_le_bytes(ts_bytes),
+            dlc,
+            payload,
+            data_len,
+        });
+    }
+    Ok(out)
 }
 
 /// 读取缓存段第 `index` 条记录的时间戳（二分专用，只读 8 字节）。

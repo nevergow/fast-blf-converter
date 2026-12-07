@@ -22,6 +22,7 @@ mod dbc_norm;
 mod decoder;
 mod error;
 mod exporter;
+mod fast_blf;
 pub mod frame_cache;
 pub mod plot_session;
 mod series;
@@ -179,11 +180,24 @@ pub struct ProgressThrottle {
     max_dispatched_p1: AtomicU64,
     /// 文件总数（phase 1）。
     files_total: u64,
+    /// 已读取的磁盘总字节数（用于单大文件 / 多大文件平滑百分比进度）。
+    bytes_done: AtomicU64,
+    /// 输入 BLF 文件总字节数（0 表示不携带字节维度）。
+    bytes_total: u64,
 }
 
 impl ProgressThrottle {
     /// 新建节流器；`files_total` 为本次任务的文件总数（phase 1 的 `total`）。
     pub fn new(callback: Option<Py<PyAny>>, files_total: u64) -> Self {
+        Self::with_total_bytes(callback, files_total, 0)
+    }
+
+    /// 新建支持字节级进度的节流器。
+    pub fn with_total_bytes(
+        callback: Option<Py<PyAny>>,
+        files_total: u64,
+        bytes_total: u64,
+    ) -> Self {
         Self {
             callback,
             last_emit: Mutex::new(None),
@@ -193,6 +207,15 @@ impl ProgressThrottle {
             files_done: AtomicU64::new(0),
             max_dispatched_p1: AtomicU64::new(0),
             files_total,
+            bytes_done: AtomicU64::new(0),
+            bytes_total,
+        }
+    }
+
+    /// 累加已读取的磁盘字节增量。
+    pub fn add_bytes(&self, delta: u64) {
+        if delta > 0 {
+            self.bytes_done.fetch_add(delta, Ordering::Relaxed);
         }
     }
 
@@ -296,6 +319,13 @@ impl ProgressThrottle {
         } else {
             payload.done
         };
+        let bytes_done_val = if self.bytes_total > 0 {
+            self.bytes_done
+                .load(Ordering::Relaxed)
+                .min(self.bytes_total)
+        } else {
+            0
+        };
         let called = Python::attach(|py| -> PyResult<()> {
             let event = PyDict::new(py);
             event.set_item("phase", payload.phase)?;
@@ -305,6 +335,10 @@ impl ProgressThrottle {
             event.set_item("file", payload.file.as_deref())?;
             event.set_item("frames_done", payload.frames_done)?;
             event.set_item("message", &payload.message)?;
+            if self.bytes_total > 0 {
+                event.set_item("bytes_done", bytes_done_val)?;
+                event.set_item("bytes_total", self.bytes_total)?;
+            }
             callback.call1(py, (event,))?;
             Ok(())
         });
@@ -359,28 +393,49 @@ pub fn scan<'py>(
         dbc_map.insert(*channel, PathBuf::from(path));
     }
 
-    // 宽松构建：某个通道 DBC 解析失败不影响其它通道（scan 要能把错误显示给 GUI）。
-    // 空 Selection ⇒ 计划收录全部 DBC 报文；scan 阶段不做过滤。
-    // scan 的返回契约（§1）没有 warnings 字段：解析失败时规范化 notes 已并入对应通道的
-    // `dbc_error` 错误消息；解析成功但被规范化过时，经 Step 11 新增的 `dbc_note` 展示给 GUI。
-    let (plan, dbc_errors, dbc_notes) = DecodePlan::build_lenient(&dbc_map, &Selection::default());
-
-    // 重活全程 detach：释放 GIL 后用 rayon 并行扫描文件。
     let paths: Vec<PathBuf> = blf_paths.iter().map(PathBuf::from).collect();
+    let total_bytes: u64 = paths
+        .iter()
+        .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+        .sum();
     // 热路径回调统一走节流器：允许来自 rayon 工作线程，GIL 天然串行化。
-    let throttle = Arc::new(ProgressThrottle::new(progress_cb, paths.len() as u64));
+    let throttle = Arc::new(ProgressThrottle::with_total_bytes(
+        progress_cb,
+        paths.len() as u64,
+        total_bytes,
+    ));
     let cancel_flag = throttle.cancel_flag();
-    let scans: Vec<FileScan> = py.detach(|| {
-        paths
+    let parallel_containers = paths.len() < rayon::current_num_threads().max(2);
+    // DBC 解析与 BLF 扫描全程 detach，绝不持有 GIL 阻塞 Qt 主线程或并行 DBC 解析线程。
+    let (plan, dbc_errors, dbc_notes, scans): (
+        DecodePlan,
+        BTreeMap<u32, CoreError>,
+        BTreeMap<u32, Vec<String>>,
+        Vec<FileScan>,
+    ) = py.detach(|| {
+        let (plan, dbc_errors, dbc_notes) =
+            DecodePlan::build_lenient(&dbc_map, &Selection::default());
+        let scans: Vec<FileScan> = paths
             .par_iter()
             .map(|path| {
                 let throttle = Arc::clone(&throttle);
+                let throttle_bytes = Arc::clone(&throttle);
                 let cancel_flag = Arc::clone(&cancel_flag);
                 let emit = move |payload: Progress| {
                     throttle.emit_decode(payload);
                 };
+                let on_bytes = move |delta: u64| {
+                    throttle_bytes.add_bytes(delta);
+                };
                 match catch_unwind(AssertUnwindSafe(|| {
-                    decoder::scan_file_cancellable(path, &plan, &cancel_flag, &emit)
+                    decoder::scan_file_cancellable_with_bytes(
+                        path,
+                        &plan,
+                        &cancel_flag,
+                        &emit,
+                        &on_bytes,
+                        parallel_containers,
+                    )
                 })) {
                     Ok(res) => res,
                     Err(payload) => FileScan {
@@ -398,7 +453,8 @@ pub fn scan<'py>(
                     },
                 }
             })
-            .collect()
+            .collect();
+        (plan, dbc_errors, dbc_notes, scans)
     });
     if cancel_flag.load(Ordering::Relaxed) {
         return Err(CoreError::cancelled("已取消：用户在扫描阶段取消了任务").into());
@@ -560,6 +616,95 @@ pub fn scan<'py>(
     }
     out.set_item("channels", channels_dict)?;
 
+    Ok(out)
+}
+
+/// 仅解析 DBC（不读任何 BLF、不占用 Rayon 全局池、全程释放 GIL）。
+///
+/// 返回结构为 `{"channels": {...}}`，与 `scan([], dbc_by_channel)` 的 `channels` 字段完全一致，
+/// 供 GUI 在 BLF 扫描进行中也能真正并发解析全部或单个通道的 DBC。
+#[pyfunction]
+pub fn parse_dbc<'py>(
+    py: Python<'py>,
+    dbc_by_channel: HashMap<u32, String>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let mut dbc_map: BTreeMap<u32, PathBuf> = BTreeMap::new();
+    for (channel, path) in &dbc_by_channel {
+        dbc_map.insert(*channel, PathBuf::from(path));
+    }
+    let (plan, dbc_errors, dbc_notes) = py.detach(|| {
+        DecodePlan::build_lenient(&dbc_map, &Selection::default())
+    });
+
+    let out = PyDict::new(py);
+    let channels_dict = PyDict::new(py);
+    for (&channel, path) in &dbc_map {
+        let channel_dict = PyDict::new(py);
+        channel_dict.set_item("dbc", path.to_string_lossy().to_string())?;
+        match dbc_errors.get(&channel) {
+            Some(err) => channel_dict.set_item("dbc_error", err.to_string())?,
+            None => channel_dict.set_item("dbc_error", py.None())?,
+        }
+        let dbc_note: Option<String> = if dbc_errors.contains_key(&channel) {
+            None
+        } else {
+            dbc_notes
+                .get(&channel)
+                .filter(|notes| !notes.is_empty())
+                .map(|notes| notes.join("；"))
+        };
+        match dbc_note {
+            Some(note) => channel_dict.set_item("dbc_note", note)?,
+            None => channel_dict.set_item("dbc_note", py.None())?,
+        }
+
+        let messages_list = PyList::empty(py);
+        if !dbc_errors.contains_key(&channel) {
+            let mut plan_messages: Vec<&MessagePlan> = plan
+                .messages()
+                .filter(|message| message.channel == channel)
+                .collect();
+            plan_messages.sort_by_key(|message| message.frame_id);
+            for message in plan_messages {
+                let message_dict = PyDict::new(py);
+                let is_extended = (message.frame_id & (1 << 31)) != 0;
+                let masked_id = message.frame_id & 0x1FFF_FFFF;
+                message_dict.set_item("id", message.frame_id)?;
+                message_dict.set_item("id_hex", format!("0x{:X}", masked_id))?;
+                message_dict.set_item("is_extended", is_extended)?;
+                message_dict.set_item("name", &message.name)?;
+                message_dict.set_item("cycle_ms", py.None())?;
+                message_dict.set_item("frame_count", 0u64)?;
+                message_dict.set_item("is_fd", message.is_fd)?;
+
+                let signals_list = PyList::empty(py);
+                for signal in &message.signals {
+                    let signal_dict = PyDict::new(py);
+                    signal_dict.set_item("name", &signal.name)?;
+                    signal_dict.set_item("unit", &signal.unit)?;
+                    signal_dict.set_item("bit_len", signal.bit_len)?;
+                    signal_dict.set_item("is_signed", signal.is_signed)?;
+                    signal_dict.set_item(
+                        "byte_order",
+                        match signal.order {
+                            ByteOrder::Intel => "intel",
+                            ByteOrder::Motorola => "motorola",
+                        },
+                    )?;
+                    signal_dict.set_item("factor", signal.factor)?;
+                    signal_dict.set_item("offset", signal.offset)?;
+                    set_optional_number(py, &signal_dict, "min", signal.min)?;
+                    set_optional_number(py, &signal_dict, "max", signal.max)?;
+                    signals_list.append(signal_dict)?;
+                }
+                message_dict.set_item("signals", signals_list)?;
+                messages_list.append(message_dict)?;
+            }
+        }
+        channel_dict.set_item("messages", messages_list)?;
+        channels_dict.set_item(channel.to_string(), channel_dict)?;
+    }
+    out.set_item("channels", channels_dict)?;
     Ok(out)
 }
 
@@ -826,9 +971,9 @@ pub fn convert<'py>(
         None
     };
 
-    // §5.9：单通道 DBC 失败不得拖垮整体。宽松构建后，失败通道在 plan 里为空，
-    // 原因按通道回传（`dbc_errors` + `warnings`）；只有"所选内容全部落空"才 EMPTY_RESULT。
-    let (plan, dbc_errors, dbc_notes) = DecodePlan::build_lenient(&dbc_map, &selection);
+    // §5.9：单通道 DBC 失败不得拖垮整体。在 detach 中解析 DBC，避免阻塞 GIL。
+    let (plan, dbc_errors, dbc_notes) =
+        py.detach(|| DecodePlan::build_lenient(&dbc_map, &selection));
     let dbc_error_reasons: BTreeMap<u32, String> = dbc_errors
         .iter()
         .map(|(&channel, err)| (channel, err.message.clone()))
@@ -877,7 +1022,8 @@ pub fn convert<'py>(
         / parallel_files;
 
     // 每文件的头部墙钟：`absolute` 需要它原样格式化；失败文件也照读（wall=None）。
-    let file_timings: Vec<FileTiming> = paths.iter().map(|path| read_file_timing(path)).collect();
+    let file_timings: Vec<FileTiming> =
+        py.detach(|| paths.iter().map(|path| read_file_timing(path)).collect());
     if time_format == TimeFormat::Absolute {
         if let Some(missing) = file_timings.iter().find(|timing| timing.wall.is_none()) {
             return Err(CoreError::new(
@@ -1257,7 +1403,16 @@ pub fn open_plot_session(
         },
     };
     let paths: Vec<PathBuf> = blf_paths.iter().map(PathBuf::from).collect();
-    let throttle = Arc::new(ProgressThrottle::new(progress_cb, paths.len() as u64));
+    let total_bytes: u64 = paths
+        .iter()
+        .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+        .sum();
+    let throttle = Arc::new(ProgressThrottle::with_total_bytes(
+        progress_cb,
+        paths.len() as u64,
+        total_bytes,
+    ));
+    let cancel_flag = throttle.cancel_flag();
     let session_config = plot_session::SessionConfig {
         blf_paths: paths,
         dbc_by_channel: dbc_map,
@@ -1267,11 +1422,22 @@ pub fn open_plot_session(
         cache_budget_mb,
     };
     let session = py.detach(move || {
+        let throttle_emit = Arc::clone(&throttle);
+        let throttle_bytes = Arc::clone(&throttle);
+        let abort_flag = Arc::clone(&cancel_flag);
         let emit = move |payload: Progress| {
-            throttle.emit_decode(payload);
+            if payload.phase == 1 {
+                throttle_emit.emit_decode(payload);
+            } else {
+                throttle_emit.emit(payload);
+            }
         };
+        let on_bytes = move |delta: u64| {
+            throttle_bytes.add_bytes(delta);
+        };
+        let abort = move || abort_flag.load(Ordering::Relaxed);
         match catch_unwind(AssertUnwindSafe(|| {
-            plot_session::open_session(session_config, &emit)
+            plot_session::open_session_cancellable(session_config, &emit, &on_bytes, &abort)
         })) {
             Ok(res) => res,
             Err(payload) => Err(CoreError::export_internal(format!(
@@ -1289,6 +1455,7 @@ fn fast_blf_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     configure_export_log(None);
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(scan, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_dbc, m)?)?;
     m.add_function(wrap_pyfunction!(convert, m)?)?;
     m.add_function(wrap_pyfunction!(series_for_plot, m)?)?;
     m.add_function(wrap_pyfunction!(open_plot_session, m)?)?;

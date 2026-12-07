@@ -42,7 +42,8 @@ FILL_POLICIES = ("none", "hold", "linear")
 
 #: 缓存设置（Step 19 C1）：``<config_dir>/settings.json``。与预设分离，不参与预设扫描。
 SETTINGS_FILENAME = "settings.json"
-DEFAULT_CACHE_BUDGET_MB = 200
+# 缓存默认预算（2048 MiB = 2 GiB，兼容 4GB+ 多 BLF 选定信号预览，仍支持 32..8192 MiB 调节）
+DEFAULT_CACHE_BUDGET_MB = 2048
 CACHE_BUDGET_MIN_MB = 32
 CACHE_BUDGET_MAX_MB = 8192
 DEFAULT_SETTINGS = {"cache_budget_mb": DEFAULT_CACHE_BUDGET_MB, "cache_dir": None}

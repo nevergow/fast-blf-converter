@@ -904,6 +904,7 @@ class PlotCanvas(QWidget):
         self._ab_next_is_a: bool = True
         self._zoom_undo: list[tuple[list[float], dict[str, tuple[float, float]]]] = []
         self._zoom_redo: list[tuple[list[float], dict[str, tuple[float, float]]]] = []
+        self._last_wheel_undo_ts: float = 0.0
 
         self._geometry: dict[str, dict] = {}
         self._multi_axes_cache: tuple[int, list[dict], dict[str, int]] | None = None
@@ -1569,23 +1570,39 @@ class PlotCanvas(QWidget):
                     and not self._suppress_resize_refine):
                 self._schedule_refine(40)
 
+    def _push_wheel_undo(self) -> None:
+        """滚轮连续缩放按 400ms 合并为一条撤销记录，支持 Ctrl+Z 回退。"""
+        now = time.monotonic()
+        if now - self._last_wheel_undo_ts > 0.4:
+            self._push_undo()
+        self._last_wheel_undo_ts = now
+
     def _prune_view(self) -> None:
         full = max(1e-12, self._full[1] - self._full[0])
         # 允许超长日志（如 100h）仍能缩放到 0.1ms（不锁死在 full * 1e-6）
         min_span = min(1e-4, full * MIN_SPAN_RATIO)
+        # 允许 X 轴自由缩小查看超出原始时间跨度的视野（最多 50× 全跨度），双击 / FIT X 可一键归位。
+        max_span = full * 50.0
         span = self._view[1] - self._view[0]
         if span <= 0 or not math.isfinite(span):
             self._view = [self._full[0], self._full[1]]
             self._emit_viewport()
             return
-        span = min(max(span, min_span), full)
+        span = min(max(span, min_span), max_span)
         start = self._view[0]
-        if start < self._full[0]:
-            start = self._full[0]
-        if start + span > self._full[1]:
-            start = self._full[1] - span
-        if start < self._full[0]:
-            start = self._full[0]
+        if span <= full:
+            if start < self._full[0]:
+                start = self._full[0]
+            if start + span > self._full[1]:
+                start = self._full[1] - span
+            if start < self._full[0]:
+                start = self._full[0]
+        else:
+            # 缩小时保持数据段 [_full[0], _full[1]] 始终落在视口内，防止曲线被推到画布外。
+            if start > self._full[0]:
+                start = self._full[0]
+            if start + span < self._full[1]:
+                start = self._full[1] - span
         self._view = [start, start + span]
         self._emit_viewport()
 
@@ -1658,6 +1675,7 @@ class PlotCanvas(QWidget):
         span = self._view[1] - self._view[0]
         anchor = self._view[0] + fraction * span
         new_span = span * float(factor)
+        self._push_wheel_undo()
         self._view = [anchor - fraction * new_span, anchor + (1.0 - fraction) * new_span]
         self._prune_view()
         if fetch:
@@ -1804,7 +1822,11 @@ class PlotCanvas(QWidget):
         return lo, hi
 
     def _zoom_y_axis(self, keys: list[str], factor: float, fraction: float) -> None:
-        """只改 Y 覆盖 + 重算布局：不调 ``_request_view``（不取数）。"""
+        """只改 Y 覆盖 + 重算布局：不调 ``_request_view``（不取数）。
+
+        支持自由放大与缩小 Y 轴（不再被 ``full_span`` 封顶），以鼠标纵坐标为锚点缩放；
+        双击 Y 轴或点击 Fit Y / Fit All 可一键恢复自适应范围。
+        """
         keys = [key for key in keys if self._visible.get(key)]
         if not keys:
             return
@@ -1813,23 +1835,22 @@ class PlotCanvas(QWidget):
         full_hi = max(self._series_range(key)[1] for key in keys)
         full_span = full_hi - full_lo
         if not (math.isfinite(full_span) and full_span > 0):
-            return
+            full_span = 1.0
         ranges = [self._override_range(key) or self._series_range(key) for key in keys]
         lo = min(item[0] for item in ranges)
         hi = max(item[1] for item in ranges)
         span = hi - lo
         if not (math.isfinite(span) and span > 0):
             return
+        self._push_wheel_undo()
         anchor = lo + fraction * span
-        new_span = span * float(factor)
-        new_span = max(full_span * MIN_SPAN_RATIO, min(full_span, new_span))
+        min_span = max(full_span * MIN_SPAN_RATIO, 1e-9)
+        max_span = max(full_span * 1000.0, 1e9)
+        new_span = max(min_span, min(max_span, span * float(factor)))
         new_lo = anchor - fraction * new_span
-        # 贴边时整体回推，避免把数据推到画布外。
-        if new_lo < full_lo:
-            new_lo = full_lo
-        if new_lo + new_span > full_hi:
-            new_lo = full_hi - new_span
         new_hi = new_lo + new_span
+        if not (math.isfinite(new_lo) and math.isfinite(new_hi)) or new_hi <= new_lo:
+            return
         for key in keys:
             self._y_override[key] = (new_lo, new_hi)
         self._invalidate_layout()
@@ -2067,11 +2088,11 @@ class PlotCanvas(QWidget):
         return None
 
     def _time_axis_band(self) -> QRectF:
-        """X 轴带：车道模式时间轴在顶部，叠加模式在底部（约 24px）。"""
+        """X 轴带：车道模式时间轴吸顶于 ``_last_sticky_top``，叠加模式在底部（约 26px）。"""
         rect = self._time_rect()
         if self._mode == "lanes":
-            return QRectF(rect.left(), max(0.0, rect.top() - 24.0), rect.width(),
-                          min(24.0, rect.top()))
+            top = max(0.0, self._last_sticky_top)
+            return QRectF(rect.left(), top, rect.width(), max(24.0, float(PLOT_TOP)))
         return QRectF(rect.left(), rect.bottom(), rect.width(), 26.0)
 
     def _y_axis_bands(self) -> list[tuple[str, list[str], QRectF]]:
@@ -3098,8 +3119,15 @@ class PlotCanvas(QWidget):
 
     # ----------------------------------------------------------- 交互 ----
     def wheelEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.modifiers() & Qt.KeyboardModifier.AltModifier:
+            # Alt + 滚轮交给外层 PlotScrollArea 纵向滚动多车道。
+            event.ignore()
+            return
         delta = event.angleDelta()
         dx, dy = delta.x(), delta.y()
+        if dx == 0 and dy == 0:
+            pdelta = event.pixelDelta()
+            dx, dy = pdelta.x(), pdelta.y()
         if abs(dx) > abs(dy) and dx != 0:
             # 触控板双指横向滑动：平滑平移时间轴
             self.pan_pixels(dx * 0.65, fetch=True, coarse=True)
@@ -3117,7 +3145,9 @@ class PlotCanvas(QWidget):
         """A：X 轴带只缩 X；Y 轴带只缩该轴的 Y；其他区域保持整体缩放。"""
         if not delta:
             return
-        factor = 0.8 if delta > 0 else 1.25
+        # 标准鼠标滚轮一格 ±120 → 0.8 / 1.25；高精度触控板小步长按比例平滑缩放。
+        steps = max(0.15, min(2.0, abs(float(delta)) / 120.0))
+        factor = (0.8 ** steps) if delta > 0 else (1.25 ** steps)
         if self._time_axis_band().contains(position):
             self.zoom_at(factor, position.x(), fetch=True, coarse=True)
             return
@@ -4474,7 +4504,8 @@ class PlotScrollArea(QScrollArea):
                 return
             # 竖向滚动条可能把画布推上去：滚轮坐标是 viewport 坐标，必须换算。
             position = canvas.mapFrom(self.viewport(), event.position().toPoint())
-            canvas.wheel_at(QPointF(position), event.angleDelta().y())
+            dy = event.angleDelta().y() or event.pixelDelta().y()
+            canvas.wheel_at(QPointF(position), dy)
             event.accept()
             return
         super().wheelEvent(event)
@@ -7078,9 +7109,43 @@ class PreviewWorkspace(QWidget):
         self._update_minimap_visibility()
 
     def _on_canvas_view_refreshed(self) -> None:
-        if self.has_data() and self.canvas.is_full_view():
-            self.minimap.set_overview(self.canvas.overview_series(3))
-            self._overview_populated = True
+        if self.has_data():
+            if self.canvas.is_full_view():
+                self.minimap.set_overview(self.canvas.overview_series(3))
+                self._overview_populated = True
+            elif not self._overview_populated and self._session is not None:
+                # 首次加载默认处于局部视口时，主动拉一次轻量 240px 全跨度概览填满缩略图，避免空白。
+                try:
+                    full_t0, full_t1 = self.canvas._full  # noqa: SLF001
+                    if full_t1 > full_t0 and self.canvas.visible_keys():
+                        ov = self._session.view(float(full_t0), float(full_t1), 240)
+                        times = list(ov.get("t") or [])
+                        series_map = {
+                            str(s.get("key")): s
+                            for s in (ov.get("series") or [])
+                            if s.get("key")
+                        }
+                        items = []
+                        for key in self.canvas.visible_keys()[:3]:
+                            s = series_map.get(key)
+                            if not s or not times:
+                                continue
+                            lo, hi = _safe_range(*self.canvas._y_range(key))  # noqa: SLF001
+                            items.append({
+                                "key": key,
+                                "color": self.canvas.style(key).color,
+                                "times": times,
+                                "mins": list(s.get("min") or []),
+                                "maxs": list(s.get("max") or []),
+                                "means": list(s.get("mean") or []),
+                                "lo": lo,
+                                "hi": hi,
+                            })
+                        if items:
+                            self.minimap.set_overview(items)
+                            self._overview_populated = True
+                except Exception:
+                    pass
         self._update_minimap_visibility()
 
     def _update_minimap_visibility(self) -> None:
@@ -7668,9 +7733,13 @@ class PreviewWorkspace(QWidget):
     def _update_inline_notice(self) -> None:
         pending = len(self._loading_keys)
         if self._add_worker is not None and self._add_worker.isRunning():
-            total = len(self._add_worker._keys)  # noqa: SLF001
-            done = max(0, total - pending)
-            self._inline_notice.setText(f"正在加载新信号… {done}/{total}")
+            batch_keys = set(self._add_worker._keys)  # noqa: SLF001
+            total = len(batch_keys)
+            batch_pending = len(batch_keys & self._loading_keys)
+            done = max(0, total - batch_pending)
+            queued = max(0, pending - batch_pending)
+            extra = f"（队列 +{queued}）" if queued else ""
+            self._inline_notice.setText(f"正在加载新信号… {done}/{total}{extra}")
             self._inline_notice.setVisible(True)
             return
         if pending:

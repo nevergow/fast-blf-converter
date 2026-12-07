@@ -19,6 +19,7 @@ use std::time::Duration;
 use chrono::DateTime;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+use rayon::prelude::*;
 use serde_json::json;
 
 use crate::decoder::{
@@ -147,6 +148,72 @@ impl BucketAgg {
     }
 }
 
+/// 单个信号金字塔最底层的最大桶数（200,000 × 20B × 1.11 ≈ 4.4 MiB 上限）。
+///
+/// * 帧数 ≤ 2,000,000 时 `base_bucket_size` 保持 10（与全部既有单元测试完全一致）；
+/// * 超大 4GB+ BLF（千万级帧/报文）时自动按 ×10 阶梯提升 `base_bucket_size`（100 / 1000…），
+///   彻底杜绝多信号预览时金字塔内存溢出（OOM），同时由批量 `read_records_range_file` 保证缩放边界毫秒响应。
+const MAX_BASE_BUCKETS: u64 = 200_000;
+
+/// 报文段粗粒度时间戳索引最大采样点数（4096 × 8B = 32 KiB/报文），
+/// 在 `build_pyramids` 顺序读段时零额外 I/O 顺便构建，用于加速 `time_boundaries` 二分定位。
+const COARSE_TIME_SAMPLES: u64 = 4096;
+
+#[derive(Debug, Clone)]
+struct CoarseTimeIndex {
+    step: u64,
+    timestamps: Vec<f64>,
+}
+
+impl CoarseTimeIndex {
+    /// 利用内存中的粗索引，把 `[lo, hi]`（半开区间）在磁盘二分前收紧至最多 `step` 帧宽。
+    fn narrow_lower(&self, target: f64, lo: u64, hi: u64) -> (u64, u64) {
+        if self.timestamps.is_empty() || self.step == 0 || lo >= hi {
+            return (lo, hi);
+        }
+        // 找第一个 timestamps[idx] >= target 的采样点
+        let idx = self.timestamps.partition_point(|&ts| ts < target);
+        let new_lo = if idx == 0 {
+            lo
+        } else {
+            lo.max(((idx - 1) as u64).saturating_mul(self.step))
+        };
+        let new_hi = if idx < self.timestamps.len() {
+            hi.min((idx as u64).saturating_mul(self.step).saturating_add(1))
+        } else {
+            hi
+        };
+        if new_lo <= new_hi {
+            (new_lo, new_hi)
+        } else {
+            (lo, hi)
+        }
+    }
+
+    /// 把 `upper_bound`（找第一个 `ts > target`）收紧。
+    fn narrow_upper(&self, target: f64, lo: u64, hi: u64) -> (u64, u64) {
+        if self.timestamps.is_empty() || self.step == 0 || lo >= hi {
+            return (lo, hi);
+        }
+        let idx = self.timestamps.partition_point(|&ts| ts <= target);
+        let new_lo = if idx == 0 {
+            lo
+        } else {
+            lo.max(((idx - 1) as u64).saturating_mul(self.step))
+        };
+        let new_hi = if idx < self.timestamps.len() {
+            hi.min((idx as u64).saturating_mul(self.step).saturating_add(1))
+        } else {
+            hi
+        };
+        if new_lo <= new_hi {
+            (new_lo, new_hi)
+        } else {
+            (lo, hi)
+        }
+    }
+}
+
 struct PyramidEntry {
     pyramid: SignalPyramid,
     stats: SignalStats,
@@ -169,6 +236,8 @@ struct SessionState {
     evicted_bytes: u64,
     active: BTreeSet<String>,
     pyramids: HashMap<String, Arc<PyramidEntry>>,
+    /// 报文级粗时间戳索引（≤ 32 KiB/报文），加速 `view()` 二分定位。
+    time_indices: HashMap<(u32, u32), Arc<CoarseTimeIndex>>,
     /// `pyramids` 的字节账本（与插入/淘汰一一对应，`info()` 直接读它）。
     pyramid_bytes: u64,
     /// LRU：key → 最后使用（Unix 毫秒）。
@@ -299,6 +368,7 @@ impl SessionInner {
             state.closed = true;
             state.active.clear();
             state.pyramids.clear();
+            state.time_indices.clear();
             state.pyramid_bytes = 0;
             state.pyramid_used.clear();
             state.pyramid_seen.clear();
@@ -391,10 +461,13 @@ impl SessionInner {
         let protect: BTreeSet<String> = jobs.values().flatten().cloned().collect();
         for (message_key, wanted) in jobs {
             match self.build_for_message(message_key, &wanted) {
-                Ok(built) => {
+                Ok((built, time_index)) => {
                     let mut state = self.lock_state();
                     if state.closed {
                         return;
+                    }
+                    if let Some(idx) = time_index {
+                        state.time_indices.insert(message_key, Arc::new(idx));
                     }
                     for (key, entry) in built {
                         state.insert_pyramid(key, entry, &protect);
@@ -447,12 +520,13 @@ impl SessionInner {
         &self,
         message_key: (u32, u32),
         wanted: &[String],
-    ) -> Result<Vec<(String, PyramidEntry)>, CoreError> {
+    ) -> Result<(Vec<(String, PyramidEntry)>, Option<CoarseTimeIndex>), CoreError> {
         let state = self.lock_state();
         let Some(message_meta) = state.meta.message(message_key.0, message_key.1).cloned() else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         };
         let dir = state.dir.clone();
+        let need_time_index = !state.time_indices.contains_key(&message_key);
         drop(state);
 
         let mut signals: Vec<(String, Arc<SignalPlan>)> = Vec::with_capacity(wanted.len());
@@ -461,7 +535,7 @@ impl SessionInner {
                 signals.push((key.clone(), Arc::clone(&self.catalog[index].signal)));
             }
         }
-        build_pyramids(&dir, &message_meta, &signals)
+        build_pyramids(&dir, &message_meta, &signals, need_time_index)
     }
 
     /// 计算一个窗口的抽稀包络。
@@ -544,6 +618,7 @@ impl SessionInner {
                 }
             };
             let stride = message_meta.stride as usize;
+            let coarse_idx = snapshot.time_indices.get(message_key).map(|a| a.as_ref());
             let boundaries = match time_boundaries(
                 &file,
                 stride,
@@ -551,6 +626,7 @@ impl SessionInner {
                 raw_t0,
                 raw_t1,
                 n_out,
+                coarse_idx,
             ) {
                 Ok(boundaries) => boundaries,
                 Err(err) => {
@@ -754,6 +830,12 @@ impl SessionInner {
                 None => pending = pending.saturating_add(1),
             }
         }
+        let mut time_indices: HashMap<(u32, u32), Arc<CoarseTimeIndex>> = HashMap::new();
+        for msg_key in by_message.keys() {
+            if let Some(idx) = state.time_indices.get(msg_key) {
+                time_indices.insert(*msg_key, Arc::clone(idx));
+            }
+        }
         ViewSnapshot {
             closed: state.closed,
             time_info: TimeInfo::from_meta(&state.meta, state.time_format),
@@ -761,6 +843,7 @@ impl SessionInner {
             format: state.time_format,
             meta: Arc::clone(&state.meta),
             by_message,
+            time_indices,
             pending,
         }
     }
@@ -796,12 +879,32 @@ impl SessionInner {
             }
         }
 
-        for (message_key, wanted) in to_build {
-            let built = self.build_for_message(message_key, &wanted)?;
+        let jobs: Vec<((u32, u32), Vec<String>)> = to_build.into_iter().collect();
+        let built_batches: Vec<Result<((u32, u32), Vec<String>, Vec<(String, PyramidEntry)>, Option<CoarseTimeIndex>), CoreError>> =
+            if jobs.len() > 1 {
+                jobs.into_par_iter()
+                    .map(|(message_key, wanted)| {
+                        let (built, idx) = self.build_for_message(message_key, &wanted)?;
+                        Ok((message_key, wanted, built, idx))
+                    })
+                    .collect()
+            } else {
+                jobs.into_iter()
+                    .map(|(message_key, wanted)| {
+                        let (built, idx) = self.build_for_message(message_key, &wanted)?;
+                        Ok((message_key, wanted, built, idx))
+                    })
+                    .collect()
+            };
+        for batch_res in built_batches {
+            let (message_key, wanted, built, time_index) = batch_res?;
             let protect: BTreeSet<String> = wanted.into_iter().collect();
             let mut state = self.lock_state();
             if state.closed {
                 return Ok((0, 0));
+            }
+            if let Some(idx) = time_index {
+                state.time_indices.insert(message_key, Arc::new(idx));
             }
             for (key, entry) in built {
                 state.insert_pyramid(key, entry, &protect);
@@ -851,8 +954,27 @@ impl SessionInner {
             }
         }
         let mut transient_built: HashMap<String, SignalStats> = HashMap::new();
-        for (message_key, batch_keys) in missing_by_msg {
-            let built = self.build_for_message(message_key, &batch_keys)?;
+        let stat_jobs: Vec<((u32, u32), Vec<String>)> = missing_by_msg.into_iter().collect();
+        let stat_batches: Vec<Result<((u32, u32), Vec<String>, Vec<(String, PyramidEntry)>, Option<CoarseTimeIndex>), CoreError>> =
+            if stat_jobs.len() > 1 {
+                stat_jobs
+                    .into_par_iter()
+                    .map(|(message_key, batch_keys)| {
+                        let (built, idx) = self.build_for_message(message_key, &batch_keys)?;
+                        Ok((message_key, batch_keys, built, idx))
+                    })
+                    .collect()
+            } else {
+                stat_jobs
+                    .into_iter()
+                    .map(|(message_key, batch_keys)| {
+                        let (built, idx) = self.build_for_message(message_key, &batch_keys)?;
+                        Ok((message_key, batch_keys, built, idx))
+                    })
+                    .collect()
+            };
+        for batch_res in stat_batches {
+            let (message_key, batch_keys, built, time_index) = batch_res?;
             let protect: BTreeSet<String> = batch_keys.into_iter().collect();
             let mut state = self.lock_state();
             if state.closed {
@@ -860,6 +982,9 @@ impl SessionInner {
                     transient_built.insert(built_key, entry.stats);
                 }
             } else {
+                if let Some(idx) = time_index {
+                    state.time_indices.insert(message_key, Arc::new(idx));
+                }
                 for (built_key, entry) in built {
                     transient_built.insert(built_key.clone(), entry.stats);
                     state.insert_pyramid(built_key, entry, &protect);
@@ -902,6 +1027,7 @@ struct ViewSnapshot {
     format: TimeFormat,
     meta: Arc<CacheMeta>,
     by_message: BTreeMap<(u32, u32), Vec<(String, Arc<PyramidEntry>, Arc<SignalPlan>)>>,
+    time_indices: HashMap<(u32, u32), Arc<CoarseTimeIndex>>,
     /// `active` 中尚无金字塔的信号数（未就绪 = 真缺数据）。
     pending: u64,
 }
@@ -960,6 +1086,16 @@ fn now_millis() -> u64 {
 pub fn open_session(
     config: SessionConfig,
     progress: &dyn Fn(Progress),
+) -> Result<PlotSession, CoreError> {
+    open_session_cancellable(config, progress, &|_| {}, &|| false)
+}
+
+/// 与 [`open_session`] 相同，支持字节进度上报与即时取消钩子。
+pub fn open_session_cancellable(
+    config: SessionConfig,
+    progress: &dyn Fn(Progress),
+    on_bytes: &dyn Fn(u64),
+    abort: &dyn Fn() -> bool,
 ) -> Result<PlotSession, CoreError> {
     frame_cache::validate_budget(config.cache_budget_mb)?;
 
@@ -1024,7 +1160,8 @@ pub fn open_session(
         cache_dir: &config.cache_dir,
         budget_mb: config.cache_budget_mb,
     };
-    let opened = frame_cache::open_cache(&options, &initial, progress)?;
+    let opened =
+        frame_cache::open_cache_with_hooks(&options, &initial, progress, on_bytes, abort)?;
     let key = opened
         .dir
         .file_name()
@@ -1066,6 +1203,7 @@ pub fn open_session(
         evicted_bytes,
         active: BTreeSet::new(),
         pyramids: HashMap::new(),
+        time_indices: HashMap::new(),
         pyramid_bytes: 0,
         pyramid_used: HashMap::new(),
         pyramid_seen: std::collections::HashSet::new(),
@@ -1196,6 +1334,22 @@ impl PlotSession {
         out.set_item("pyramid_bytes", snapshot.pyramid_bytes)?;
         out.set_item("pyramid_budget_bytes", snapshot.pyramid_budget_bytes)?;
         out.set_item("prefetch_busy", snapshot.prefetch_busy)?;
+        Ok(out)
+    }
+
+    /// 轻量时间边界查询（O(1)，不序列化全量 DBC 信号目录，用于切换时间口径探测）。
+    pub fn time_bounds<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let inner = Arc::clone(&self.inner);
+        let time_info = py.detach(move || {
+            let state = inner.lock_state();
+            TimeInfo::from_meta(&state.meta, state.time_format)
+        });
+        let out = PyDict::new(py);
+        out.set_item("t_min", time_info.t_min)?;
+        out.set_item("t_max", time_info.t_max)?;
+        out.set_item("t_min_str", time_info.t_min_str.as_deref())?;
+        out.set_item("t_max_str", time_info.t_max_str.as_deref())?;
+        out.set_item("t_axis", axis_to_pylist(py, &time_info.t_axis)?)?;
         Ok(out)
     }
 
@@ -1759,30 +1913,48 @@ fn exact_range_multi(
         if consumed {
             continue;
         }
-        // 原始帧兜底（最多 9 帧）；同一帧只读一次、解全部信号。
+        // 原始帧兜底：把连续的未对齐区间合并为一次批量 `read_at`，大幅降低系统调用开销。
+        let base_size = if shared_levels > 0 && signal_levels.len() == signals.len() {
+            signal_levels[0][0].bucket_size.max(1)
+        } else {
+            1
+        };
+        let next_aligned = if base_size > 1 && index % base_size != 0 {
+            ((index / base_size) + 1).saturating_mul(base_size)
+        } else {
+            end.saturating_add(1)
+        };
+        let span_end_excl = end.saturating_add(1).min(next_aligned);
+        let count = (span_end_excl.saturating_sub(index)) as usize;
         let path = Path::new(&message.file);
-        match frame_cache::read_record_at_file(file, message, index, path) {
-            Ok(record) => {
-                let data_len = record.data_len.min(record.dlc as usize);
-                for (signal_index, signal) in signals.iter().enumerate() {
-                    match decode_signal_bytes_opt(signal, record.dlc, &record.payload[..data_len]) {
-                        // A5：与金字塔构建同一个谓词过滤非有限值；多路复用未激活分支返回 Ok(None) 静默跳过。
-                        Ok(Some(value)) if value.is_finite() => {
-                            if let Some(agg) = aggs.get_mut(signal_index) {
-                                agg.merge(f32_min_cover(value), f32_max_cover(value), value, 1);
+        match frame_cache::read_records_range_file(file, message, index, count, path) {
+            Ok(records) => {
+                for record in records {
+                    let data_len = record.data_len.min(record.dlc as usize);
+                    for (signal_index, signal) in signals.iter().enumerate() {
+                        match decode_signal_bytes_opt(
+                            signal,
+                            record.dlc,
+                            &record.payload[..data_len],
+                        ) {
+                            // A5：与金字塔构建同一个谓词过滤非有限值；多路复用未激活分支返回 Ok(None) 静默跳过。
+                            Ok(Some(value)) if value.is_finite() => {
+                                if let Some(agg) = aggs.get_mut(signal_index) {
+                                    agg.merge(f32_min_cover(value), f32_max_cover(value), value, 1);
+                                }
                             }
+                            Ok(_) => {}
+                            Err(err) => diag.record(format!(
+                                "解码 Ch{}/{} 失败：{}（{}）",
+                                message.channel, signal.name, err.message, message.file
+                            )),
                         }
-                        Ok(_) => {}
-                        Err(err) => diag.record(format!(
-                            "解码 Ch{}/{} 失败：{}（{}）",
-                            message.channel, signal.name, err.message, message.file
-                        )),
                     }
                 }
             }
             Err(err) => diag.record(format!("{}（{}）", err.message, message.file)),
         }
-        index = index.saturating_add(1);
+        index = span_end_excl;
     }
     aggs
 }
@@ -1839,6 +2011,7 @@ fn time_boundaries(
     raw_t0: f64,
     raw_t1: f64,
     n_out: usize,
+    coarse: Option<&CoarseTimeIndex>,
 ) -> Result<Vec<u64>, CoreError> {
     let mut boundaries = Vec::with_capacity(n_out.saturating_add(1));
     if frames == 0 || n_out == 0 {
@@ -1846,8 +2019,14 @@ fn time_boundaries(
         return Ok(boundaries);
     }
 
-    let win_lo = lower_bound_time_in(file, stride, 0, frames, raw_t0)?;
-    let win_hi = upper_bound_time_in(file, stride, win_lo, frames, raw_t1)?;
+    let (lo0, hi0) = coarse
+        .map(|c| c.narrow_lower(raw_t0, 0, frames))
+        .unwrap_or((0, frames));
+    let win_lo = lower_bound_time_in(file, stride, lo0, hi0, raw_t0)?;
+    let (lo1, hi1) = coarse
+        .map(|c| c.narrow_upper(raw_t1, win_lo, frames))
+        .unwrap_or((win_lo, frames));
+    let win_hi = upper_bound_time_in(file, stride, lo1, hi1, raw_t1)?;
     if win_hi <= win_lo {
         boundaries.resize(n_out.saturating_add(1), win_lo.min(frames));
         return Ok(boundaries);
@@ -1855,7 +2034,7 @@ fn time_boundaries(
 
     let span = raw_t1 - raw_t0;
     let window_frames = win_hi - win_lo;
-    const BATCH_THRESHOLD: u64 = 8192;
+    const BATCH_THRESHOLD: u64 = 16384;
     if window_frames <= BATCH_THRESHOLD {
         if let Ok(ts_slice) =
             frame_cache::read_timestamps_range(file, stride, win_lo, window_frames as usize)
@@ -1878,7 +2057,10 @@ fn time_boundaries(
     boundaries.push(win_lo);
     for bucket in 1..n_out {
         let target = raw_t0 + span * bucket as f64 / n_out as f64;
-        cur_lo = lower_bound_time_in(file, stride, cur_lo, win_hi, target)?;
+        let (b_lo, b_hi) = coarse
+            .map(|c| c.narrow_lower(target, cur_lo, win_hi))
+            .unwrap_or((cur_lo, win_hi));
+        cur_lo = lower_bound_time_in(file, stride, b_lo, b_hi, target)?;
         boundaries.push(cur_lo);
     }
     boundaries.push(win_hi.min(frames));
@@ -1980,24 +2162,43 @@ fn build_pyramids(
     dir: &Path,
     message: &CachedMessageMeta,
     signals: &[(String, Arc<SignalPlan>)],
-) -> Result<Vec<(String, PyramidEntry)>, CoreError> {
+    build_time_index: bool,
+) -> Result<(Vec<(String, PyramidEntry)>, Option<CoarseTimeIndex>), CoreError> {
     use std::io::Read;
 
     if signals.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let path = message.path(dir);
     let file = File::open(&path).map_err(|err| {
         CoreError::blf_parse(format!("打开帧缓存失败：{}（{err}）", path.display()))
     })?;
-    let mut reader = std::io::BufReader::new(file);
+    let mut reader = std::io::BufReader::with_capacity(256 * 1024, file);
     let stride = message.stride as usize;
-    let base_buckets = message.frames.div_ceil(10) as usize;
+
+    // 自适应底层桶宽：帧数 ≤ 200 万保持 bucket_size=10；千万/亿帧按 ×10 步进，
+    // 确保单信号金字塔峰值内存 ≤ ~4.4 MiB，绝不会在 4GB+ BLF 上触发 OOM。
+    let mut base_bucket_size: u64 = 10;
+    while message.frames.div_ceil(base_bucket_size) > MAX_BASE_BUCKETS {
+        base_bucket_size = base_bucket_size.saturating_mul(10);
+    }
+    let base_buckets = message.frames.div_ceil(base_bucket_size) as usize;
     let mut builders: Vec<LevelBuilder> = signals
         .iter()
-        .map(|_| LevelBuilder::new(10, base_buckets))
+        .map(|_| LevelBuilder::new(base_bucket_size, base_buckets))
         .collect();
     let mut stats: Vec<SignalStats> = vec![SignalStats::default(); signals.len()];
+
+    let coarse_step = if build_time_index && message.frames > 0 {
+        message.frames.div_ceil(COARSE_TIME_SAMPLES).max(1)
+    } else {
+        0
+    };
+    let mut coarse_ts: Vec<f64> = if coarse_step > 0 {
+        Vec::with_capacity(message.frames.div_ceil(coarse_step) as usize)
+    } else {
+        Vec::new()
+    };
 
     let mut buffer = [0u8; frame_cache::FD_STRIDE];
     for index in 0..message.frames {
@@ -2009,6 +2210,10 @@ fn build_pyramids(
                 "读取帧缓存失败：{}（{err}）",
                 path.display()
             )));
+        }
+        if coarse_step > 0 && index % coarse_step == 0 {
+            let ts_bytes: [u8; 8] = record[0..8].try_into().unwrap();
+            coarse_ts.push(f64::from_le_bytes(ts_bytes));
         }
         let dlc = record.get(8).copied().unwrap_or(0);
         let data_len = if stride == frame_cache::FD_STRIDE {
@@ -2050,7 +2255,7 @@ fn build_pyramids(
         let mut levels = Vec::new();
         let first = match builder_iter.next() {
             Some(builder) => builder.finish(),
-            None => LevelBuilder::new(10, 0).finish(),
+            None => LevelBuilder::new(base_bucket_size, 0).finish(),
         };
         levels.push(first);
         loop {
@@ -2076,7 +2281,15 @@ fn build_pyramids(
             },
         ));
     }
-    Ok(output)
+    let coarse_index = if coarse_step > 0 {
+        Some(CoarseTimeIndex {
+            step: coarse_step,
+            timestamps: coarse_ts,
+        })
+    } else {
+        None
+    };
+    Ok((output, coarse_index))
 }
 
 // ---------------------------------------------------------------------------
@@ -2249,11 +2462,14 @@ fn prefetch_worker_loop(inner: &Arc<SessionInner>) {
                         }
                     }
                     match inner.build_for_message(message_key, &wanted) {
-                        Ok(built) => {
+                        Ok((built, time_index)) => {
                             let protect: BTreeSet<String> = wanted.into_iter().collect();
                             let mut state = inner.lock_state();
                             if state.closed {
                                 return;
+                            }
+                            if let Some(idx) = time_index {
+                                state.time_indices.insert(message_key, Arc::new(idx));
                             }
                             for (key, entry) in built {
                                 state.insert_pyramid(key, entry, &protect);
@@ -2776,7 +2992,7 @@ mod tests {
         ];
 
         // ① 金字塔：只统计有效样本。
-        let built = build_pyramids(dir.path(), &message, &signals).expect("建金字塔");
+        let (built, _) = build_pyramids(dir.path(), &message, &signals, false).expect("建金字塔");
         let by_key: BTreeMap<&str, &PyramidEntry> =
             built.iter().map(|(key, entry)| (key.as_str(), entry)).collect();
         let ok = by_key.get("ch1/MsgA/Finite").expect("Finite 必须建成");
@@ -2874,13 +3090,14 @@ mod tests {
             mux_rule: None,
             enum_values: Vec::new(),
         });
-        let built = build_pyramids(
+        let (built, _) = build_pyramids(
             dir.path(),
             &message,
             &[
                 ("ch1/M/SigA".to_string(), Arc::clone(&sig_a)),
                 ("ch1/M/SigB".to_string(), Arc::clone(&sig_b)),
             ],
+            false,
         )
         .expect("构建双信号金字塔");
         let levels_a = &built[0].1.pyramid.levels[..];
@@ -2983,6 +3200,7 @@ mod tests {
             evicted_bytes: 0,
             active: BTreeSet::new(),
             pyramids: HashMap::new(),
+            time_indices: HashMap::new(),
             pyramid_bytes: 0,
             pyramid_used: HashMap::new(),
             pyramid_seen: std::collections::HashSet::new(),

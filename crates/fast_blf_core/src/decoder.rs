@@ -34,6 +34,7 @@ use polars::prelude::*;
 use crate::bit_slice::{decode_physical_typed, extract_bits, ByteOrder, SignalValueType};
 use crate::dbc_norm::normalize_dbc_bytes;
 use crate::error::CoreError;
+use crate::fast_blf;
 
 /// 绝对时间口径要求 BLF 文件头携带可用墙钟，但文件头无效（Step 7b）。
 pub const BAD_TIME_HEADER: &str = "BAD_TIME_HEADER";
@@ -441,8 +442,38 @@ impl DecodePlan {
         let mut errors: BTreeMap<u32, CoreError> = BTreeMap::new();
         let mut notes_by_channel: BTreeMap<u32, Vec<String>> = BTreeMap::new();
 
-        for (&channel, path) in dbc_by_channel {
-            let cached = match load_or_parse_dbc(path) {
+        // 独立于 Rayon 全局池并行解析多个 DBC（避免被 BLF 扫描线程池阻塞，且多通道 DBC 并发加速）。
+        let loaded_entries: Vec<(u32, Result<Arc<CachedDbc>, (CoreError, Vec<String>)>)> =
+            if dbc_by_channel.len() <= 1 {
+                dbc_by_channel
+                    .iter()
+                    .map(|(&ch, path)| (ch, load_or_parse_dbc(path)))
+                    .collect()
+            } else {
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = dbc_by_channel
+                        .iter()
+                        .map(|(&ch, path)| s.spawn(move || (ch, load_or_parse_dbc(path))))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| {
+                                (
+                                    0,
+                                    Err((
+                                        CoreError::dbc_parse("DBC 并行解析线程异常退出"),
+                                        Vec::new(),
+                                    )),
+                                )
+                            })
+                        })
+                        .collect()
+                })
+            };
+
+        for (channel, res) in loaded_entries {
+            let cached = match res {
                 Ok(cached) => cached,
                 Err((err, notes)) => {
                     errors.insert(channel, err);
@@ -617,9 +648,21 @@ pub fn scan_file(path: &Path, plan: &DecodePlan, progress: &dyn Fn(Progress)) ->
 /// 扫描一个 BLF 文件（支持显式 `AtomicBool` 取消、过滤错误/远程帧与非有限时间戳、O(1) 内存周期抽样）。
 pub fn scan_file_cancellable(
     path: &Path,
+    plan: &DecodePlan,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(Progress),
+) -> FileScan {
+    scan_file_cancellable_with_bytes(path, plan, cancel, progress, &|_| {}, true)
+}
+
+/// 高速流式扫描单个 BLF 文件（零每帧堆分配 + 可选容器级并行解压 + 字节进度上报）。
+pub fn scan_file_cancellable_with_bytes(
+    path: &Path,
     _plan: &DecodePlan,
     cancel: &AtomicBool,
     progress: &dyn Fn(Progress),
+    on_bytes: &dyn Fn(u64),
+    parallel_decompress: bool,
 ) -> FileScan {
     let path_str = path.to_string_lossy().to_string();
     let label = file_label(path);
@@ -652,9 +695,90 @@ pub fn scan_file_cancellable(
         };
     }
 
-    let mut reader = match BlfReader::open(path) {
-        Ok(reader) => reader,
-        Err(err) => {
+    let throttle = Duration::from_millis(50);
+    let mut last_emit = Instant::now();
+    let mut frames: u64 = 0;
+    let mut emitted_first = false;
+    let mut cancelled = false;
+    let reported_bytes = AtomicU64::new(0);
+    let track_bytes = |delta: u64| {
+        reported_bytes.fetch_add(delta, Ordering::Relaxed);
+        on_bytes(delta);
+    };
+
+    let abort_fn = || cancel.load(Ordering::Relaxed);
+    let stream_res = fast_blf::stream_blf_frames::<()>(
+        path,
+        parallel_decompress,
+        &track_bytes,
+        &abort_fn,
+        |msg| {
+            // 跳过错误帧、远程帧与非有限时间戳。
+            if msg.is_error_frame || msg.is_remote_frame || !msg.timestamp.is_finite() {
+                return Ok(());
+            }
+
+            let channel = msg.channel as u32 + 1;
+            let frame_id = msg.arbitration_id | if msg.is_extended_id { 1 << 31 } else { 0 };
+            let key = (channel, frame_id);
+
+            *frame_counts.entry(key).or_insert(0) += 1;
+            *frame_is_fd.entry(key).or_insert(false) |= msg.is_fd;
+
+            if let Some(&prev) = last_ts.get(&key) {
+                let dt = msg.timestamp - prev;
+                if dt.is_finite() {
+                    let bucket = intervals.entry(key).or_default();
+                    if bucket.len() < MAX_CYCLE_SAMPLES {
+                        bucket.push(dt);
+                    }
+                }
+            }
+            last_ts.insert(key, msg.timestamp);
+
+            frames += 1;
+
+            if !emitted_first || (frames & HOT_LOOP_POLL_MASK) == 0 {
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    return Err(());
+                }
+                if !emitted_first || last_emit.elapsed() >= throttle {
+                    emitted_first = true;
+                    last_emit = Instant::now();
+                    progress(Progress {
+                        phase: 1,
+                        stage: "scan".to_string(),
+                        done: 0,
+                        total: 1,
+                        file: Some(path_str.clone()),
+                        frames_done: frames,
+                        message: format!("扫描中 {label}"),
+                    });
+                }
+            }
+            Ok(())
+        },
+    );
+
+    // 补齐本文件剩余未上报字节，避免进度条停在 99%。
+    let reported = reported_bytes.load(Ordering::Relaxed);
+    if !cancelled && size > reported {
+        on_bytes(size - reported);
+    }
+
+    let error = match stream_res {
+        Ok(summary) => {
+            if summary.aborted || cancelled {
+                cancelled = true;
+                Some(CoreError::cancelled("扫描已取消").to_string())
+            } else {
+                summary
+                    .parse_error
+                    .map(|err| CoreError::blf_parse(format!("BLF 解析失败：{err}")).to_string())
+            }
+        }
+        Err(Ok(open_err)) => {
             progress(Progress {
                 phase: 1,
                 stage: "scan".to_string(),
@@ -668,74 +792,16 @@ pub fn scan_file_cancellable(
                 path: path_str,
                 size,
                 ok: false,
-                error: Some(CoreError::blf_open(format!("无法打开 BLF 文件：{err}")).to_string()),
+                error: Some(CoreError::blf_open(format!("无法打开 BLF 文件：{open_err}")).to_string()),
                 frame_counts,
                 cycle_estimate: HashMap::new(),
                 frame_is_fd,
             };
         }
-    };
-
-    let throttle = Duration::from_millis(50);
-    let mut last_emit = Instant::now();
-    let mut frames: u64 = 0;
-    let mut emitted_first = false;
-    let mut cancelled = false;
-
-    for msg in reader.by_ref() {
-        // 跳过错误帧、远程帧与非有限时间戳。
-        if msg.is_error_frame || msg.is_remote_frame || !msg.timestamp.is_finite() {
-            continue;
+        Err(Err(())) => {
+            cancelled = true;
+            Some(CoreError::cancelled("扫描已取消").to_string())
         }
-
-        let channel = msg.channel as u32 + 1;
-        let frame_id = normalize_frame_id(&msg);
-        let key = (channel, frame_id);
-
-        *frame_counts.entry(key).or_insert(0) += 1;
-        // 修复：只要有一帧 is_fd 即为 true（不能只记首帧）。
-        *frame_is_fd.entry(key).or_insert(false) |= msg.is_fd;
-
-        if let Some(&prev) = last_ts.get(&key) {
-            let dt = msg.timestamp - prev;
-            if dt.is_finite() {
-                let bucket = intervals.entry(key).or_default();
-                if bucket.len() < MAX_CYCLE_SAMPLES {
-                    bucket.push(dt);
-                }
-            }
-        }
-        last_ts.insert(key, msg.timestamp);
-
-        frames += 1;
-
-        if !emitted_first || (frames & HOT_LOOP_POLL_MASK) == 0 {
-            if cancel.load(Ordering::Relaxed) {
-                cancelled = true;
-                break;
-            }
-            if !emitted_first || last_emit.elapsed() >= throttle {
-                emitted_first = true;
-                last_emit = Instant::now();
-                progress(Progress {
-                    phase: 1,
-                    stage: "scan".to_string(),
-                    done: 0,
-                    total: 1,
-                    file: Some(path_str.clone()),
-                    frames_done: frames,
-                    message: format!("扫描中 {label}"),
-                });
-            }
-        }
-    }
-
-    let error = if cancelled {
-        Some(CoreError::cancelled("扫描已取消").to_string())
-    } else {
-        reader
-            .take_error()
-            .map(|err| CoreError::blf_parse(format_blf_parse_error(err)).to_string())
     };
 
     let cycle_estimate = intervals

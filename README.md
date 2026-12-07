@@ -294,6 +294,17 @@ build_windows_portable.bat
 ## 变更历史
 
 <details open>
+<summary><b>v0.8.0</b> —— 高速多核并行 BLF 引擎、手动 ▶/■ 并行解析、防 OOM、双向轴滚轮缩放与交互修复</summary>
+
+> 完整发布说明见 [`docs/releases/v0.8.0.md`](docs/releases/v0.8.0.md)。
+
+- **4 GB+ 大文件性能与防 OOM 重构**：新增零每帧堆分配、多核并行 `zlib-rs` 容器解压的 `fast_blf.rs`；帧缓存由两遍串行重构为单遍流式落盘（字节级平滑进度 + 毫秒级取消 + 128 句柄 LRU）；自适应金字塔桶宽将单信号内存封顶 ≤ 4.4 MiB，叠加 32 KiB 粗时间索引与批量 `read_at` 大幅加速首帧渲染。
+- **手动 `▶ / ■` 并行解析 & 单 DBC 右键解析**：取消自动解析，BLF 与 DBC 顶部各配播放/红色停止图标按钮；新增独立 off-GIL `core.parse_dbc`，BLF 扫描与 DBC 解析真正并行互不阻塞，支持右键单独解析单个 DBC。
+- **交互与布局全面修复**：修复三栏全折叠整体下移留白；支持 BLF 解析中直接删除及多选批量删除；修复拖入第二个 DBC 覆盖 Ch1 无法选通道的问题；补充 BLF 拖拽高亮反馈并消除入列短暂空白；修复曲线预览 Y 轴 / X 轴滚轮只能放大不能缩小的问题及 Minimap 首次空白、`Alt+滚轮` 滚动等细节。
+
+</details>
+
+<details>
 <summary><b>v0.7.0</b> —— 缩放保线修复、三栏可折叠/可拖拽工作台、独立「已选信号」栏、显式开始预览与即时 DBC 解析</summary>
 
 > 完整发布说明见 [`docs/releases/v0.7.0.md`](docs/releases/v0.7.0.md)。

@@ -901,39 +901,248 @@ def test_ux_collapsible_sidebar_sections_and_ergonomics(
         win.close()
 
 
-def test_ux_dbc_auto_parses_without_blf_and_shows_parsing_status(
+def test_ux_manual_parse_buttons_and_single_dbc_parse(
     qapp, tmp_path: Path, monkeypatch
 ) -> None:
-    """绑定 DBC 后即使尚未添加 BLF 也自动触发解析，DBC 栏提供直出刷新按钮并显示解析中状态。"""
+    """Bug 2 & 8：禁用自动解析，BLF/DBC 顶部均提供 ▶/■ 手动开始/停止按钮，并支持单 DBC 单独解析与并行合并。"""
     theme_tokens.set_reduce_motion(True)
     win = _make_window(tmp_path, monkeypatch)
-    parsed: list[bool] = []
-    monkeypatch.setattr(win, "start_parse_signals", lambda: parsed.append(True))
     try:
         win.quiet_dialogs = False
         win.show()
         qapp.processEvents()
         assert win.preview_btn_rescan.isEnabled() is False
+        assert win.btn_blf_parse_toggle.isEnabled() is False
 
-        dbc = tmp_path / "only_dbc.dbc"
-        dbc.write_text('VERSION ""\n', encoding="utf-8")
-        win.bind_dbc_to_channel(1, str(dbc))
-        # 无 BLF 时也应自动启动防抖解析定时器，且直出解析按钮启用
-        assert len(win.entries) == 0
-        assert win._auto_parse_timer.isActive() is True
+        dbc1 = tmp_path / "ch1.dbc"
+        dbc1.write_text('VERSION ""\n', encoding="utf-8")
+        win.bind_dbc_to_channel(1, str(dbc1))
+        # 绝不自动启动解析定时器或后台线程
+        assert win._auto_parse_timer.isActive() is False
+        assert win.scan_worker is None
+        assert win.dbc_worker is None
         assert win.preview_btn_rescan.isEnabled() is True
 
-        win._on_auto_parse_timeout()
-        assert parsed == [True]
+        # 标记单通道解析中状态只影响对应通道
+        dbc2 = tmp_path / "ch2.dbc"
+        dbc2.write_text('VERSION ""\n', encoding="utf-8")
+        win.bind_dbc_to_channel(2, str(dbc2))
+        win._mark_dbc_nodes_status(gui_main.DBC_STATUS_PARSING, channels={2})
+        assert gui_main.DBC_STATUS_PENDING in win._channel_item(1).child(0).text()
+        assert gui_main.DBC_STATUS_PARSING in win._channel_item(2).child(0).text()
 
-        # 标记解析中状态应直接反映在 DBC 节点文案上
-        win._mark_dbc_nodes_status(gui_main.DBC_STATUS_PARSING)
-        ch1 = win._channel_item(1)
-        dbc_node = ch1.child(0)
-        assert gui_main.DBC_STATUS_PARSING in dbc_node.text()
+        # 独立 BLF 与 DBC 结果合并：先 DBC Ch1，再单独 DBC Ch2，再 BLF 观测帧数
+        win._dbc_parse_target_channels = [1]
+        win._on_dbc_parse_ok({
+            "channels": {
+                "1": {
+                    "dbc": str(dbc1), "dbc_error": None, "dbc_note": None,
+                    "messages": [{"id": 256, "id_hex": "0x100", "is_extended": False,
+                                  "name": "Msg1", "cycle_ms": None, "frame_count": 0,
+                                  "is_fd": False, "signals": [{"name": "Sig1", "unit": "V",
+                                  "bit_len": 8, "is_signed": False, "byte_order": "intel",
+                                  "factor": 1.0, "offset": 0.0}]}],
+                }
+            }
+        })
+        win._dbc_parse_target_channels = [2]
+        win._on_dbc_parse_ok({
+            "channels": {
+                "2": {
+                    "dbc": str(dbc2), "dbc_error": None, "dbc_note": None,
+                    "messages": [{"id": 512, "id_hex": "0x200", "is_extended": False,
+                                  "name": "Msg2", "cycle_ms": None, "frame_count": 0,
+                                  "is_fd": False, "signals": [{"name": "Sig2", "unit": "A",
+                                  "bit_len": 8, "is_signed": False, "byte_order": "intel",
+                                  "factor": 1.0, "offset": 0.0}]}],
+                }
+            }
+        })
+        # 两个通道均保留在 channel_summary 中，单解析 Ch2 绝不覆盖 Ch1
+        assert "1" in win.channel_summary and "2" in win.channel_summary
+        assert win.channel_summary["1"]["messages"][0]["name"] == "Msg1"
+        assert win.channel_summary["2"]["messages"][0]["name"] == "Msg2"
+
+        # 随后 BLF 扫描完成并入真实帧数
+        win._on_scan_ok({
+            "files": [],
+            "channels": {
+                "1": {
+                    "dbc": None, "dbc_error": None, "dbc_note": None,
+                    "messages": [{"id": 256, "id_hex": "0x100", "is_extended": False,
+                                  "name": "ID_0x100", "cycle_ms": 10.0, "frame_count": 42,
+                                  "is_fd": False, "signals": []}],
+                }
+            }
+        })
+        assert win.channel_summary["1"]["messages"][0]["name"] == "Msg1"
+        assert win.channel_summary["1"]["messages"][0]["frame_count"] == 42
     finally:
-        win._auto_parse_timer.stop()
         win.close()
+
+
+def test_bug1_collapse_all_three_sidebar_sections_stays_pinned_top(
+    qapp, tmp_path: Path, monkeypatch
+) -> None:
+    """Bug 1：同时折叠 BLF、DBC、已选信号三栏时，三栏紧贴顶部（y≈0）不下移，且展开后正常恢复。"""
+    theme_tokens.set_reduce_motion(True)
+    win = _make_window(tmp_path, monkeypatch)
+    try:
+        win.resize(1280, 820)
+        win.switch_workspace("preview", animate=False)
+        win.show()
+        qapp.processEvents()
+
+        win.set_sidebar_section_collapsed("blf", True)
+        win.set_sidebar_section_collapsed("dbc", True)
+        win.set_sidebar_section_collapsed("selected", True)
+        qapp.processEvents()
+
+        assert win.blf_panel.y() <= 4
+        assert win.blf_panel.height() <= 36
+        assert win.dbc_side_panel.height() <= 36
+        assert win.selected_panel.height() <= 36
+        assert win.preview_sidebar_splitter.y() <= 4
+        assert win.preview_sidebar_splitter.height() <= 130
+
+        # 重新展开任一栏：底部占位隐藏，分栏恢复占满侧栏高度
+        win.set_sidebar_section_collapsed("dbc", False)
+        qapp.processEvents()
+        assert win.dbc_side_panel.height() >= 140
+        assert win.preview_sidebar_splitter.height() >= 400
+    finally:
+        win.close()
+
+
+def test_bug3_bug4_blf_delete_during_scan_and_multiselect_batch_delete(
+    qapp, tmp_path: Path, monkeypatch
+) -> None:
+    """Bug 3 & 4：BLF 解析进行中可删除文件，且支持预览侧栏多选批量删除。"""
+    theme_tokens.set_reduce_motion(True)
+    win = _make_window(tmp_path, monkeypatch)
+    try:
+        win.switch_workspace("preview", animate=False)
+        win.show()
+        files = []
+        for idx in range(3):
+            p = tmp_path / f"rec_{idx}.blf"
+            p.write_bytes(b"LOGG" + b"\x00" * 68)
+            files.append(str(p))
+        win.add_blf_paths(files)
+        qapp.processEvents()
+        assert len(win.entries) == 3
+
+        # 模拟 BLF 正在解析（scan_worker 运行中）
+        cancelled = []
+
+        class _FakeScanWorker:
+            def __init__(self, paths):
+                self.blf_paths = paths
+                self._running = True
+
+            def isRunning(self):
+                return self._running
+
+            def cancel(self):
+                cancelled.append(True)
+                self._running = False
+
+            def deleteLater(self):
+                pass
+
+        win.scan_worker = _FakeScanWorker([e.path for e in win.entries])
+        win._refresh_action_state()
+
+        # 解析中多选前 2 个 BLF 并通过顶部批量移除按钮删除
+        win.blf_side_list.item(0).setSelected(True)
+        win.blf_side_list.item(1).setSelected(True)
+        qapp.processEvents()
+        assert win.btn_blf_side_remove.isEnabled() is True
+        win.btn_blf_side_remove.click()
+        qapp.processEvents()
+
+        assert len(win.entries) == 1
+        assert cancelled == [True]
+        win.scan_worker = None
+    finally:
+        win.close()
+
+
+def test_bug5_bug6_drag_second_dbc_and_blf_drop_feedback(
+    qapp, tmp_path: Path, monkeypatch
+) -> None:
+    """Bug 5 & 6：拖入第二个 DBC 不会覆盖 Ch1 且自动分配 Ch2；拖入 BLF 有高亮反馈。"""
+    theme_tokens.set_reduce_motion(True)
+    win = _make_window(tmp_path, monkeypatch)
+    try:
+        win.switch_workspace("preview", animate=False)
+        win.show()
+        qapp.processEvents()
+
+        dbc1 = tmp_path / "first.dbc"
+        dbc2 = tmp_path / "second.dbc"
+        dbc1.write_text('VERSION ""\n', encoding="utf-8")
+        dbc2.write_text('VERSION ""\n', encoding="utf-8")
+
+        # 拖入第 1 个 DBC → 绑定到 Ch1
+        assert win._handle_external_files_drop([str(dbc1)], hovered_ch=None) is True
+        assert 1 in win.dbc_by_channel
+
+        # 即使当前树焦点停留在 Ch1 上，拖入第 2 个 DBC（未悬停特定通道行）也应自动绑定到 Ch2 而不覆盖 Ch1
+        ch1_idx = win.signal_proxy.mapFromSource(win.signal_model.indexFromItem(win._channel_item(1)))
+        win.signal_view.setCurrentIndex(ch1_idx)
+        assert win._handle_external_files_drop([str(dbc2)], hovered_ch=None) is True
+        assert Path(win.dbc_by_channel[1]).name == "first.dbc"
+        assert Path(win.dbc_by_channel[2]).name == "second.dbc"
+
+        # Bug 6：BLF 拖拽高亮态切换与空态文案提示
+        win._set_blf_drop_active(True)
+        assert bool(win.blf_panel.property("dropActive")) is True
+        assert "松开" in win.btn_blf_empty_add.text()
+        win._set_blf_drop_active(False)
+        assert bool(win.blf_panel.property("dropActive")) is False
+    finally:
+        win.close()
+
+
+def test_bug10_axis_wheel_zoom_both_in_and_out(qapp) -> None:
+    """Bug 10：在 Y 轴和 X 轴上滑动滚轮既能放大也能缩小（不再被默认全量范围锁死无法缩小）。"""
+    canvas = plot_view.PlotCanvas()
+    canvas.resize(900, 420)
+    canvas.set_static_data({
+        "t_min": 0.0, "t_max": 10.0, "t_min_str": "", "t_max_str": "",
+        "series": [
+            {"channel": 1, "message": "M", "signal": "S", "unit": "V",
+             "t": [0.0, 5.0, 10.0], "min": [0.0, 10.0, 5.0],
+             "max": [0.0, 10.0, 5.0], "mean": [0.0, 10.0, 5.0]},
+        ],
+    }, max_initial=None)
+    canvas.fit_all()
+    key = canvas.visible_keys()[0]
+
+    # 1) Y 轴：初始全量视口下，滚轮向下（delta < 0）应能缩小曲线（扩大 Y 跨度），向上应能放大
+    y0_lo, y0_hi = canvas.effective_y_range(key)
+    y0_span = y0_hi - y0_lo
+    bands = canvas._y_axis_bands()
+    assert bands, "应存在 Y 轴命中区域"
+    y_center = bands[0][2].center()
+    canvas.wheel_at(y_center, -120)
+    y_out_lo, y_out_hi = canvas.effective_y_range(key)
+    assert (y_out_hi - y_out_lo) > y0_span * 1.1, "Y 轴滚轮缩小未生效"
+    canvas.wheel_at(y_center, +120)
+    y_back_lo, y_back_hi = canvas.effective_y_range(key)
+    assert (y_back_hi - y_back_lo) < (y_out_hi - y_out_lo) * 0.9, "Y 轴滚轮放大未生效"
+
+    # 2) X 轴：初始全量视口下，滚轮向下（delta < 0）应能缩小曲线（扩大 X 跨度），向上应能放大
+    x0_span = canvas._view[1] - canvas._view[0]
+    x_center = canvas._time_axis_band().center()
+    canvas.wheel_at(x_center, -120)
+    x_out_span = canvas._view[1] - canvas._view[0]
+    assert x_out_span > x0_span * 1.1, "X 轴滚轮缩小未生效"
+    canvas.wheel_at(x_center, +120)
+    x_back_span = canvas._view[1] - canvas._view[0]
+    assert x_back_span < x_out_span * 0.9, "X 轴滚轮放大未生效"
+
 
 
 

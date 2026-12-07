@@ -402,6 +402,7 @@ class BlfFileTree(QTreeWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setObjectName("blfFileTree")
         self._drop_enabled = True
         self.setAcceptDrops(True)
         self.setColumnCount(3)
@@ -532,20 +533,47 @@ class BlfFileTree(QTreeWidget):
                 return True
         return False
 
+    def _set_drop_active(self, active: bool) -> None:
+        val = bool(active)
+        if bool(self.property("dropActive")) == val:
+            return
+        self.setProperty("dropActive", val)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.viewport().update()
+
     def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        event.acceptProposedAction() if self._has_drop_candidate(event.mimeData()) else event.ignore()
+        if self._has_drop_candidate(event.mimeData()):
+            self._set_drop_active(True)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
     def dragMoveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        event.acceptProposedAction() if self._has_drop_candidate(event.mimeData()) else event.ignore()
+        if self._has_drop_candidate(event.mimeData()):
+            self._set_drop_active(True)
+            event.acceptProposedAction()
+        else:
+            self._set_drop_active(False)
+            event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        self._set_drop_active(False)
+        super().dragLeaveEvent(event)
 
     def dropEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        self._set_drop_active(False)
         if not self._drop_enabled:
             event.ignore()
             return
-        paths = self._blf_paths(event.mimeData())
-        if paths:
-            self.files_dropped.emit(paths)
+        # 仅取顶层本地路径，绝不在 dropEvent 中同步 os.walk 阻塞系统拖拽会话。
+        raw_paths = [
+            url.toLocalFile() for url in event.mimeData().urls()
+            if url.toLocalFile() and (url.toLocalFile().lower().endswith(".blf") or os.path.isdir(url.toLocalFile()))
+        ]
+        if raw_paths:
             event.acceptProposedAction()
+            QTimer.singleShot(0, lambda p=raw_paths: self.files_dropped.emit(p))
         else:
             event.ignore()
 
@@ -866,6 +894,14 @@ class SignalTreeView(QTreeView):
         if self._drop_hover_channel is not None:
             self._drop_hover_channel = None
             self.drop_channel_hovered.emit(None)
+            self.viewport().update()
+
+    def _drop_viewport_pos(self, event) -> QPoint:
+        """兼容 QTreeView/viewport 坐标系，避免重复扣减内边距。"""
+        pt = event.position().toPoint()
+        if self.viewport().rect().contains(pt):
+            return pt
+        return self.viewport().mapFrom(self, pt)
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         if not self._drop_enabled:
@@ -874,8 +910,7 @@ class SignalTreeView(QTreeView):
         has_dbc, has_blf, _paths = self._external_urls_kind(event.mimeData())
         if has_dbc or has_blf:
             if has_dbc:
-                vp_pos = self.viewport().mapFrom(self, event.position().toPoint())
-                self.highlight_drop_at_viewport_pos(vp_pos)
+                self.highlight_drop_at_viewport_pos(self._drop_viewport_pos(event))
             event.acceptProposedAction()
             return
         event.ignore()
@@ -887,8 +922,7 @@ class SignalTreeView(QTreeView):
         has_dbc, has_blf, _paths = self._external_urls_kind(event.mimeData())
         if has_dbc or has_blf:
             if has_dbc:
-                vp_pos = self.viewport().mapFrom(self, event.position().toPoint())
-                self.highlight_drop_at_viewport_pos(vp_pos)
+                self.highlight_drop_at_viewport_pos(self._drop_viewport_pos(event))
             event.acceptProposedAction()
             return
         event.ignore()
@@ -906,13 +940,16 @@ class SignalTreeView(QTreeView):
         if (has_dbc or has_blf) and paths:
             ch = None
             if has_dbc:
-                vp_pos = self.viewport().mapFrom(self, event.position().toPoint())
-                ch = self.highlight_drop_at_viewport_pos(vp_pos)
-                if ch is None:
-                    ch = self._drop_hover_channel
+                vp_pos = self._drop_viewport_pos(event)
+                # 仅当鼠标精准落在通道行/DBC 行本身时才直接绑定该通道；落在空白或展开后的信号子节点上时交由弹窗选择通道。
+                idx = self.indexAt(vp_pos)
+                if idx.isValid():
+                    node_type = idx.data(NODE_ROLE)
+                    if node_type in (NODE_CHANNEL, NODE_DBC):
+                        ch = self.highlight_drop_at_viewport_pos(vp_pos)
             self.clear_drop_hover()
-            self.external_files_dropped.emit(paths, ch)
             event.acceptProposedAction()
+            QTimer.singleShot(0, lambda p=list(paths), c=ch: self.external_files_dropped.emit(p, c))
             return
         self.clear_drop_hover()
         event.ignore()
@@ -1009,6 +1046,11 @@ class Worker(QThread):
         try:
             if self.mode == "scan":
                 report = core.scan(self.blf_paths, self.dbc_map, self._progress_bridge)
+            elif self.mode == "parse_dbc":
+                if hasattr(core, "parse_dbc"):
+                    report = core.parse_dbc(self.dbc_map)
+                else:
+                    report = core.scan([], self.dbc_map, None)
             elif self.mode == "series":
                 # Step 16：画图数据只走 series_for_plot（内核侧抽稀），GUI 不解码 BLF。
                 report = core.series_for_plot(self.config)
@@ -1054,28 +1096,49 @@ class Worker(QThread):
         """
         session = core.open_plot_session(self.config, self._progress_bridge)
         try:
+            if self._cancelled:
+                raise RuntimeError("CANCELLED: 用户已取消任务")
             time_format = str(self.config.get("time_format") or "relative_s")
-            info = session.info()
-            # 在 Worker 里一次性探明 absolute 墙钟字符串与 unix 原始偏移；之后切口径
-            # 只改枚举，不再调 info() / view()（E2 ≤16ms）。
-            abs_info = info if time_format == "absolute" else None
-            if abs_info is None:
+            # 使用 O(1) 轻量 time_bounds 探测 absolute 与 unix_s，避免对 2 万信号 DBC 重复 4 次序列化 info()。
+            has_tb = hasattr(session, "time_bounds")
+            if time_format == "absolute":
+                abs_info = session.time_bounds() if has_tb else session.info()
+            else:
                 session.set_time_format("absolute")
-                abs_info = session.info()
+                abs_info = session.time_bounds() if has_tb else session.info()
             if time_format == "unix_s":
-                raw_info = info
+                raw_info = abs_info if time_format == "absolute" else (session.time_bounds() if has_tb else session.info())
             else:
                 session.set_time_format("unix_s")
-                raw_info = session.info()
+                raw_info = session.time_bounds() if has_tb else session.info()
             session.set_time_format(time_format)
             raw_min = float(raw_info.get("t_min") or 0.0)
             raw_max = float(raw_info.get("t_max") or (raw_min + 1.0))
             keys = [str(key) for key in self.initial_keys if key]
             if not keys:
-                keys = [str(item.get("key")) for item in (info.get("signals") or [])
+                info_init = session.info()
+                keys = [str(item.get("key")) for item in (info_init.get("signals") or [])
                         if item.get("cached")][:3]
+            if self._cancelled:
+                raise RuntimeError("CANCELLED: 用户已取消任务")
             if keys:
+                self.progress.emit({
+                    "phase": 3,
+                    "stage": "pyramid",
+                    "done": 0,
+                    "total": len(keys),
+                    "message": f"正在建立曲线索引（{len(keys)} 条信号）…",
+                })
                 session.add_signals(keys)
+                self.progress.emit({
+                    "phase": 3,
+                    "stage": "pyramid",
+                    "done": len(keys),
+                    "total": len(keys),
+                    "message": "曲线索引就绪",
+                })
+            if self._cancelled:
+                raise RuntimeError("CANCELLED: 用户已取消任务")
             stats = session.stats(keys) if keys else []
             info = session.info()
             return {
@@ -1349,6 +1412,7 @@ class _PreviewBlfList(QListWidget):
     files_dropped = Signal(list)
     remove_paths_requested = Signal(list)
     clear_requested = Signal()
+    drop_hover_changed = Signal(bool)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1396,6 +1460,7 @@ class _PreviewBlfList(QListWidget):
                 if fpath and os.path.exists(os.path.dirname(fpath)):
                     act_open = menu.addAction(ui_icons.icon("folder-open", size=13), "打开文件所在目录")
             menu.addSeparator()
+        act_select_all = menu.addAction("全选全部 BLF (Ctrl+A)")
         act_clear = menu.addAction(ui_icons.icon("trash", size=13), "清空全部 BLF 文件")
         chosen = menu.exec(self.viewport().mapToGlobal(pos))
         if act_rm is not None and chosen is act_rm:
@@ -1404,8 +1469,19 @@ class _PreviewBlfList(QListWidget):
             fpath = str(sel[0].data(Qt.ItemDataRole.UserRole) or "")
             if fpath and os.path.exists(os.path.dirname(fpath)):
                 QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(fpath).parent)))
+        elif chosen is act_select_all:
+            self.selectAll()
         elif chosen is act_clear:
             self.clear_requested.emit()
+
+    def _set_drop_active(self, active: bool) -> None:
+        val = bool(active)
+        if bool(self.property("dropActive")) != val:
+            self.setProperty("dropActive", val)
+            self.style().unpolish(self)
+            self.style().polish(self)
+            self.viewport().update()
+        self.drop_hover_changed.emit(val)
 
     def _has_blf_drop(self, mime: QMimeData) -> bool:
         if not self._drop_enabled or not mime.hasUrls():
@@ -1417,19 +1493,36 @@ class _PreviewBlfList(QListWidget):
         return False
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        event.acceptProposedAction() if self._has_blf_drop(event.mimeData()) else event.ignore()
+        if self._has_blf_drop(event.mimeData()):
+            self._set_drop_active(True)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
     def dragMoveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        event.acceptProposedAction() if self._has_blf_drop(event.mimeData()) else event.ignore()
+        if self._has_blf_drop(event.mimeData()):
+            self._set_drop_active(True)
+            event.acceptProposedAction()
+        else:
+            self._set_drop_active(False)
+            event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        self._set_drop_active(False)
+        super().dragLeaveEvent(event)
 
     def dropEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        self._set_drop_active(False)
         if not self._drop_enabled:
             event.ignore()
             return
-        paths = BlfFileTree._blf_paths(event.mimeData())  # noqa: SLF001
-        if paths:
-            self.files_dropped.emit(paths)
+        raw_paths = [
+            url.toLocalFile() for url in event.mimeData().urls()
+            if url.toLocalFile() and (url.toLocalFile().lower().endswith(".blf") or os.path.isdir(url.toLocalFile()))
+        ]
+        if raw_paths:
             event.acceptProposedAction()
+            QTimer.singleShot(0, lambda p=raw_paths: self.files_dropped.emit(p))
         else:
             event.ignore()
 
@@ -1450,7 +1543,11 @@ class MainWindow(QMainWindow):
         self.entry_by_path: dict[str, BlfFileEntry] = {}
         self.dbc_by_channel: dict[int, str] = {}
         self.channel_summary: dict[str, dict] = {}
-        self.scan_worker = self.convert_worker = None
+        #: 独立存储 BLF 扫描与 DBC 解析结果，支持二者真正并行执行并按任意先后顺序合并。
+        self._blf_scan_channels: dict[int, dict] = {}
+        self._dbc_parse_channels: dict[int, dict] = {}
+        self._dbc_parse_target_channels: list[int] | None = None
+        self.scan_worker = self.dbc_worker = self.convert_worker = None
         #: Step 16/18：画图 / HTML 报告的取数线程 + 最近一次上下文。
         self.plot_worker = None
         self._plot_selection: dict | None = None
@@ -1838,6 +1935,7 @@ class MainWindow(QMainWindow):
         side_outer = QVBoxLayout(self.preview_sidebar)
         side_outer.setContentsMargins(0, 0, 0, 0)
         side_outer.setSpacing(0)
+        self._preview_sidebar_layout = side_outer
 
         self.preview_sidebar_splitter = QSplitter(Qt.Orientation.Vertical, self.preview_sidebar)
         self.preview_sidebar_splitter.setObjectName("previewSidebarSplitter")
@@ -1875,7 +1973,7 @@ class MainWindow(QMainWindow):
 
         bh_row.addStretch(1)
 
-        self.btn_blf_accordion_add = QPushButton("+ 添加 BLF", blf_head)
+        self.btn_blf_accordion_add = QPushButton("+ 添加", blf_head)
         self.btn_blf_accordion_add.setObjectName("blfPrimaryAddBtn")
         self.btn_blf_accordion_add.setIcon(ui_icons.icon("folder-plus", size=13))
         self.btn_blf_accordion_add.setIconSize(QSize(13, 13))
@@ -1884,6 +1982,26 @@ class MainWindow(QMainWindow):
         self.btn_blf_accordion_add.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_blf_accordion_add.setToolTip("选择多个 .blf 文件加入队列（Ctrl+O），或直接拖入窗口")
         bh_row.addWidget(self.btn_blf_accordion_add, 0)
+
+        self.btn_blf_parse_toggle = QToolButton(blf_head)
+        self.btn_blf_parse_toggle.setObjectName("parseToggleBtn")
+        self.btn_blf_parse_toggle.setIcon(ui_icons.icon("play", size=12, color=theme_tokens.current().accent))
+        self.btn_blf_parse_toggle.setIconSize(QSize(12, 12))
+        self.btn_blf_parse_toggle.setFixedSize(24, 24)
+        self.btn_blf_parse_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_blf_parse_toggle.setToolTip("开始解析 BLF 文件（手动触发，可与 DBC 并行）")
+        self.btn_blf_parse_toggle.setEnabled(False)
+        bh_row.addWidget(self.btn_blf_parse_toggle, 0)
+
+        self.btn_blf_side_remove = QToolButton(blf_head)
+        self.btn_blf_side_remove.setObjectName("panelActionBtn")
+        self.btn_blf_side_remove.setIcon(ui_icons.icon("remove", size=13))
+        self.btn_blf_side_remove.setIconSize(QSize(13, 13))
+        self.btn_blf_side_remove.setFixedSize(24, 24)
+        self.btn_blf_side_remove.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_blf_side_remove.setToolTip("移除选中的 BLF 文件（支持 Ctrl/Shift 多选，Delete 键）")
+        self.btn_blf_side_remove.setEnabled(False)
+        bh_row.addWidget(self.btn_blf_side_remove, 0)
 
         self.btn_blf_side_clear = QToolButton(blf_head)
         self.btn_blf_side_clear.setObjectName("panelActionBtn")
@@ -1961,12 +2079,12 @@ class MainWindow(QMainWindow):
         dh_row.addWidget(self.preview_btn_add_dbc, 0)
 
         self.preview_btn_rescan = QToolButton(dbc_head)
-        self.preview_btn_rescan.setObjectName("panelActionBtn")
-        self.preview_btn_rescan.setIcon(ui_icons.icon("scan", size=13))
-        self.preview_btn_rescan.setIconSize(QSize(13, 13))
+        self.preview_btn_rescan.setObjectName("parseToggleBtn")
+        self.preview_btn_rescan.setIcon(ui_icons.icon("play", size=12, color=theme_tokens.current().accent))
+        self.preview_btn_rescan.setIconSize(QSize(12, 12))
         self.preview_btn_rescan.setFixedSize(24, 24)
         self.preview_btn_rescan.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.preview_btn_rescan.setToolTip("解析 / 重新扫描 DBC 与 BLF 信号 (F5)")
+        self.preview_btn_rescan.setToolTip("开始解析全部 DBC 信号（右键单个 DBC 可单独解析）")
         dh_row.addWidget(self.preview_btn_rescan, 0)
 
         self.preview_btn_tree_more = QToolButton(dbc_head)
@@ -2043,6 +2161,12 @@ class MainWindow(QMainWindow):
         self.preview_sidebar_splitter.setSizes([138, 330, 230])
 
         side_outer.addWidget(self.preview_sidebar_splitter, 1)
+        # 底部弹性占位：仅在三栏全部折叠时显身，保证三栏标题栏紧贴顶部不整体下移。
+        self._preview_sidebar_bottom_fill = QWidget(self.preview_sidebar)
+        self._preview_sidebar_bottom_fill.setObjectName("previewSidebarBottomFill")
+        self._preview_sidebar_bottom_fill.setStyleSheet("background: transparent;")
+        self._preview_sidebar_bottom_fill.setVisible(False)
+        side_outer.addWidget(self._preview_sidebar_bottom_fill, 0)
         self.preview_splitter.addWidget(self.preview_sidebar)
 
         # 右侧嵌入波形工作区（直到底边，零底栏）
@@ -2103,6 +2227,16 @@ class MainWindow(QMainWindow):
         self.lbl_file_size = QLabel("", q_head)
         self.lbl_file_size.setObjectName("hintLabel")
         qh_row.addWidget(self.lbl_file_size, 0)
+
+        self.btn_queue_parse_toggle = QToolButton(q_head)
+        self.btn_queue_parse_toggle.setObjectName("parseToggleBtn")
+        self.btn_queue_parse_toggle.setIcon(ui_icons.icon("play", size=12, color=theme_tokens.current().accent))
+        self.btn_queue_parse_toggle.setIconSize(QSize(12, 12))
+        self.btn_queue_parse_toggle.setFixedSize(26, 26)
+        self.btn_queue_parse_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_queue_parse_toggle.setToolTip("开始解析 BLF 文件（手动触发，可与 DBC 并行）")
+        self.btn_queue_parse_toggle.setEnabled(False)
+        qh_row.addWidget(self.btn_queue_parse_toggle, 0)
 
         self.btn_queue_remove = QToolButton(q_head)
         self.btn_queue_remove.setObjectName("panelActionBtn")
@@ -2226,6 +2360,15 @@ class MainWindow(QMainWindow):
             ui_icons.icon("scan", size=13), "重新扫描信号 (F5)")
         self._tree_more_menu.addSeparator()
         self._tree_more_menu.addAction(self.act_clear_dbc)
+
+        self.btn_convert_dbc_parse = QToolButton(local_bar)
+        self.btn_convert_dbc_parse.setObjectName("parseToggleBtn")
+        self.btn_convert_dbc_parse.setIcon(ui_icons.icon("play", size=12, color=theme_tokens.current().accent))
+        self.btn_convert_dbc_parse.setIconSize(QSize(12, 12))
+        self.btn_convert_dbc_parse.setFixedSize(26, 26)
+        self.btn_convert_dbc_parse.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_convert_dbc_parse.setToolTip("开始解析全部 DBC 信号（右键单个 DBC 可单独解析）")
+        lb_row.addWidget(self.btn_convert_dbc_parse, 0)
 
         self.btn_tree_more = QToolButton(local_bar)
         self.btn_tree_more.setObjectName("panelActionBtn")
@@ -2865,18 +3008,39 @@ class MainWindow(QMainWindow):
             panel.setMinimumHeight(self._sidebar_min_heights[section])
             panel.setMaximumHeight(16777215)
 
-        total_h = sum(cur_sizes) if len(cur_sizes) == 3 and sum(cur_sizes) > 120 else max(
-            420, self.preview_sidebar_splitter.height() or 698
+        expanded = [i for i, name in enumerate(order) if not self._sidebar_collapsed[name]]
+        bottom_fill = getattr(self, "_preview_sidebar_bottom_fill", None)
+        side_lay = getattr(self, "_preview_sidebar_layout", None)
+        if not expanded:
+            # 三栏全部折叠：锁定分栏器高度并展开底部占位，避免 QSplitter 把三栏整体下移露出上方空白。
+            collapsed_h = header_h * 3 + self.preview_sidebar_splitter.handleWidth() * 2
+            self.preview_sidebar_splitter.setMaximumHeight(collapsed_h)
+            self.preview_sidebar_splitter.setSizes([header_h, header_h, header_h])
+            if bottom_fill is not None and side_lay is not None:
+                bottom_fill.setVisible(True)
+                side_lay.setStretchFactor(self.preview_sidebar_splitter, 0)
+                side_lay.setStretchFactor(bottom_fill, 1)
+            return
+
+        if bottom_fill is not None and side_lay is not None:
+            bottom_fill.setVisible(False)
+            side_lay.setStretchFactor(self.preview_sidebar_splitter, 1)
+            side_lay.setStretchFactor(bottom_fill, 0)
+        self.preview_sidebar_splitter.setMaximumHeight(16777215)
+
+        sidebar_h = self.preview_sidebar.height() if self.preview_sidebar.height() > 160 else 0
+        total_h = (
+            sum(cur_sizes)
+            if len(cur_sizes) == 3 and sum(cur_sizes) > 160
+            else max(420, sidebar_h or self.preview_sidebar_splitter.height() or 698)
         )
         new_sizes = [header_h if self._sidebar_collapsed[name] else 0 for name in order]
-        expanded = [i for i, name in enumerate(order) if not self._sidebar_collapsed[name]]
-        if expanded:
-            used = sum(new_sizes)
-            avail = max(len(expanded) * 90, total_h - used)
-            saved = [max(self._sidebar_min_heights[order[i]], self._sidebar_saved_heights[order[i]]) for i in expanded]
-            saved_sum = max(1, sum(saved))
-            for i, sh in zip(expanded, saved):
-                new_sizes[i] = max(self._sidebar_min_heights[order[i]], int(round(avail * sh / saved_sum)))
+        used = sum(new_sizes)
+        avail = max(len(expanded) * 90, total_h - used)
+        saved = [max(self._sidebar_min_heights[order[i]], self._sidebar_saved_heights[order[i]]) for i in expanded]
+        saved_sum = max(1, sum(saved))
+        for i, sh in zip(expanded, saved):
+            new_sizes[i] = max(self._sidebar_min_heights[order[i]], int(round(avail * sh / saved_sum)))
         self.preview_sidebar_splitter.setSizes(new_sizes)
 
     def _toggle_sidebar_section(self, section: str) -> None:
@@ -3049,6 +3213,8 @@ class MainWindow(QMainWindow):
         self.btn_convert_params.setIcon(ui_icons.icon("sliders-h", size=13))
         self.btn_cancel_task.setIcon(ui_icons.icon("x", size=13, color=pal.error))
         self.btn_blf_accordion_add.setIcon(ui_icons.icon("folder-plus", size=13))
+        if hasattr(self, "btn_blf_side_remove"):
+            self.btn_blf_side_remove.setIcon(ui_icons.icon("remove", size=13))
         self.btn_blf_side_clear.setIcon(ui_icons.icon("trash", size=13))
         self.btn_blf_collapse.setIcon(
             ui_icons.icon("chevron-right" if self._sidebar_collapsed.get("blf") else "chevron-down", size=12)
@@ -3057,7 +3223,7 @@ class MainWindow(QMainWindow):
             ui_icons.icon("chevron-right" if self._sidebar_collapsed.get("dbc") else "chevron-down", size=12)
         )
         self.preview_btn_add_dbc.setIcon(ui_icons.icon("file-dbc", size=13))
-        self.preview_btn_rescan.setIcon(ui_icons.icon("scan", size=13))
+        self._sync_parse_toggle_buttons()
         self.preview_btn_tree_more.setIcon(ui_icons.icon("more", size=13))
         self._act_check_visible.setIcon(ui_icons.icon("file-dbc", size=13))
         self._act_uncheck_all.setIcon(ui_icons.icon("remove", size=13))
@@ -3137,16 +3303,23 @@ class MainWindow(QMainWindow):
         )
         self.btn_blf_accordion_add.clicked.connect(self.add_blf_dialog)
         self.btn_blf_empty_add.clicked.connect(self.add_blf_dialog)
+        self.btn_blf_parse_toggle.clicked.connect(self._toggle_parse_blf)
+        self.btn_blf_side_remove.clicked.connect(self._remove_selected_preview_blf)
         self.btn_blf_side_clear.clicked.connect(self.clear_files)
         self.blf_side_list.files_dropped.connect(self.add_blf_paths)
         self.blf_side_list.remove_paths_requested.connect(self._remove_files_by_paths)
         self.blf_side_list.clear_requested.connect(self.clear_files)
+        self.blf_side_list.itemSelectionChanged.connect(self._sync_blf_selection_buttons)
+        self.blf_side_list.drop_hover_changed.connect(self._set_blf_drop_active)
 
         self.preview_btn_add_dbc.clicked.connect(self.add_dbc_quick_dialog)
         self.preview_search_edit.textChanged.connect(self._on_preview_search_changed)
         self.preview_btn_only_checked.toggled.connect(self._on_preview_only_checked_toggled)
         self.preview_btn_hide_zero.toggled.connect(self._on_preview_hide_zero_toggled)
-        self.preview_btn_rescan.clicked.connect(self.start_parse_signals)
+        self.preview_btn_rescan.clicked.connect(self._toggle_parse_dbc)
+        self.btn_queue_parse_toggle.clicked.connect(self._toggle_parse_blf)
+        self.btn_convert_dbc_parse.clicked.connect(self._toggle_parse_dbc)
+        self.file_tree.itemSelectionChanged.connect(self._sync_blf_selection_buttons)
         self.preview_splitter.splitterMoved.connect(self._on_preview_splitter_moved)
 
         self.selected_panel.visibility_toggled.connect(self._on_selected_visibility_toggled)
@@ -3354,10 +3527,18 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001
             pass
 
-    def _is_busy(self) -> bool:
+    def _is_blf_scanning(self) -> bool:
+        return bool(self.scan_worker and self.scan_worker.isRunning())
+
+    def _is_dbc_parsing(self) -> bool:
+        return bool(self.dbc_worker and self.dbc_worker.isRunning())
+
+    def _is_export_or_preview_busy(self) -> bool:
         return bool(self.convert_worker and self.convert_worker.isRunning()) or bool(
-            self.scan_worker and self.scan_worker.isRunning()) or bool(
             self.plot_worker and self.plot_worker.isRunning())
+
+    def _is_busy(self) -> bool:
+        return self._is_export_or_preview_busy() or self._is_blf_scanning() or self._is_dbc_parsing()
 
     def _notify_preview_inputs_changed(self) -> None:
         if hasattr(self, "btn_convert") and self.btn_convert.state() == "done":
@@ -3371,23 +3552,11 @@ class MainWindow(QMainWindow):
             pass
 
     def _schedule_auto_parse(self) -> None:
-        """交互态下只要存在已绑定 DBC（即使尚未添加 BLF）即自动防抖解析信号树；添加 BLF 后同步补扫真实帧数。"""
-        if self.quiet_dialogs or not self.isVisible() or not KERNEL_READY:
-            return
-        if not self._merged_dbc_map():
-            return
-        if self._is_busy():
-            if self.scan_worker is not None and self.scan_worker.isRunning():
-                self._rescan_pending = True
-            return
-        self._auto_parse_timer.start()
+        """已取消自动解析：BLF 与 DBC 均通过顶部 ▶/■ 按钮或右键手动触发解析。"""
+        return
 
     def _on_auto_parse_timeout(self) -> None:
-        if (self.quiet_dialogs or not self.isVisible() or not KERNEL_READY
-                or self._is_busy()):
-            return
-        if self._merged_dbc_map():
-            self.start_parse_signals()
+        return
 
     def _on_auto_preview_timeout(self) -> None:
         # 预览加载已改为显式点击「开始预览」，绝不自动触发 BLF 解码导入
@@ -3496,83 +3665,118 @@ class MainWindow(QMainWindow):
             elif raw.lower().endswith(".blf"):
                 expanded.append(raw)
         added = 0
-        for raw in expanded:
-            path = str(Path(raw).resolve())
-            if path in self.entry_by_path:
-                continue
-            try:
-                size = os.path.getsize(path)
-            except OSError:
-                size = 0
-            entry = BlfFileEntry(path=path, size=size)
-            item = QTreeWidgetItem([entry.name, human_size(size), STATUS_PENDING])
-            item.setToolTip(0, path)
-            item.setForeground(2, _status_color(STATUS_PENDING))
-            entry.item = item
-            self.file_tree.addTopLevelItem(item)
-            self.entries.append(entry); self.entry_by_path[path] = entry
-            added += 1
+        self.file_tree.setUpdatesEnabled(False)
+        try:
+            for raw in expanded:
+                path = str(Path(raw).resolve())
+                if path in self.entry_by_path:
+                    continue
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    size = 0
+                entry = BlfFileEntry(path=path, size=size)
+                item = QTreeWidgetItem([entry.name, human_size(size), STATUS_PENDING])
+                item.setToolTip(0, path)
+                item.setForeground(2, _status_color(STATUS_PENDING))
+                entry.item = item
+                self.file_tree.addTopLevelItem(item)
+                self.entries.append(entry)
+                self.entry_by_path[path] = entry
+                added += 1
+        finally:
+            self.file_tree.setUpdatesEnabled(True)
         if added:
             self._remember_dir("last_blf_dir", expanded[0])
-            self._notify(f"已加入 {added} 个 BLF，共 {len(self.entries)} 个待处理")
+            self._notify(f"已加入 {added} 个 BLF（共 {len(self.entries)} 个），点击顶部 ▶ 开始解析")
             self._notify_preview_inputs_changed()
-            self._schedule_auto_parse()
         self._sync_file_panel_meta()
         self._refresh_action_state()
         return added
 
     def _remove_files_by_paths(self, paths: list[str]) -> None:
-        """批量按路径移除 BLF 文件（供预览侧栏 Delete 键 / 右键菜单调用）。"""
-        if self._is_busy() or not paths:
+        """批量按路径移除 BLF 文件（允许在 BLF/DBC 解析中直接删除；仅导出/预览取数期间锁定）。"""
+        if self._is_export_or_preview_busy() or not paths:
             return
-        removed = 0
-        for path in list(dict.fromkeys(paths)):
-            entry = self.entry_by_path.pop(path, None)
-            if entry is None:
-                continue
-            if entry.item is not None:
-                idx = self.file_tree.indexOfTopLevelItem(entry.item)
-                if idx >= 0:
-                    self.file_tree.takeTopLevelItem(idx)
-            if entry in self.entries:
-                self.entries.remove(entry)
-            removed += 1
-        if removed:
-            self._notify(f"已移除 {removed} 个 BLF，剩余 {len(self.entries)} 个")
-            self._notify_preview_inputs_changed()
-            self._sync_file_panel_meta()
-            self._refresh_action_state()
+        removed_paths: list[str] = []
+        self.file_tree.setUpdatesEnabled(False)
+        try:
+            for path in list(dict.fromkeys(paths)):
+                entry = self.entry_by_path.pop(path, None)
+                if entry is None:
+                    continue
+                if entry.item is not None:
+                    idx = self.file_tree.indexOfTopLevelItem(entry.item)
+                    if idx >= 0:
+                        self.file_tree.takeTopLevelItem(idx)
+                if entry in self.entries:
+                    self.entries.remove(entry)
+                removed_paths.append(path)
+        finally:
+            self.file_tree.setUpdatesEnabled(True)
+        if not removed_paths:
+            return
+        stopped_scan = False
+        if self._is_blf_scanning():
+            # 若删除了当前正在扫描的 BLF，立即中止旧扫描批次以免脏帧数写回，剩余文件保持待解析状态。
+            running_paths = set(getattr(self.scan_worker, "blf_paths", []) or [])
+            if not self.entries or any(p in running_paths for p in removed_paths):
+                self.stop_parse_blf(silent=True)
+                stopped_scan = True
+        if not self.entries:
+            self._blf_scan_channels.clear()
+            self._rebuild_channel_summary()
+            self._populate_signal_tree()
+        extra = "（当前 BLF 解析已停止，可点击 ▶ 重新解析）" if stopped_scan else ""
+        self._notify(f"已移除 {len(removed_paths)} 个 BLF，剩余 {len(self.entries)} 个{extra}")
+        self._notify_preview_inputs_changed()
+        self._sync_file_panel_meta()
+        self._refresh_action_state()
 
     def _remove_single_file(self, path: str) -> None:
         self._remove_files_by_paths([path])
 
+    def _remove_selected_preview_blf(self) -> None:
+        """点击预览侧栏顶部移除按钮：批量删除多选中的 BLF 文件。"""
+        if not hasattr(self, "blf_side_list"):
+            return
+        paths = [
+            str(it.data(Qt.ItemDataRole.UserRole) or "")
+            for it in self.blf_side_list.selectedItems()
+            if it is not None and it.data(Qt.ItemDataRole.UserRole)
+        ]
+        if not paths:
+            self._notify("请先在列表中选中要移除的 BLF 文件（支持 Ctrl / Shift 多选）")
+            return
+        self._remove_files_by_paths(paths)
+
     def remove_selected_files(self) -> None:
-        if self._is_busy():
+        if self._is_export_or_preview_busy():
             return
         items = self.file_tree.selectedItems()
         if not items:
             self._notify("未选中任何文件")
             return
+        paths: list[str] = []
         for item in items:
-            index = self.file_tree.indexOfTopLevelItem(item)
-            if index < 0:
-                continue
             entry = next((e for e in self.entries if e.item is item), None)
-            self.file_tree.takeTopLevelItem(index)
             if entry is not None:
-                self.entries.remove(entry)
-                self.entry_by_path.pop(entry.path, None)
-        self._notify(f"剩余 {len(self.entries)} 个待处理 BLF")
-        self._notify_preview_inputs_changed()
-        self._sync_file_panel_meta()
-        self._refresh_action_state()
+                paths.append(entry.path)
+        if paths:
+            self._remove_files_by_paths(paths)
 
     def clear_files(self) -> None:
-        if self._is_busy():
+        if self._is_export_or_preview_busy():
             return
         prev_paths = [e.path for e in self.entries]
+        if self._is_blf_scanning():
+            self.stop_parse_blf(silent=True)
         self.file_tree.clear()
-        self.entries.clear(); self.entry_by_path.clear()
+        self.entries.clear()
+        self.entry_by_path.clear()
+        self._blf_scan_channels.clear()
+        self._rebuild_channel_summary()
+        self._populate_signal_tree()
         if prev_paths:
             self._notify(
                 f"已清空 {len(prev_paths)} 个 BLF 文件",
@@ -3611,14 +3815,34 @@ class MainWindow(QMainWindow):
         else:
             self.btn_presets.setText("配置 ▾")
 
+    def _sync_blf_selection_buttons(self) -> None:
+        """同步 BLF 批量移除按钮的可用状态与选中数量提示（解析中同样支持删除）。"""
+        locked = self._is_export_or_preview_busy()
+        if hasattr(self, "btn_blf_side_remove") and hasattr(self, "blf_side_list"):
+            sel_n = len(self.blf_side_list.selectedItems())
+            self.btn_blf_side_remove.setEnabled(sel_n > 0 and not locked)
+            self.btn_blf_side_remove.setToolTip(
+                f"移除选中的 {sel_n} 个 BLF 文件（Delete）" if sel_n > 0
+                else "移除选中的 BLF 文件（支持 Ctrl/Shift 多选，Delete 键）"
+            )
+        if hasattr(self, "btn_queue_remove"):
+            sel_q = len(self.file_tree.selectedItems())
+            self.btn_queue_remove.setEnabled((sel_q > 0 or bool(self.entries)) and not locked)
+            self.btn_queue_remove.setToolTip(
+                f"移除选中的 {sel_q} 个 BLF 文件（Delete）" if sel_q > 0
+                else "移除选中的 BLF 文件（Delete）"
+            )
+
     def _sync_blf_accordion(self) -> None:
-        """同步预览侧栏平级「BLF 文件」栏：徽标、空态虚线按钮与带删除按钮的列表。"""
+        """同步预览侧栏平级「BLF 文件」栏：徽标、空态虚线按钮与带多选/删除的列表（零闪烁）。"""
         if not hasattr(self, "blf_side_list"):
             return
         count = len(self.entries)
         total = sum(e.size for e in self.entries)
+        locked = self._is_export_or_preview_busy()
         if hasattr(self, "lbl_blf_side_badge"):
-            self.lbl_blf_side_badge.setText(str(count))
+            if not self._is_blf_scanning():
+                self.lbl_blf_side_badge.setText(str(count))
             self.lbl_blf_side_badge.setToolTip(
                 f"已添加 {count} 个 BLF 文件（共 {human_size(total)}）" if count else "尚未添加 BLF 文件"
             )
@@ -3626,42 +3850,53 @@ class MainWindow(QMainWindow):
             self.lbl_blf_side_badge.style().unpolish(self.lbl_blf_side_badge)
             self.lbl_blf_side_badge.style().polish(self.lbl_blf_side_badge)
         if hasattr(self, "btn_blf_side_clear"):
-            self.btn_blf_side_clear.setEnabled(count > 0 and not self._is_busy())
+            self.btn_blf_side_clear.setEnabled(count > 0 and not locked)
 
-        self.blf_side_list.clear()
-        if count == 0:
-            self._blf_side_stack.setCurrentIndex(0)
-        else:
-            self._blf_side_stack.setCurrentIndex(1)
-            for entry in self.entries:
-                li = QListWidgetItem(self.blf_side_list)
-                li.setData(Qt.ItemDataRole.UserRole, entry.path)
-                li.setSizeHint(QSize(0, 28))
-                row_w = QWidget(self.blf_side_list)
-                row_w.setObjectName("blfMiniRow")
-                rl = QHBoxLayout(row_w)
-                rl.setContentsMargins(8, 2, 4, 2)
-                rl.setSpacing(6)
-                name_lbl = _ElidedLabel(entry.name, row_w)
-                name_lbl.setObjectName("blfMiniName")
-                name_lbl.setToolTip(entry.path)
-                rl.addWidget(name_lbl, 1)
-                size_lbl = QLabel(human_size(entry.size), row_w)
-                size_lbl.setObjectName("blfMiniSize")
-                rl.addWidget(size_lbl, 0)
-                rm_btn = QToolButton(row_w)
-                rm_btn.setObjectName("blfMiniRemoveBtn")
-                rm_btn.setIcon(ui_icons.icon("x", size=11))
-                rm_btn.setIconSize(QSize(11, 11))
-                rm_btn.setFixedSize(20, 20)
-                rm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                rm_btn.setToolTip(f"删除 {entry.name}")
-                rm_btn.clicked.connect(
-                    lambda _c=False, p=entry.path: self._remove_single_file(p)
-                )
-                rl.addWidget(rm_btn, 0)
-                self.blf_side_list.addItem(li)
-                self.blf_side_list.setItemWidget(li, row_w)
+        # 保留多选状态，批量关闭重绘后再一次性切换栈页，彻底消除拖拽后短暂空白闪烁。
+        prev_selected = {
+            str(it.data(Qt.ItemDataRole.UserRole) or "")
+            for it in self.blf_side_list.selectedItems()
+            if it is not None
+        }
+        self.blf_side_list.setUpdatesEnabled(False)
+        try:
+            self.blf_side_list.clear()
+            if count > 0:
+                for entry in self.entries:
+                    li = QListWidgetItem(self.blf_side_list)
+                    li.setData(Qt.ItemDataRole.UserRole, entry.path)
+                    li.setSizeHint(QSize(0, 28))
+                    row_w = QWidget(self.blf_side_list)
+                    row_w.setObjectName("blfMiniRow")
+                    rl = QHBoxLayout(row_w)
+                    rl.setContentsMargins(8, 2, 4, 2)
+                    rl.setSpacing(6)
+                    name_lbl = _ElidedLabel(entry.name, row_w)
+                    name_lbl.setObjectName("blfMiniName")
+                    name_lbl.setToolTip(f"{entry.path}\n状态：{entry.status}")
+                    rl.addWidget(name_lbl, 1)
+                    size_lbl = QLabel(human_size(entry.size), row_w)
+                    size_lbl.setObjectName("blfMiniSize")
+                    rl.addWidget(size_lbl, 0)
+                    rm_btn = QToolButton(row_w)
+                    rm_btn.setObjectName("blfMiniRemoveBtn")
+                    rm_btn.setIcon(ui_icons.icon("x", size=11))
+                    rm_btn.setIconSize(QSize(11, 11))
+                    rm_btn.setFixedSize(20, 20)
+                    rm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                    rm_btn.setToolTip(f"删除 {entry.name}")
+                    rm_btn.setEnabled(not locked)
+                    rm_btn.clicked.connect(
+                        lambda _c=False, p=entry.path: self._remove_single_file(p)
+                    )
+                    rl.addWidget(rm_btn, 0)
+                    self.blf_side_list.setItemWidget(li, row_w)
+                    if entry.path in prev_selected:
+                        li.setSelected(True)
+        finally:
+            self.blf_side_list.setUpdatesEnabled(True)
+        self._blf_side_stack.setCurrentIndex(0 if count == 0 else 1)
+        self._sync_blf_selection_buttons()
         self._sync_preview_start_state()
 
     def _sync_file_panel_meta(self) -> None:
@@ -3813,31 +4048,54 @@ class MainWindow(QMainWindow):
         channel = int(item.data(CH_ROLE) or 0)
         has_dbc = channel in self.dbc_by_channel or kind == NODE_DBC
         dbc_path = self.dbc_by_channel.get(channel) or str(item.data(DBC_PATH_ROLE) or "")
+        locked = self._is_export_or_preview_busy()
+        pal = theme_tokens.current()
         menu = QMenu(self.signal_view)
+        act_parse_one = None
+        if has_dbc:
+            act_parse_one = menu.addAction(
+                ui_icons.icon("play", size=12, color=pal.accent),
+                f"解析 Ch{channel} 的 DBC",
+            )
+            act_parse_one.setEnabled(KERNEL_READY and not locked and not self._is_dbc_parsing())
+            menu.addSeparator()
         act_bind = menu.addAction(
             ui_icons.icon("file-dbc"),
             "更换 DBC…" if has_dbc else "添加 DBC…",
         )
+        act_bind.setEnabled(not locked)
         act_remove = None
         act_open_dir = None
         if has_dbc:
             act_remove = menu.addAction(ui_icons.icon("remove"), f"移除 Ch{channel} 的 DBC")
+            act_remove.setEnabled(not locked)
             if dbc_path and os.path.exists(os.path.dirname(dbc_path)):
                 act_open_dir = menu.addAction(ui_icons.icon("folder-open"), "打开 DBC 所在目录")
         chosen = menu.exec(self.signal_view.viewport().mapToGlobal(pos))
-        if chosen is act_bind:
+        if act_parse_one is not None and chosen is act_parse_one:
+            self.start_parse_dbc(channels=[channel])
+        elif chosen is act_bind:
             self.add_dbc_dialog(channel)
         elif act_remove is not None and chosen is act_remove:
             self.remove_channel_dbc(channel)
         elif act_open_dir is not None and chosen is act_open_dir:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(dbc_path).parent)))
 
+    def _next_unbound_channel(self) -> int:
+        """返回首个未绑定 DBC 的通道号（1~64），全部已绑定时返回 1。"""
+        candidates = sorted(set(self.channel_slots or []) | set(range(1, 65)))
+        for ch in candidates:
+            if 1 <= ch <= 64 and ch not in self.dbc_by_channel:
+                return int(ch)
+        return 1
+
     def bind_dbc_to_channel(self, channel: int, path: str) -> None:
-        """程序化/拖拽/弹窗共用的通道 DBC 绑定入口（支持 Ch1~Ch64）。"""
+        """程序化/拖拽/弹窗共用的通道 DBC 绑定入口（支持 Ch1~Ch64；不自动触发解析）。"""
         resolved = str(Path(path).resolve())
         channel = int(channel)
         self.dbc_by_channel[channel] = resolved
         self.missing_dbc_channels.discard(channel)
+        self._dbc_parse_channels.pop(channel, None)
         self._remember_dir("last_dbc_dir", resolved)
         ch_item = self._channel_item(channel)
         prev_guard = self._checks_guard
@@ -3854,26 +4112,23 @@ class MainWindow(QMainWindow):
         self._sync_select_all_checkbox()
         self._refresh_action_state()
         self._notify_preview_inputs_changed()
-        self._notify(f"已为 Ch{channel} 绑定 DBC：{os.path.basename(resolved)}")
-        self._schedule_auto_parse()
+        self._notify(f"已为 Ch{channel} 绑定 DBC：{os.path.basename(resolved)}（点击顶部 ▶ 或右键单独解析）")
 
     def add_dbc_quick_dialog(self) -> None:
-        """点击「+ DBC」快捷按钮：自动定位当前选中通道或首个未绑定通道并弹出 DBC 选择框。"""
+        """点击「+ 添加 DBC」：若当前选中了未绑定通道则使用该通道，否则自动定位首个未绑定通道。"""
         if self._sidebar_collapsed.get("dbc"):
             self.set_sidebar_section_collapsed("dbc", False)
         target_ch: int | None = None
         idx = self.signal_view.currentIndex()
         if idx.isValid():
             item = self._source_item_from_view_index(idx)
-            if item is not None and item.data(CH_ROLE) is not None:
-                target_ch = int(item.data(CH_ROLE))
+            if (item is not None and item.data(NODE_ROLE) == NODE_CHANNEL
+                    and item.data(CH_ROLE) is not None):
+                ch_cand = int(item.data(CH_ROLE))
+                if ch_cand not in self.dbc_by_channel:
+                    target_ch = ch_cand
         if target_ch is None:
-            for ch in sorted(self.channel_slots or range(1, len(CHANNEL_CHOICES) + 1)):
-                if ch not in self.dbc_by_channel:
-                    target_ch = int(ch)
-                    break
-        if target_ch is None:
-            target_ch = 1
+            target_ch = self._next_unbound_channel()
         self.add_dbc_dialog(target_ch)
 
     def add_dbc_dialog(self, channel: int) -> None:
@@ -3891,8 +4146,8 @@ class MainWindow(QMainWindow):
         channel = int(channel)
         self.dbc_by_channel.pop(channel, None)
         self.missing_dbc_channels.discard(channel)
-        self.channel_summary.pop(str(channel), None)
-        self.channel_summary.pop(channel, None)
+        self._dbc_parse_channels.pop(channel, None)
+        self._rebuild_channel_summary()
         self._remove_dbc_nodes(channel)
         ch_item = self._channel_item(channel)
         prev_guard = self._checks_guard
@@ -3981,7 +4236,8 @@ class MainWindow(QMainWindow):
             return
         self.dbc_by_channel.clear()
         self.missing_dbc_channels.clear()
-        self.channel_summary.clear()
+        self._dbc_parse_channels.clear()
+        self._rebuild_channel_summary()
         removed = self._remove_dbc_nodes()
         self._checks_guard = True
         try:
@@ -4378,8 +4634,8 @@ class MainWindow(QMainWindow):
         worker.finished.connect(on_done)
         worker.start()
 
-    def _mark_dbc_nodes_status(self, status: str) -> None:
-        """批量更新树中 DBC 节点的当前状态文案（如开始扫描时标为「解析中…」）。"""
+    def _mark_dbc_nodes_status(self, status: str, channels: set[int] | None = None) -> None:
+        """更新树中 DBC 节点的当前状态文案（支持限定指定通道集合）。"""
         pal = theme_tokens.current()
         prev = self._checks_guard
         self._checks_guard = True
@@ -4387,6 +4643,9 @@ class MainWindow(QMainWindow):
             for row in range(self.signal_model.rowCount()):
                 ch_item = self.signal_model.item(row)
                 if ch_item is None:
+                    continue
+                ch_num = int(ch_item.data(CH_ROLE) or 0)
+                if channels is not None and ch_num not in channels:
                     continue
                 for idx in range(ch_item.rowCount()):
                     sub = ch_item.child(idx)
@@ -4408,8 +4667,185 @@ class MainWindow(QMainWindow):
             self._checks_guard = prev
         self.signal_view.viewport().update()
 
+    def _sync_parse_toggle_buttons(self) -> None:
+        """同步 BLF 与 DBC 两栏顶部的 ▶（开始解析）/ ■（红色停止解析）图标按钮状态。"""
+        pal = theme_tokens.current()
+        locked = self._is_export_or_preview_busy()
+        blf_running = self._is_blf_scanning()
+        dbc_running = self._is_dbc_parsing()
+        stop_color = "#EF4444"
+
+        for btn in (getattr(self, "btn_blf_parse_toggle", None),
+                    getattr(self, "btn_queue_parse_toggle", None)):
+            if btn is None:
+                continue
+            btn.setProperty("parsing", blf_running)
+            if blf_running:
+                btn.setIcon(ui_icons.icon("stop", size=11, color=stop_color))
+                btn.setToolTip("停止解析 BLF 文件")
+                btn.setEnabled(True)
+            else:
+                btn.setIcon(ui_icons.icon("play", size=12, color=pal.accent))
+                btn.setToolTip("开始解析 BLF 文件（手动触发，可与 DBC 并行）")
+                btn.setEnabled(KERNEL_READY and bool(self.entries) and not locked)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+        has_dbc = bool(self.dbc_by_channel or self._collect_dbc_by_channel())
+        for btn in (getattr(self, "preview_btn_rescan", None),
+                    getattr(self, "btn_convert_dbc_parse", None)):
+            if btn is None:
+                continue
+            btn.setProperty("parsing", dbc_running)
+            if dbc_running:
+                btn.setIcon(ui_icons.icon("stop", size=11, color=stop_color))
+                btn.setToolTip("停止解析 DBC")
+                btn.setEnabled(True)
+            else:
+                btn.setIcon(ui_icons.icon("play", size=12, color=pal.accent))
+                btn.setToolTip("开始解析全部 DBC 信号（右键单个 DBC 可单独解析）")
+                btn.setEnabled(KERNEL_READY and has_dbc and not locked)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def _rebuild_channel_summary(self) -> None:
+        """把独立的 BLF 观测结果与 DBC 解析结果合并为统一的 ``self.channel_summary``。"""
+        merged: dict[str, dict] = {}
+        all_channels = sorted(set(self._blf_scan_channels.keys()) | set(self._dbc_parse_channels.keys()))
+        for ch in all_channels:
+            blf_ch = self._blf_scan_channels.get(ch) or {}
+            dbc_ch = self._dbc_parse_channels.get(ch) or {}
+            blf_msgs_by_id: dict[int, dict] = {
+                int(m.get("id", 0)): dict(m)
+                for m in (blf_ch.get("messages") or [])
+            }
+            dbc_msgs_by_id: dict[int, dict] = {
+                int(m.get("id", 0)): dict(m)
+                for m in (dbc_ch.get("messages") or [])
+            }
+            dbc_error = dbc_ch.get("dbc_error")
+            dbc_path = dbc_ch.get("dbc") or self.dbc_by_channel.get(ch)
+            dbc_note = dbc_ch.get("dbc_note")
+
+            messages_out: list[dict] = []
+            if not dbc_error:
+                # 合并所有 DBC 报文（附带 BLF 真实帧数/周期）以及仅在 BLF 中出现的未定义报文。
+                all_ids = sorted(set(dbc_msgs_by_id.keys()) | set(blf_msgs_by_id.keys()))
+                for mid in all_ids:
+                    dm = dbc_msgs_by_id.get(mid)
+                    bm = blf_msgs_by_id.get(mid)
+                    if dm is not None and bm is not None:
+                        item = dict(dm)
+                        item["frame_count"] = int(bm.get("frame_count", 0) or 0)
+                        item["cycle_ms"] = bm.get("cycle_ms")
+                        item["is_fd"] = bool(bm.get("is_fd", item.get("is_fd", False)))
+                        messages_out.append(item)
+                    elif dm is not None:
+                        messages_out.append(dict(dm))
+                    elif bm is not None:
+                        messages_out.append(dict(bm))
+            merged[str(ch)] = {
+                "dbc": dbc_ch.get("dbc") if ch in self._dbc_parse_channels else None,
+                "dbc_error": dbc_error,
+                "dbc_note": dbc_note,
+                "messages": messages_out,
+            }
+        self.channel_summary = merged
+
+    def _toggle_parse_blf(self) -> None:
+        if self._is_blf_scanning():
+            self.stop_parse_blf()
+        else:
+            self.start_parse_blf()
+
+    def _toggle_parse_dbc(self) -> None:
+        if self._is_dbc_parsing():
+            self.stop_parse_dbc()
+        else:
+            self.start_parse_dbc()
+
+    def start_parse_blf(self) -> None:
+        """手动开始解析 BLF 文件（独立线程，绝不阻塞 DBC 解析或操作）。"""
+        if not KERNEL_READY:
+            self._notify(KERNEL_MISSING_TEXT, level="warning")
+            return
+        if not self.entries:
+            self._notify("请先添加至少一个 BLF 文件")
+            return
+        if self._is_export_or_preview_busy():
+            self._notify("当前正在转换或预览，请稍候")
+            return
+        if self._is_blf_scanning():
+            return
+        self._mark_all(STATUS_PARSING)
+        self._begin_determinate("正在解析 BLF…")
+        if hasattr(self, "lbl_blf_side_badge"):
+            self.lbl_blf_side_badge.setText("0%")
+        self._notify(f"开始并行扫描 {len(self.entries)} 个 BLF 文件…")
+        # 仅扫描 BLF（不传 DBC），与独立 DBC 解析线程完全解耦、真正并行。
+        self.scan_worker = Worker("scan", blf_paths=[e.path for e in self.entries],
+                                  dbc_map={}, parent=self)
+        self._spawn(self.scan_worker, self._on_scan_progress, self._on_scan_ok,
+                    self._on_scan_failed, self._on_scan_thread_done)
+        self._refresh_action_state()
+
+    def stop_parse_blf(self, *, silent: bool = False) -> None:
+        """立即请求停止正在运行的 BLF 解析任务。"""
+        if self.scan_worker is not None and self.scan_worker.isRunning():
+            self.scan_worker.cancel()
+            if not silent:
+                self._notify("正在停止 BLF 解析…")
+        self._refresh_action_state()
+
+    def start_parse_dbc(self, channels: list[int] | None = None) -> None:
+        """手动解析全部或指定通道的 DBC（独立 off-GIL 线程，与 BLF 扫描真正并行）。"""
+        if not KERNEL_READY:
+            self._notify(KERNEL_MISSING_TEXT, level="warning")
+            return
+        if self._is_export_or_preview_busy():
+            self._notify("当前正在转换或预览，请稍候")
+            return
+        merged_dbc = dict(self.dbc_by_channel)
+        merged_dbc.update(self._collect_dbc_by_channel())
+        if channels is not None:
+            target_set = {int(c) for c in channels}
+            target_dbc = {ch: path for ch, path in merged_dbc.items() if ch in target_set}
+            if not target_dbc:
+                self._notify("该通道尚未绑定 DBC 文件")
+                return
+            self._dbc_parse_target_channels = sorted(target_dbc.keys())
+        else:
+            if not merged_dbc:
+                self._notify("请先添加至少一个 DBC 文件")
+                return
+            target_dbc = merged_dbc
+            self._dbc_parse_target_channels = None
+        if self._is_dbc_parsing():
+            self._notify("正在解析 DBC，请稍候或点击 ■ 停止")
+            return
+        self._check_snapshot = self._capture_checks()
+        self._mark_dbc_nodes_status(
+            DBC_STATUS_PARSING,
+            set(target_dbc.keys()) if channels is not None else None,
+        )
+        label = (f"正在解析 Ch{self._dbc_parse_target_channels[0]} 的 DBC…"
+                 if self._dbc_parse_target_channels and len(self._dbc_parse_target_channels) == 1
+                 else f"正在解析 {len(target_dbc)} 个 DBC 文件…")
+        self._notify(label)
+        self.dbc_worker = Worker("parse_dbc", dbc_map=target_dbc, parent=self)
+        self._spawn(self.dbc_worker, lambda _p: None, self._on_dbc_parse_ok,
+                    self._on_dbc_parse_failed, self._on_dbc_thread_done)
+        self._refresh_action_state()
+
+    def stop_parse_dbc(self) -> None:
+        """停止正在进行的 DBC 解析。"""
+        if self.dbc_worker is not None and self.dbc_worker.isRunning():
+            self.dbc_worker.cancel()
+            self._notify("正在停止 DBC 解析…")
+        self._refresh_action_state()
+
     def start_parse_signals(self) -> None:
-        """按当前 BLF + DBC 映射重建信号树（支持无 BLF 时仅按 DBC 列信号）。"""
+        """同时触发 BLF 与 DBC 并行解析（兼容 F5 快捷键 / 配置加载 / 旧接口）。"""
         if not KERNEL_READY:
             self._notify(KERNEL_MISSING_TEXT, level="warning")
             return
@@ -4418,50 +4854,98 @@ class MainWindow(QMainWindow):
         if not self.entries and not merged_dbc:
             self._notify("请先添加 BLF 或绑定 DBC")
             return
-        if self.scan_worker is not None and self.scan_worker.isRunning():
-            self._rescan_pending = True
-            return
-        self._rescan_pending = False
-        self._check_snapshot = self._capture_checks()
-        self._mark_dbc_nodes_status(DBC_STATUS_PARSING)
-        if self.entries:
-            self._mark_all(STATUS_PARSING)
-            self._begin_determinate("解析中…")
-            self._notify("正在解析 BLF 与 DBC 信号…")
+        if merged_dbc and not self._is_dbc_parsing():
+            self.start_parse_dbc()
+        if self.entries and not self._is_blf_scanning():
+            self.start_parse_blf()
+
+    def _on_dbc_parse_ok(self, report: dict) -> None:
+        channels_in = report.get("channels") or {}
+        if self._dbc_parse_target_channels is None:
+            # 全量解析：仅保留当前仍绑定的通道结果
+            self._dbc_parse_channels.clear()
+        for ch_key, info in channels_in.items():
+            if str(ch_key).isdigit():
+                self._dbc_parse_channels[int(ch_key)] = dict(info)
+        self._rebuild_channel_summary()
+        self._populate_signal_tree()
+        self._check_snapshot = None
+        pending, self._pending_restore = self._pending_restore, None
+        if pending is not None:
+            restored, missed = self._restore_selection(pending.get("selected") or {})
+            message = (f"配置「{pending.get('name', '')}」已加载："
+                       f"DBC {len(self.dbc_by_channel)} 个"
+                       f"（缺失 {len(self.missing_dbc_channels)} 个）、恢复信号 {restored} 个")
+            if missed:
+                message += f"（{missed} 个未匹配）"
+            if pending.get("skipped"):
+                message += f"；已跳过 {pending['skipped']} 个无法解析的配置"
+            if pending.get("warnings"):
+                message += f"；参数已修正：{'；'.join(pending['warnings'])}"
+            self._notify(message, level="success", toast=True)
         else:
-            self._begin_busy("正在解析 DBC 信号…")
-            self._notify("正在解析 DBC 信号…")
-        self.scan_worker = Worker("scan", blf_paths=[e.path for e in self.entries],
-                                  dbc_map=merged_dbc, parent=self)
-        self._spawn(self.scan_worker, self._on_scan_progress, self._on_scan_ok,
-                    self._on_scan_failed, self._on_scan_thread_done)
+            count_ch = len(channels_in)
+            err_ch = sum(1 for v in channels_in.values() if v.get("dbc_error"))
+            if err_ch:
+                self._notify(f"DBC 解析完成：{count_ch - err_ch}/{count_ch} 个成功，{err_ch} 个失败",
+                             level="warning", toast=True)
+            else:
+                self._notify(f"DBC 解析完成（{count_ch} 个通道），可勾选信号并点击「开始预览」")
+        self._sync_preview_start_state()
+
+    def _on_dbc_parse_failed(self, message: str) -> None:
+        self._check_snapshot = None
+        target = set(self._dbc_parse_target_channels) if self._dbc_parse_target_channels else None
+        cancelled = getattr(self.dbc_worker, "error_code", None) == "CANCELLED"
+        if cancelled:
+            self._mark_dbc_nodes_status(DBC_STATUS_PENDING, target)
+            self._notify("已停止 DBC 解析")
+            return
+        self._mark_dbc_nodes_status(DBC_STATUS_FAIL, target)
+        self._notify(f"DBC 解析失败：{message}", level="error", toast=True)
+
+    def _on_dbc_thread_done(self) -> None:
+        worker = self.dbc_worker
+        self.dbc_worker = None
+        self._dbc_parse_target_channels = None
+        if worker is not None:
+            worker.deleteLater()
         self._refresh_action_state()
 
     def _on_scan_progress(self, payload: dict) -> None:
-        """解析进度来自工作线程：按文件级 ``done/total`` 驱动确定进度条（Step 13 A3）。"""
+        """BLF 扫描进度：优先按字节级 bytes_done/bytes_total 驱动平滑进度条。"""
         done, total = int(payload.get("done", 0) or 0), int(payload.get("total", 0) or 0)
         frames = int(payload.get("frames_done", 0) or 0)
+        bytes_done = int(payload.get("bytes_done", 0) or 0)
+        bytes_total = int(payload.get("bytes_total", 0) or 0)
         file_path = payload.get("file")
         pv = self._pv
-        if total > 0:
+        if total > 0 or bytes_total > 0:
             pv["active"] = True
             pv["busy"] = False
             pv["done"], pv["total"], pv["frames"] = done, total, frames
             if file_path:
                 pv["file"] = str(file_path)
-            value = int(100 * done / total)
-            if done >= total:
-                value = 100
-            value = max(self.progress_bar.value(), value)
+            if bytes_total > 0:
+                value = int(round(100.0 * bytes_done / bytes_total))
+                if done >= total and total > 0:
+                    value = 100
+                meta_txt = (f"{human_size(bytes_done)} / {human_size(bytes_total)} · "
+                            f"文件 {done}/{total} · {frames:,} 帧")
+            else:
+                value = 100 if (total > 0 and done >= total) else int(100 * done / max(1, total))
+                meta_txt = f"文件 {done}/{total} · 本文件已扫 {frames:,} 帧"
+            value = max(self.progress_bar.value(), max(0, min(100, value)))
             pv["value"] = value
-            pv["label_override"] = (f"解析中 · {os.path.basename(str(file_path))}"
-                                    if file_path else "解析中")
-            pv["meta_override"] = f"文件 {done}/{total} · 本文件已扫 {frames:,} 帧"
+            pv["label_override"] = (f"BLF 扫描中 · {os.path.basename(str(file_path))}"
+                                    if file_path else "BLF 扫描中")
+            pv["meta_override"] = meta_txt
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(value)
             self._render_progress()
-        label = f"正在解析信号… ({done}/{total})" if total > 0 else "正在解析信号…"
-        self._notify(label)
+            if hasattr(self, "lbl_blf_side_badge"):
+                self.lbl_blf_side_badge.setText(f"{value}%")
+                self.lbl_blf_side_badge.setToolTip(f"BLF 扫描进度 {value}%（{meta_txt}）")
         if file_path:
             self._set_file_status(str(file_path), STATUS_PARSING)
 
@@ -4476,7 +4960,12 @@ class MainWindow(QMainWindow):
                 entry.apply_status(STATUS_DONE)
             else:
                 entry.apply_status(STATUS_FAILED, str(info.get("error") or "扫描失败"))
-        self.channel_summary = report.get("channels") or {}
+        self._blf_scan_channels.clear()
+        for ch_key, ch_info in (report.get("channels") or {}).items():
+            if str(ch_key).isdigit():
+                self._blf_scan_channels[int(ch_key)] = dict(ch_info)
+        self._check_snapshot = self._capture_checks()
+        self._rebuild_channel_summary()
         self._populate_signal_tree()
         self._check_snapshot = None
         # Step 13 A4：解析终态必须明确停在 100%，不能被 `_on_scan_thread_done` 复位。
@@ -4490,57 +4979,41 @@ class MainWindow(QMainWindow):
         pv["meta_override"] = None
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100)
-        self.lbl_progress_status.setText("解析完成")
-        self.lbl_progress_status.setToolTip("解析完成")
+        self.lbl_progress_status.setText("BLF 解析完成")
+        self.lbl_progress_status.setToolTip("BLF 解析完成")
         self.lbl_progress_meta.setText("100%")
         self._set_progress_state("done")
-        pending, self._pending_restore = self._pending_restore, None
-        if pending is not None:  # Step 6c：配置加载 → 解析完成后恢复勾选
-            restored, missed = self._restore_selection(pending.get("selected") or {})
-            message = (f"配置「{pending.get('name', '')}」已加载："
-                       f"DBC {len(self.dbc_by_channel)} 个"
-                       f"（缺失 {len(self.missing_dbc_channels)} 个）、恢复信号 {restored} 个")
-            if missed:
-                message += f"（{missed} 个未匹配）"
-            if pending.get("skipped"):
-                message += f"；已跳过 {pending['skipped']} 个无法解析的配置"
-            if pending.get("warnings"):
-                message += f"；参数已修正：{'；'.join(pending['warnings'])}"
-            self._notify(message, level="success", toast=True)
-        elif self.entries:
+        if hasattr(self, "lbl_blf_side_badge"):
+            self.lbl_blf_side_badge.setText(str(len(self.entries)))
+        if self.entries:
             ok_count = sum(1 for e in self.entries if e.status == STATUS_DONE)
-            self._notify(f"解析完成：{ok_count}/{len(self.entries)} 个文件可用，选择信号后点击「开始预览」")
-        else:
-            self._notify("解析完成（未添加 BLF，仅按 DBC 列出信号）")
-        # 预览数据改为显式点击「开始预览」按需加载，不自动导入 BLF
+            self._notify(f"BLF 解析完成：{ok_count}/{len(self.entries)} 个文件可用")
         self._sync_preview_start_state()
 
     def _on_scan_failed(self, message: str) -> None:
-        self._check_snapshot = None
         cancelled = getattr(self.scan_worker, "error_code", None) == "CANCELLED"
+        if hasattr(self, "lbl_blf_side_badge"):
+            self.lbl_blf_side_badge.setText(str(len(self.entries)))
         if cancelled:
             self._mark_all(STATUS_PENDING)
-            self._mark_dbc_nodes_status(DBC_STATUS_PENDING)
             self._progress_idle()
-            self._notify("已取消解析信号")
+            self._notify("已停止 BLF 解析")
             return
         self._mark_all(STATUS_FAILED, message)
-        self._mark_dbc_nodes_status(DBC_STATUS_FAIL)
         self._progress_idle()
-        self._notify(f"解析失败：{message}", level="error", toast=True)
+        self._notify(f"BLF 解析失败：{message}", level="error", toast=True)
 
     def _on_scan_thread_done(self) -> None:
         worker = self.scan_worker
         self.scan_worker = None
         if worker is not None:
             worker.deleteLater()
+        if hasattr(self, "lbl_blf_side_badge"):
+            self.lbl_blf_side_badge.setText(str(len(self.entries)))
         if self.convert_worker is None or not self.convert_worker.isRunning():
             if not self._pv.get("finished"):
                 self._progress_idle()
         self._refresh_action_state()
-        if self._rescan_pending and not self._closing:
-            self._rescan_pending = False
-            self._schedule_auto_parse()
 
     # ------------------------------------------------- 信号树构建/勾选 ----
     @staticmethod
@@ -4676,6 +5149,7 @@ class MainWindow(QMainWindow):
         snapshot = self._check_snapshot or {}
         previous = self._checks_guard
         self._checks_guard = True
+        self.signal_view.setUpdatesEnabled(False)
         try:
             self.signal_model.removeRows(0, self.signal_model.rowCount())
             channels = dict(self.channel_summary)
@@ -4763,6 +5237,7 @@ class MainWindow(QMainWindow):
                 self._recalc_parent(ch_item)
         finally:
             self._checks_guard = previous
+            self.signal_view.setUpdatesEnabled(True)
         self.signal_view.expandToDepth(0)
         for channel in sorted(self._collect_dbc_by_channel()):
             self._reveal_dbc_node(channel)
@@ -5025,7 +5500,7 @@ class MainWindow(QMainWindow):
             len(self.entries),
             len(self._selected_order),
             kernel_ready=KERNEL_READY,
-            busy=self._is_busy(),
+            busy=self._is_export_or_preview_busy(),
             loading_preview=loading_preview,
         )
 
@@ -5579,30 +6054,27 @@ class MainWindow(QMainWindow):
 
     def _refresh_action_state(self) -> None:
         converting = bool(self.convert_worker and self.convert_worker.isRunning())
-        busy = converting or bool(
-            self.scan_worker and self.scan_worker.isRunning()) or bool(
-            self.plot_worker and self.plot_worker.isRunning())
+        locked = self._is_export_or_preview_busy()
+        busy = self._is_busy()
         has_input = bool(self.entries) or bool(self.dbc_by_channel)
         is_done = self.btn_convert.state() == "done" and bool(self._last_output_path)
         self.btn_convert.setEnabled(
-            converting or is_done or (KERNEL_READY and bool(self.entries) and not busy)
+            converting or is_done or (KERNEL_READY and bool(self.entries) and not locked)
         )
         hint = (KERNEL_MISSING_TEXT if not KERNEL_READY else
                 "点击打开输出目录" if is_done else
                 "正在并行解码与导出…" if converting else
                 "请先添加至少一个 .blf 文件" if not self.entries else
-                "任务进行中…" if busy else "并行解码全部 BLF 并按选择导出结果（Ctrl+Enter）")
+                "预览取数中…" if locked else "并行解码全部 BLF 并按选择导出结果（Ctrl+Enter）")
         self.btn_convert.setToolTip(hint)
-        self.btn_parse.setEnabled(KERNEL_READY and has_input and not busy)
-        self._act_rescan.setEnabled(KERNEL_READY and has_input and not busy)
-        if hasattr(self, "preview_btn_rescan"):
-            self.preview_btn_rescan.setEnabled(KERNEL_READY and has_input and not busy)
-        self.act_clear_dbc.setEnabled(not busy and bool(self.dbc_by_channel))
+        self.btn_parse.setEnabled(KERNEL_READY and has_input and not locked)
+        self._act_rescan.setEnabled(KERNEL_READY and has_input and not locked)
+        self.act_clear_dbc.setEnabled(not locked and not self._is_dbc_parsing() and bool(self.dbc_by_channel))
         has_selection = bool(self.build_selection()) if KERNEL_READY else False
-        plot_ready = KERNEL_READY and bool(self.entries) and has_selection and not busy
+        plot_ready = KERNEL_READY and bool(self.entries) and has_selection and not locked
         plot_hint = (KERNEL_MISSING_TEXT if not KERNEL_READY else
                      "请先添加至少一个 .blf 文件" if not self.entries else
-                     "任务进行中…" if busy else
+                     "任务进行中…" if locked else
                      "请先勾选至少一个信号" if not has_selection else
                      "用抽稀后的 min/max 包络预览已勾选信号（不丢峰）")
         for action in (self.act_preview, self.act_export_html):
@@ -5610,39 +6082,46 @@ class MainWindow(QMainWindow):
             action.setToolTip(plot_hint)
         for action in (self.act_save_config, self.act_load_config, self.act_delete_config,
                        self.act_import_config, self.act_export_config):
-            action.setEnabled(not busy)
+            action.setEnabled(not locked)
+        # BLF 解析中同样允许添加/删除/清空 BLF，以及添加/拖入/解析 DBC；仅导出与预览构建期间锁定。
         for widget in (self.btn_remove_selected, self.btn_clear_files):
-            widget.setEnabled(bool(self.entries) and not busy)
-        if hasattr(self, "btn_queue_remove"):
-            self.btn_queue_remove.setEnabled(bool(self.entries) and not busy)
+            widget.setEnabled(bool(self.entries) and not locked)
         if hasattr(self, "btn_blf_side_clear"):
-            self.btn_blf_side_clear.setEnabled(bool(self.entries) and not busy)
-        self.act_add_blf.setEnabled(not busy)
-        self.btn_add_blf_dashed.setEnabled(not busy)
-        self.btn_blf_accordion_add.setEnabled(not busy)
+            self.btn_blf_side_clear.setEnabled(bool(self.entries) and not locked)
+        self.act_add_blf.setEnabled(not locked)
+        self.btn_add_blf_dashed.setEnabled(not locked)
+        self.btn_blf_accordion_add.setEnabled(not locked)
         if hasattr(self, "btn_blf_empty_add"):
-            self.btn_blf_empty_add.setEnabled(not busy)
+            self.btn_blf_empty_add.setEnabled(not locked)
         if hasattr(self, "preview_btn_add_dbc"):
-            self.preview_btn_add_dbc.setEnabled(not busy)
-        self.file_tree.set_drops_enabled(not busy)
+            self.preview_btn_add_dbc.setEnabled(not locked)
+        self.file_tree.set_drops_enabled(not locked)
         if hasattr(self, "blf_side_list"):
-            self.blf_side_list.set_drops_enabled(not busy)
+            self.blf_side_list.set_drops_enabled(not locked)
         if hasattr(self, "signal_view"):
-            self.signal_view.set_drops_enabled(not busy)
+            self.signal_view.set_drops_enabled(not locked)
         if hasattr(self, "btn_cancel_task"):
             self.btn_cancel_task.setVisible(busy)
             self.btn_cancel_task.setEnabled(busy)
+        self._sync_parse_toggle_buttons()
+        self._sync_blf_selection_buttons()
         self._sync_preview_start_state()
 
     def cancel_current_task(self) -> None:
-        """中止当前运行中的扫描 / 转换 / 预览取数任务。"""
+        """中止当前运行中的扫描 / DBC 解析 / 转换 / 预览取数任务。"""
         cancelled_any = False
-        for worker in (self.convert_worker, self.scan_worker, self.plot_worker):
+        for worker in (self.convert_worker, self.scan_worker, self.dbc_worker, self.plot_worker):
             if worker is not None and worker.isRunning():
                 worker.cancel()
                 cancelled_any = True
         if cancelled_any:
             self.btn_cancel_task.setEnabled(False)
+            if hasattr(self, "preview_workspace") and hasattr(self.preview_workspace, "btn_cancel_preview"):
+                self.preview_workspace.btn_cancel_preview.setEnabled(False)
+                if self.plot_worker is not None and self.plot_worker.isRunning():
+                    self.preview_workspace.set_preview_loading_progress(
+                        max(0.05, self.progress_bar.value() / 100.0), "正在取消…"
+                    )
             self.lbl_progress_status.setText("正在取消任务…")
             self._notify("正在取消任务，等待当前批次安全退出…")
 
@@ -5959,6 +6438,13 @@ class MainWindow(QMainWindow):
                 and hasattr(self, "btn_convert")):
             cur = self.progress_bar.value()
             self.btn_convert.set_progress(cur / 100.0, f"转换中 {cur}%")
+        if (self.plot_worker is not None and self.plot_worker.isRunning()
+                and self._plot_action == "preview_static"
+                and hasattr(self, "preview_workspace")):
+            cur = max(5, min(95, self.progress_bar.value()))
+            self.preview_workspace.set_preview_loading_progress(
+                cur / 100.0, f"解码中 {cur}%"
+            )
 
     def _on_progress_tick(self) -> None:
         """200ms 心跳：busy 时推进进度条，并刷新已用时长。"""
@@ -6378,6 +6864,8 @@ class MainWindow(QMainWindow):
         config = self._series_config(self._plot_selection or {}, self._plot_time_format
                                      or self._current_time_format(), buckets)
         self._begin_busy("正在解码并抽稀（min/max 包络）…")
+        if hasattr(self, "preview_workspace"):
+            self.preview_workspace.set_preview_loading_progress(0.05, "无缓存加载中…")
         self._notify("正在准备画图数据…")
         self.plot_worker = Worker("series", config=config, parent=self)
         self._spawn(self.plot_worker, self._on_plot_progress,
@@ -6392,42 +6880,71 @@ class MainWindow(QMainWindow):
         self.lbl_progress_status.setText(f"正在准备画图数据… {label}")
 
     def _on_preview_progress(self, payload: dict) -> None:
-        """A4 / §2：``open_plot_session`` 的 progress_cb → 文件级确定进度。"""
+        """A4 / §2：``open_plot_session`` 的 progress_cb → 字节级平滑确定进度 + 排序/建索引阶段反馈。"""
+        stage = str(payload.get("stage") or "cache")
         done = int(payload.get("done") or 0)
         total = int(payload.get("total") or 0)
         frames = int(payload.get("frames_done") or 0)
+        bytes_done = int(payload.get("bytes_done") or 0)
+        bytes_total = int(payload.get("bytes_total") or 0)
         file_path = payload.get("file")
         pv = self._pv
-        if total > 0:
-            pv["active"] = True
-            pv["busy"] = False
-            pv["finished"] = False
-            pv["done"], pv["total"], pv["frames"] = done, total, frames
-            if file_path:
-                pv["file"] = str(file_path)
-            value = 100 if done >= total else int(round(100.0 * done / total))
-            value = max(self.progress_bar.value(), max(0, min(100, value)))
-            pv["value"] = value
-            name = os.path.basename(str(file_path)) if file_path else ""
-            pv["label_override"] = (f"准备预览缓存 · {name}" if name
-                                    else "准备预览缓存")
-            pv["meta_override"] = f"文件 {done}/{total} · 本文件已扫 {frames:,} 帧"
-            self.progress_bar.setRange(0, 100)
-            self.progress_bar.setValue(value)
-            self._render_progress()
-            if hasattr(self, "preview_workspace"):
-                self.preview_workspace.set_preview_loading_progress(
-                    value / 100.0, f"加载中 {value}%"
+        pv["active"] = True
+        pv["busy"] = False
+        pv["finished"] = False
+        pv["done"], pv["total"], pv["frames"] = done, total, frames
+        if file_path:
+            pv["file"] = str(file_path)
+
+        if stage == "pyramid":
+            value = max(self.progress_bar.value(), 95)
+            btn_text = f"建立索引 {value}%"
+            status_text = str(payload.get("message") or "正在建立曲线索引…")
+        elif stage == "sort":
+            sub_frac = (done / total) if total > 0 else 0.5
+            value = max(self.progress_bar.value(), int(round(88 + 6 * min(1.0, sub_frac))))
+            btn_text = f"排序缓存 {value}%"
+            status_text = str(payload.get("message") or "正在排序缓存段…")
+        else:
+            if bytes_total > 0:
+                frac = min(1.0, bytes_done / bytes_total)
+                value = int(round(88.0 * frac))
+                if total > 0 and done >= total:
+                    value = 88
+                btn_text = f"缓存 {value}% ({human_size(bytes_done)}/{human_size(bytes_total)})"
+                status_text = f"准备预览缓存… {value}%（{human_size(bytes_done)}/{human_size(bytes_total)}）"
+            elif total > 0:
+                frac = min(1.0, done / total)
+                value = int(round(88.0 * frac))
+                btn_text = f"缓存 {value}%"
+                status_text = f"准备预览缓存… ({done}/{total})"
+            else:
+                value = max(self.progress_bar.value(), 2)
+                btn_text = f"加载中 {value}%"
+                status_text = "准备预览缓存…"
+
+        value = max(self.progress_bar.value(), max(0, min(99, value)))
+        pv["value"] = value
+        name = os.path.basename(str(file_path)) if file_path else ""
+        pv["label_override"] = f"准备预览缓存 · {name}" if name else status_text
+        pv["meta_override"] = (
+            f"{human_size(bytes_done)}/{human_size(bytes_total)} · {frames:,} 帧"
+            if bytes_total > 0 else f"文件 {done}/{total} · 已扫 {frames:,} 帧"
+        )
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(value)
+        self._render_progress()
+        if hasattr(self, "preview_workspace"):
+            self.preview_workspace.set_preview_loading_progress(value / 100.0, btn_text)
+        self._notify(status_text)
+        if file_path and stage == "cache":
+            entry = self.entry_by_path.get(str(file_path)) or next(
+                (e for e in self.entries if e.name == os.path.basename(str(file_path))), None)
+            if entry is not None and entry.path not in self._preview_saved_statuses:
+                self._preview_saved_statuses[entry.path] = (
+                    STATUS_PENDING if entry.status == STATUS_PARSING else entry.status
                 )
-            self._notify(f"准备预览缓存… ({done}/{total})")
-            if file_path:
-                entry = self.entry_by_path.get(str(file_path)) or next(
-                    (e for e in self.entries if e.name == os.path.basename(str(file_path))), None)
-                if entry is not None and entry.path not in self._preview_saved_statuses:
-                    self._preview_saved_statuses[entry.path] = (
-                        STATUS_PENDING if entry.status == STATUS_PARSING else entry.status
-                    )
-                self._set_file_status(str(file_path), STATUS_PARSING)
+            self._set_file_status(str(file_path), STATUS_PARSING)
 
     def _restore_preview_file_statuses(self) -> None:
         """预览缓存构建结束 / 失败 / 取消时，把临时标记为 STATUS_PARSING 的文件恢复原状态。"""
@@ -6698,7 +7215,7 @@ class MainWindow(QMainWindow):
         if self._workspace_mode == "preview" and not self._preview_sidebar_open:
             self._set_preview_sidebar_open(True, animate=True)
         self.signal_view.setFocus()
-        self._notify("请在左侧减少勾选的报文 / 信号，随后将自动刷新预览",
+        self._notify("请在左侧减少勾选的报文 / 信号，调整后点击「开始预览」重新加载",
                      level="info", toast=True)
 
     def _on_preview_no_cache(self) -> None:
@@ -6729,12 +7246,33 @@ class MainWindow(QMainWindow):
         self._launch_series_worker()
 
     # ------------------------------------------------------ 拖拽/关闭 ------
+    def _set_blf_drop_active(self, active: bool) -> None:
+        """拖拽 BLF 进入窗口或 BLF 面板时展示清晰的高亮选中框与提示文案。"""
+        val = bool(active)
+        for widget in (
+            getattr(self, "blf_panel", None),
+            getattr(self, "btn_blf_empty_add", None),
+            getattr(self, "blf_side_list", None),
+            getattr(self, "file_tree", None),
+        ):
+            if widget is None:
+                continue
+            if bool(widget.property("dropActive")) != val:
+                widget.setProperty("dropActive", val)
+                widget.style().unpolish(widget)
+                widget.style().polish(widget)
+                widget.update()
+        if hasattr(self, "btn_blf_empty_add"):
+            self.btn_blf_empty_add.setText(
+                "松开即可添加 .blf 日志文件" if val else "+ 添加或拖入 .blf 日志文件"
+            )
+
     def _on_drop_channel_hovered(self, channel: object) -> None:
         if isinstance(channel, int) and channel > 0:
             self._notify(f"松开即可将 DBC 绑定到通道 Ch{channel}")
 
     def _sync_dbc_drag_hover(self, event) -> int | None:
-        """拖拽 .dbc 经过窗口时，如光标落在信号树内则实时高亮并选中悬停通道。"""
+        """拖拽 .dbc 经过窗口时，如光标落在信号树通道行内则实时高亮并选中悬停通道。"""
         if not event.mimeData().hasUrls():
             return None
         has_dbc = any(
@@ -6747,7 +7285,11 @@ class MainWindow(QMainWindow):
         vp = self.signal_view.viewport()
         vp_pos = vp.mapFrom(self, event.position().toPoint())
         if vp.rect().contains(vp_pos):
-            return self.signal_view.highlight_drop_at_viewport_pos(vp_pos)
+            idx = self.signal_view.indexAt(vp_pos)
+            if idx.isValid() and idx.data(NODE_ROLE) in (NODE_CHANNEL, NODE_DBC):
+                return self.signal_view.highlight_drop_at_viewport_pos(vp_pos)
+            self.signal_view.clear_drop_hover()
+            return None
         self.signal_view.clear_drop_hover()
         return None
 
@@ -6771,29 +7313,26 @@ class MainWindow(QMainWindow):
             handled = True
         if dbc_paths:
             handled = True
-            target_ch: int | None = hovered_ch
-            if target_ch is None:
-                idx = self.signal_view.currentIndex()
-                if idx.isValid():
-                    item = self.signal_model.itemFromIndex(self.signal_proxy.mapToSource(idx))
-                    if item is not None and item.data(CH_ROLE) is not None:
-                        target_ch = int(item.data(CH_ROLE))
-            if target_ch is None:
-                if self.quiet_dialogs:
-                    target_ch = 1
-                else:
-                    ch_val, ok = QInputDialog.getInt(
-                        self, "绑定拖入的 DBC",
-                        f"将 {os.path.basename(dbc_paths[0])} 绑定到哪个通道（1~64）？",
-                        value=1, min=1, max=64)
-                    if ok:
-                        target_ch = int(ch_val)
-            if target_ch is not None:
-                self.bind_dbc_to_channel(target_ch, dbc_paths[0])
+            for idx_dbc, dbc_path in enumerate(dbc_paths):
+                # 首个 DBC 若明确落在了某个通道/DBC 行则用该通道；否则弹出通道选择（默认首个未绑定通道，绝不误用旧 currentIndex 覆盖 Ch1）。
+                target_ch: int | None = hovered_ch if idx_dbc == 0 else None
+                if target_ch is None:
+                    default_ch = self._next_unbound_channel()
+                    if self.quiet_dialogs:
+                        target_ch = default_ch
+                    else:
+                        ch_val, ok = QInputDialog.getInt(
+                            self, "绑定拖入的 DBC",
+                            f"将 {os.path.basename(dbc_path)} 绑定到哪个通道（1~64）？",
+                            value=default_ch, min=1, max=64)
+                        if ok:
+                            target_ch = int(ch_val)
+                if target_ch is not None:
+                    self.bind_dbc_to_channel(target_ch, dbc_path)
         return handled
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        if self._is_busy() or not event.mimeData().hasUrls():
+        if self._is_export_or_preview_busy() or not event.mimeData().hasUrls():
             event.ignore()
             return
         has_blf = False
@@ -6811,30 +7350,45 @@ class MainWindow(QMainWindow):
                 self.set_sidebar_section_collapsed("blf", False)
             if has_dbc and self._workspace_mode == "preview" and self._sidebar_collapsed.get("dbc"):
                 self.set_sidebar_section_collapsed("dbc", False)
+            if has_blf:
+                self._set_blf_drop_active(True)
             self._sync_dbc_drag_hover(event)
             event.acceptProposedAction()
             return
         event.ignore()
 
     def dragMoveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        if self._is_busy() or not event.mimeData().hasUrls():
+        if self._is_export_or_preview_busy() or not event.mimeData().hasUrls():
+            self._set_blf_drop_active(False)
             event.ignore()
             return
+        has_blf = False
+        has_dbc = False
         for url in event.mimeData().urls():
             local = url.toLocalFile()
-            if local and (local.lower().endswith((".blf", ".dbc")) or os.path.isdir(local)):
-                self._sync_dbc_drag_hover(event)
-                event.acceptProposedAction()
-                return
+            if not local:
+                continue
+            if local.lower().endswith(".blf") or os.path.isdir(local):
+                has_blf = True
+            elif local.lower().endswith(".dbc"):
+                has_dbc = True
+        if has_blf or has_dbc:
+            self._set_blf_drop_active(has_blf)
+            self._sync_dbc_drag_hover(event)
+            event.acceptProposedAction()
+            return
+        self._set_blf_drop_active(False)
         self.signal_view.clear_drop_hover()
         event.ignore()
 
     def dragLeaveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        self._set_blf_drop_active(False)
         self.signal_view.clear_drop_hover()
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        if self._is_busy() or not event.mimeData().hasUrls():
+        self._set_blf_drop_active(False)
+        if self._is_export_or_preview_busy() or not event.mimeData().hasUrls():
             self.signal_view.clear_drop_hover()
             event.ignore()
             return
@@ -6843,8 +7397,10 @@ class MainWindow(QMainWindow):
             hovered_ch = self.signal_view.drop_hover_channel()
         self.signal_view.clear_drop_hover()
         paths = [url.toLocalFile() for url in event.mimeData().urls() if url.toLocalFile()]
-        if self._handle_external_files_drop(paths, hovered_ch):
+        if paths:
             event.acceptProposedAction()
+            # 异步调度文件扫描与弹窗，立即释放操作系统拖拽光标，杜绝卡死与短暂空白。
+            QTimer.singleShot(0, lambda p=paths, c=hovered_ch: self._handle_external_files_drop(p, c))
         else:
             event.ignore()
 
@@ -6887,8 +7443,8 @@ class MainWindow(QMainWindow):
                 except RuntimeError:
                     pass
         self._save_window_prefs()
-        workers = (self.convert_worker, self.scan_worker, self.plot_worker)
-        self.convert_worker = self.scan_worker = self.plot_worker = None
+        workers = (self.convert_worker, self.scan_worker, self.dbc_worker, self.plot_worker)
+        self.convert_worker = self.scan_worker = self.dbc_worker = self.plot_worker = None
         for worker in workers:
             _reap_or_orphan_worker(worker, wait_ms=3000)
         if hasattr(self, "preview_workspace"):
@@ -7106,11 +7662,11 @@ def run_selftest_deep() -> int:
 
 
 def _pump_scan(app: QApplication, window: MainWindow, timeout: float = 30.0) -> bool:
-    """无事件循环的自检里驱动 Qt 事件，直到扫描线程结束（成功 True / 超时 False）。"""
+    """无事件循环的自检里驱动 Qt 事件，直到 BLF 扫描与 DBC 解析线程均结束（成功 True / 超时 False）。"""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         app.processEvents()
-        if window.scan_worker is None:
+        if window.scan_worker is None and window.dbc_worker is None:
             return True
         time.sleep(0.005)
     return False
