@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::decoder::{decode_signal_bytes_opt, read_file_timing, MessagePlan, Progress, SignalPlan};
@@ -388,6 +389,18 @@ pub fn prefetch_cache(
     progress: &dyn Fn(Progress),
     abort: &(dyn Fn() -> bool + Sync),
 ) -> Result<(CacheMeta, u64), CoreError> {
+    prefetch_cache_with_bytes(options, key, messages, progress, &|_| {}, abort)
+}
+
+/// 与 [`prefetch_cache`] 相同，额外支持字节级进度回调 `on_bytes`。
+pub fn prefetch_cache_with_bytes(
+    options: &CacheOptions<'_>,
+    key: &str,
+    messages: &[&MessagePlan],
+    progress: &dyn Fn(Progress),
+    on_bytes: &(dyn Fn(u64) + Sync),
+    abort: &(dyn Fn() -> bool + Sync),
+) -> Result<(CacheMeta, u64), CoreError> {
     validate_budget(options.budget_mb)?;
     let dir = options.cache_dir.join(key);
     if abort() {
@@ -424,7 +437,7 @@ pub fn prefetch_cache(
         &missing,
         options.budget_mb,
         progress,
-        &|_| {},
+        on_bytes,
         true,
         Some(&meta),
         abort,
@@ -1397,8 +1410,7 @@ fn build_segments_single_pass(
         });
     }
 
-    let unsorted_total = writers.iter().filter(|s| s.unsorted).count() as u64;
-    let mut sorted_done = 0u64;
+    let mut unsorted_jobs: Vec<(PathBuf, usize, u64, String)> = Vec::new();
     let mut metas = Vec::with_capacity(writers.len());
     for mut segment in writers {
         if abort() {
@@ -1416,27 +1428,12 @@ fn build_segments_single_pass(
                 .open(&segment.path);
         }
         if segment.unsorted {
-            progress(Progress {
-                phase: 2,
-                stage: "sort".to_string(),
-                done: sorted_done,
-                total: unsorted_total.max(1),
-                file: Some(segment.meta.file.clone()),
-                frames_done: frames_processed,
-                message: format!(
-                    "正在排序缓存段 ({}/{}) Ch{}/{}",
-                    sorted_done + 1,
-                    unsorted_total,
-                    segment.meta.channel,
-                    segment.meta.message
-                ),
-            });
-            let _chunks = sort_segment(
-                &segment.path,
+            unsorted_jobs.push((
+                segment.path.clone(),
                 segment.meta.stride as usize,
                 segment.meta.frames,
-            )?;
-            sorted_done += 1;
+                format!("Ch{}/{}", segment.meta.channel, segment.meta.message),
+            ));
         }
         if segment.short_payload_frames > 0 {
             warnings.push(short_payload_warning(
@@ -1446,6 +1443,54 @@ fn build_segments_single_pass(
             ));
         }
         metas.push(segment.meta);
+    }
+
+    let unsorted_total = unsorted_jobs.len() as u64;
+    if unsorted_total > 0 {
+        progress(Progress {
+            phase: 2,
+            stage: "sort".to_string(),
+            done: 0,
+            total: unsorted_total,
+            file: None,
+            frames_done: frames_processed,
+            message: format!("正在并行排序 {unsorted_total} 个乱序缓存段…"),
+        });
+        let sort_results: Vec<Result<(), CoreError>> = if unsorted_jobs.len() > 1 {
+            unsorted_jobs
+                .into_par_iter()
+                .map(|(seg_path, stride, frames, _label)| {
+                    if abort() {
+                        return Err(cancel_err());
+                    }
+                    let _chunks = sort_segment(&seg_path, stride, frames)?;
+                    Ok(())
+                })
+                .collect()
+        } else {
+            unsorted_jobs
+                .into_iter()
+                .map(|(seg_path, stride, frames, _label)| {
+                    if abort() {
+                        return Err(cancel_err());
+                    }
+                    let _chunks = sort_segment(&seg_path, stride, frames)?;
+                    Ok(())
+                })
+                .collect()
+        };
+        for res in sort_results {
+            res?;
+        }
+        progress(Progress {
+            phase: 2,
+            stage: "sort".to_string(),
+            done: unsorted_total,
+            total: unsorted_total,
+            file: None,
+            frames_done: frames_processed,
+            message: format!("缓存段排序完成 ({unsorted_total}/{unsorted_total})"),
+        });
     }
     metas.sort_by_key(|message| (message.channel, message.frame_id));
 

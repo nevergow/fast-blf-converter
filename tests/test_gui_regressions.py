@@ -1301,12 +1301,14 @@ def test_v4_pure_drag_single_and_ab_cursors_no_click_jump(qapp) -> None:
 
 
 def test_v4_right_legend_square_swatch_and_ondemand_style(qapp) -> None:
-    """右侧图例采用正方形色块，样式设置默认隐藏、点击 ⚙ 后按需展开。"""
+    """v0.9.1：右侧图例显示颜色+线型徽标，行内 ⚙ 弹出单曲线气泡浮层，下方平级「坐标轴与视图」可折叠。"""
     from PySide6.QtCore import QRect
 
     sample_rect = QRect(0, 0, 280, plot_view._SelectedSignalDelegate.ROW_H)
     dot = plot_view._SelectedSignalDelegate.dot_rect(sample_rect)
-    assert dot.width() == dot.height() and dot.width() >= 10
+    assert dot.width() >= 18 and dot.height() >= 12
+    gr = plot_view._SelectedSignalDelegate.gear_rect(sample_rect)
+    assert gr.width() >= 20 and gr.height() >= 20
 
     ws = plot_view.PreviewWorkspace()
     try:
@@ -1320,19 +1322,237 @@ def test_v4_right_legend_square_swatch_and_ondemand_style(qapp) -> None:
         })
         ws.show()
         qapp.processEvents()
-        # 默认不展开样式设置，保持右侧列表简洁
         assert ws.drawer.is_open() is False
-        # 点击某行 ⚙ 按需展开样式抽屉并定位到该信号
+        # 点击某行 ⚙ 弹出单曲线样式气泡浮层并定位到该信号
         ws.selected_panel.style_requested.emit("ch1/M/RPM")
         qapp.processEvents()
-        assert ws.drawer.is_open() is True
-        assert ws.drawer.active_page() == "style"
-        # 再次点击收起
+        assert ws.curve_popover.isVisible() is True
+        ws.curve_popover.hide()
+        # 点击图例头部 ⚙ 折叠/展开平级「坐标轴与视图」栏
+        assert ws.axis_view_panel.is_collapsed() is False
         ws.selected_panel.style_toggle_requested.emit()
         qapp.processEvents()
-        assert ws.drawer.is_open() is False
+        assert ws.axis_view_panel.is_collapsed() is True
+        ws.selected_panel.style_toggle_requested.emit()
+        qapp.processEvents()
+        assert ws.axis_view_panel.is_collapsed() is False
+    finally:
+        ws.curve_popover.hide()
+        ws.close()
+
+
+def test_v091_right_collapse_top_pin_and_double_click_single_cursor(qapp) -> None:
+    """v0.9.1 回归：折叠图例与视图栏严格置顶；单游尺开启时双击画布定位游尺 C。"""
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QMouseEvent
+
+    ws = plot_view.PreviewWorkspace()
+    try:
+        ws.resize(1100, 680)
+        ws.set_static_data({
+            "t_min": 0.0, "t_max": 10.0, "t_min_str": "2026-01-15 10:00:00.000", "t_max_str": "2026-01-15 10:00:10.000",
+            "series": [
+                {"channel": 1, "message": "M", "signal": "Temp", "unit": "°C",
+                 "t": [0.0, 5.0, 10.0], "min": [20.0, 45.0, 60.0], "max": [20.0, 45.0, 60.0], "mean": [20.0, 45.0, 60.0]},
+            ],
+        })
+        ws.show()
+        qapp.processEvents()
+
+        # 1) 折叠右侧两栏 → 底部弹性占位显身、splitter 锁死在顶部两行标题高度内
+        ws.selected_panel.set_collapsed(True, emit=True)
+        ws.axis_view_panel.set_collapsed(True, emit=True)
+        qapp.processEvents()
+        assert ws._right_bottom_fill.isVisible() is True
+        assert ws._right_splitter.maximumHeight() <= 80
+        assert ws.selected_panel.y() <= 4
+
+        # 展开恢复
+        ws.selected_panel.set_collapsed(False, emit=True)
+        qapp.processEvents()
+        assert ws._right_bottom_fill.isVisible() is False
+
+        # 2) 单游尺模式下双击画布 → 单游尺 C 跳到双击处，不复位缩放
+        ws.canvas.set_view_window(2.0, 8.0, coarse=False, push_undo=False)
+        ws.btn_single_cursor.setChecked(True)
+        qapp.processEvents()
+        rect = ws.canvas._time_rect()
+        target_pt = QPointF(rect.left() + 0.25 * rect.width(), rect.center().y())
+        ev_dbl = QMouseEvent(
+            QEvent.Type.MouseButtonDblClick, target_pt, target_pt,
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        )
+        ws.canvas.mouseDoubleClickEvent(ev_dbl)
+        assert ws.canvas._cursor_c is not None
+        assert abs(ws.canvas._cursor_c - 3.5) < 0.15
+        # 视口保持 [2.0, 8.0] 未被 fit_all 复位
+        assert abs(ws.canvas._view[0] - 2.0) < 0.05 and abs(ws.canvas._view[1] - 8.0) < 0.05
     finally:
         ws.close()
+
+
+def test_v091_ref_lines_common_axis_csv_absolute_and_xy_mode(qapp, tmp_path: Path) -> None:
+    """v0.9.1 回归：平行参考线 + PNG 出图、Common Axis 共轴组无冲突融合、CSV 绝对时间与 X-Y 绘图。"""
+    import csv
+
+    ws = plot_view.PreviewWorkspace(time_format="absolute")
+    try:
+        ws.resize(1100, 680)
+        ws.set_static_data({
+            "t_min": 0.0, "t_max": 10.0,
+            "t_min_str": "2026-01-15 10:00:00.000", "t_max_str": "2026-01-15 10:00:10.000",
+            "series": [
+                {"channel": 1, "message": "M", "signal": "Speed", "unit": "km/h",
+                 "t": [0.0, 5.0, 10.0], "min": [0.0, 60.0, 120.0], "max": [0.0, 60.0, 120.0], "mean": [0.0, 60.0, 120.0]},
+                {"channel": 1, "message": "M", "signal": "Temp", "unit": "°C",
+                 "t": [0.0, 5.0, 10.0], "min": [25.0, 50.0, 65.0], "max": [25.0, 50.0, 65.0], "mean": [25.0, 50.0, 65.0]},
+                {"channel": 2, "message": "M2", "signal": "Volt", "unit": "V",
+                 "t": [0.0, 5.0, 10.0], "min": [380.0, 390.0, 400.0], "max": [380.0, 390.0, 400.0], "mean": [380.0, 390.0, 400.0]},
+            ],
+        }, time_format="absolute")
+        ws.show()
+        qapp.processEvents()
+
+        # 1) 平行参考线添加 + 渲染 + PNG 截图导出 + 持久化往返
+        ref = plot_view.ReferenceLine(
+            id="r1", target_key="ch1/M/Temp", value=55.0, label="过温上限",
+            color="#E15759", pen_style="dash", width=2.0,
+        )
+        ws.add_reference_line(ref)
+        qapp.processEvents()
+        assert len(ws.canvas.reference_lines()) == 1
+        png_path = tmp_path / "shot_with_ref.png"
+        ws.export_view_png(str(png_path))
+        assert png_path.exists() and png_path.stat().st_size > 100
+
+        # 2) Common Axis 共轴分组（方案 A）：车道/同单位/叠加合并，单轴保留分组配置
+        assert len(ws.canvas._lane_groups()) == 3
+        ws.create_axis_group("工况对比", ["ch1/M/Speed", "ch1/M/Temp"])
+        qapp.processEvents()
+        assert len(ws.canvas._lane_groups()) == 2
+        ws.apply_mode("unit_lanes")
+        assert len(ws.canvas._unit_groups()) == 2
+        ws.apply_mode("multi_axis")
+        axes, _mapping = ws.canvas._multi_axes()
+        assert len(axes) == 2
+        ws.apply_mode("single_axis")
+        assert "工况对比" in ws.canvas.axis_groups()
+        ws.apply_mode("lanes")
+        assert len(ws.canvas._lane_groups()) == 2
+
+        # 3) 绝对时间口径绑定 CSV 导出
+        csv_path = tmp_path / "abs_export.csv"
+        ws.export_window_csv(str(csv_path))
+        with open(csv_path, encoding="utf-8-sig") as fh:
+            rows = list(csv.reader(fh))
+        assert rows[0][0] == "timestamp_abs"
+        assert rows[1][0].startswith("2026-01-15 10:00:")
+
+        # 4) 切换至 X-Y 自定义信号轴视图并导出
+        ws.set_x_mode("xy")
+        qapp.processEvents()
+        assert ws._stage_stack.currentWidget() is ws.xy_canvas
+        assert len(ws.xy_canvas.series_data()) >= 1
+        xy_csv = tmp_path / "xy_export.csv"
+        ws.export_window_csv(str(xy_csv))
+        assert xy_csv.exists() and xy_csv.stat().st_size > 10
+        ws.set_x_mode("time")
+        assert ws._stage_stack.currentWidget() is ws.scroll
+    finally:
+        ws.close()
+
+
+def test_v091_blf_reimport_preserves_dbc_selection(qapp, tmp_path: Path, monkeypatch) -> None:
+    """v0.9.1 回归：清空、移除或重新导入/扫描 BLF 文件后，DBC 信号的勾选状态不得被重置。"""
+    theme_tokens.set_reduce_motion(True)
+    win = _make_window(tmp_path, monkeypatch)
+    try:
+        dbc = ROOT / "fixtures" / "demo.dbc"
+        blf = ROOT / "fixtures" / "multi_channel.blf"
+        if not (dbc.exists() and blf.exists()):
+            pytest.skip("缺少示例夹具")
+        win.dbc_by_channel[1] = str(dbc)
+        win._dbc_parse_channels[1] = {
+            "dbc": str(dbc),
+            "messages": [
+                {"name": "Engine", "id": 256, "id_hex": "0x100", "frame_count": 10,
+                 "signals": [{"name": "RPM", "unit": "rpm"}, {"name": "Temp", "unit": "°C"}]},
+            ],
+        }
+        win._rebuild_channel_summary()
+        win._populate_signal_tree()
+
+        # 只保留 RPM 勾选，取消勾选 Temp
+        win._set_visible_checked(False)
+        rpm_item = win._find_signal_item("ch1/Engine/RPM")
+        assert rpm_item is not None
+        rpm_item.setCheckState(Qt.CheckState.Checked)
+        qapp.processEvents()
+        before_sel = win.build_selection()
+        assert before_sel == {"1": {"Engine": ["RPM"]}}
+
+        # 添加 BLF 后清空、移除、再重新添加并模拟扫描完成：勾选必须保持不变
+        win.add_blf_paths([str(blf)])
+        win.clear_files()
+        assert win.build_selection() == before_sel
+        win.add_blf_paths([str(blf)])
+        assert win.build_selection() == before_sel
+        win._on_scan_ok({
+            "files": [{"path": str(blf.resolve()), "ok": True}],
+            "channels": {
+                "1": {
+                    "messages": [{"name": "Engine", "id": 256, "id_hex": "0x100", "frame_count": 42}],
+                }
+            },
+        })
+        assert win.build_selection() == before_sel
+    finally:
+        win.close()
+
+
+def test_v091_rust_version_info_for_keys_and_xy_series(tmp_path: Path) -> None:
+    """v0.9.1 回归：验证已安装的 Rust 扩展版本为 0.9.1，且 info_for_keys / xy_series / prefetch_status 字节进度可用。"""
+    import fast_blf_core as core
+
+    assert core.version() == "0.9.1"
+    blf = ROOT / "fixtures" / "multi_channel.blf"
+    dbc = ROOT / "fixtures" / "demo.dbc"
+    if not (blf.exists() and dbc.exists()):
+        pytest.skip("缺少示例夹具")
+    cfg = {
+        "blf_paths": [str(blf)],
+        "dbc_by_channel": {1: str(dbc)},
+        "selected": {},
+        "time_format": "relative_s",
+        "cache_dir": str(tmp_path / "cache"),
+        "cache_budget_mb": 128,
+    }
+    session = core.open_plot_session(cfg)
+    try:
+        st = session.prefetch_status()
+        assert "bytes_done" in st and "bytes_total" in st
+        full_info = session.info()
+        sigs = full_info.get("signals") or []
+        assert len(sigs) >= 2
+        keys = [s["key"] for s in sigs[:2]]
+        sub_info = session.info_for_keys(keys)
+        assert [s["key"] for s in sub_info["signals"]] == keys
+        xy = session.xy_series(
+            keys[0],
+            [keys[1]],
+            float(full_info["t_min"]),
+            float(full_info["t_max"]),
+            "zoh",
+            2000,
+            800,
+            600,
+        )
+        assert xy["x_key"] == keys[0]
+        assert len(xy["series"]) == 1
+        assert xy["series"][0]["key"] == keys[1]
+        assert len(xy["series"][0]["x"]) == len(xy["series"][0]["y"])
+    finally:
+        session.close()
 
 
 def test_v4_streaming_partial_preview_and_core_hook(qapp, tmp_path: Path) -> None:

@@ -1662,6 +1662,36 @@ QToolButton#plotToolBtn::menu-indicator {
     width: 0px;
 }
 
+QToolButton#plotIconBtn {
+    background-color: transparent;
+    color: #555F6C;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 0px;
+}
+
+QToolButton#plotIconBtn:hover {
+    background-color: #EEF1F5;
+    color: #2C323B;
+    border-color: #E1E4E8;
+}
+
+QToolButton#plotIconBtn:pressed {
+    background-color: #E5EEF8;
+}
+
+QToolButton#plotIconBtn:checked {
+    background-color: #EBF3FA;
+    color: #1F568F;
+    border-color: #B9D4EE;
+}
+
+QToolButton#plotIconBtn:disabled {
+    color: #B8C0CA;
+    background-color: transparent;
+    border-color: transparent;
+}
+
 QFrame#plotModeSegment {
     background-color: #F4F5F7;
     border: 1px solid #E1E4E8;
@@ -1914,27 +1944,36 @@ QToolButton#styleSegBtn:checked {
     font-weight: 600;
 }
 
-QPushButton#styleColorSwatch {
+QPushButton#styleColorSwatch,
+QToolButton#styleColorSwatch {
     min-width: 0px;
     min-height: 0px;
     padding: 0px;
 }
 
-QPushButton#styleCustomColorBtn {
+QPushButton#styleCustomColorBtn,
+QToolButton#styleCustomColorBtn {
     background-color: #FFFFFF;
     color: #555F6C;
     border: 1px solid #E1E4E8;
     border-radius: 5px;
     min-width: 0px;
     min-height: 0px;
-    padding: 0px;
+    padding: 0px 6px;
     font-size: 11px;
 }
 
-QPushButton#styleCustomColorBtn:hover {
+QPushButton#styleCustomColorBtn:hover,
+QToolButton#styleCustomColorBtn:hover {
     background-color: #EEF1F5;
     border-color: #C5CCD6;
     color: #2C323B;
+}
+
+QFrame#curveStylePopover {
+    background-color: #FFFFFF;
+    border: 1px solid #D0D7DE;
+    border-radius: 8px;
 }
 
 QLineEdit#styleNumInput {
@@ -2028,7 +2067,14 @@ QSplitter#previewSidebarSplitter::handle:vertical:pressed {
 
 QFrame#previewBlfPanel,
 QFrame#previewDbcPanel,
-QFrame#selectedSignalsPanel {
+QFrame#selectedSignalsPanel,
+QFrame#axisViewPanel {
+    background-color: #FFFFFF;
+    border: none;
+}
+
+QScrollArea#axisViewScroll,
+QWidget#axisViewBody {
     background-color: #FFFFFF;
     border: none;
 }

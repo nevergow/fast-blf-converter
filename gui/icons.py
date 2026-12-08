@@ -228,8 +228,8 @@ def _draw_glyph(painter: QPainter, name: str, color: QColor, size: float) -> Non
         painter.drawLine(QPointF(8.2, 16.2), QPointF(13.2, 16.2))
 
     elif name in ("remove", "x"):
-        painter.drawLine(QPointF(6.5, 6.5), QPointF(17.5, 17.5))
-        painter.drawLine(QPointF(17.5, 6.5), QPointF(6.5, 17.5))
+        painter.drawLine(QPointF(5.5, 5.5), QPointF(18.5, 18.5))
+        painter.drawLine(QPointF(18.5, 5.5), QPointF(5.5, 18.5))
 
     elif name == "upload-drop":
         p = QPainterPath()
@@ -472,17 +472,25 @@ def _draw_glyph(painter: QPainter, name: str, color: QColor, size: float) -> Non
         painter.drawPath(bot_head)
 
     elif name == "chevron-down":
+        chev_pen = QPen(color, 2.0)
+        chev_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        chev_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(chev_pen)
         p = QPainterPath()
-        p.moveTo(6.2, 9.2)
-        p.lineTo(12, 15.0)
-        p.lineTo(17.8, 9.2)
+        p.moveTo(4.8, 8.2)
+        p.lineTo(12.0, 15.8)
+        p.lineTo(19.2, 8.2)
         painter.drawPath(p)
 
     elif name == "chevron-right":
+        chev_pen = QPen(color, 2.0)
+        chev_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        chev_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(chev_pen)
         p = QPainterPath()
-        p.moveTo(9.2, 6.2)
-        p.lineTo(15.0, 12.0)
-        p.lineTo(9.2, 17.8)
+        p.moveTo(8.2, 4.8)
+        p.lineTo(15.8, 12.0)
+        p.lineTo(8.2, 19.2)
         painter.drawPath(p)
 
     elif name == "more":
@@ -603,14 +611,14 @@ def _draw_glyph(painter: QPainter, name: str, color: QColor, size: float) -> Non
         painter.drawLine(QPointF(9.7, 14.3), QPointF(4.5, 19.5))
 
     elif name in ("gear", "settings"):
-        painter.drawEllipse(QPointF(12, 12), 2.8, 2.8)
-        painter.drawEllipse(QPointF(12, 12), 6.0, 6.0)
+        painter.drawEllipse(QPointF(12, 12), 3.1, 3.1)
+        painter.drawEllipse(QPointF(12, 12), 6.5, 6.5)
         for deg in range(0, 360, 45):
             rad = math.radians(deg)
-            x1 = 12.0 + math.cos(rad) * 6.3
-            y1 = 12.0 + math.sin(rad) * 6.3
-            x2 = 12.0 + math.cos(rad) * 8.7
-            y2 = 12.0 + math.sin(rad) * 8.7
+            x1 = 12.0 + math.cos(rad) * 6.8
+            y1 = 12.0 + math.sin(rad) * 6.8
+            x2 = 12.0 + math.cos(rad) * 9.8
+            y2 = 12.0 + math.sin(rad) * 9.8
             painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
 
     painter.restore()

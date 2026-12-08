@@ -294,6 +294,17 @@ build_windows_portable.bat
 ## 变更历史
 
 <details open>
+<summary><b>v0.9.1</b> —— 坐标轴与视图重构、参考平行线、X-Y 轴信号绘图、Common Axis 共轴分组、导出进度/绝对时间绑定与并行刷新</summary>
+
+> 完整发布说明见 [`docs/releases/v0.9.1.md`](docs/releases/v0.9.1.md)。
+
+- **右侧层级重构 & 交互修复**：将「坐标轴与视图」独立为图例栏下方的平级可折叠栏，信号行 `⚙` 改为轻量曲线样式弹窗；修复右栏折叠下坠留白、颜色首行裁切、小图标过小、单游尺双击定位，并在图例中展示曲线线型与可开关的 Y 值单位；修复清空/重导 BLF 重置 DBC 信号勾选的缺陷。
+- **参考平行线 · X-Y 轴绘图 · Common Axis 共轴分组**：支持为任意曲线/窗口添加多条自定义样式的阈值平行线并随 PNG 截图导出；新增 CANalyzer 风格 **X-Y 轴信号绘图**（Rust `xy_series` 支持 ZOH / 线性插值对齐与 2D 网格抽稀）；新增图例多选右键 **共轴分组（Common Axis）**，与车道 / 同单位 / 叠加 / 单轴四模式无冲突协作。
+- **并行刷新与导出增强**：Rayon 并行化视口计算、金字塔构建与分片排序，新增 `info_for_keys` 与字节级预取进度（图例显示「加载中…」）并实现增量刷新；PNG / CSV / HTML 预览导出接入统一进度弹窗，预览 CSV 时间列严格绑定 X 轴绝对/相对时间格式。
+
+</details>
+
+<details>
 <summary><b>v0.9.0</b> —— CANalyzer 风格右侧图例与 Y 值列、同单位合并视图、纯拖拽单/双游尺、跨天绝对时间轴与 14 GB+ 流式预览</summary>
 
 > 完整发布说明见 [`docs/releases/v0.9.0.md`](docs/releases/v0.9.0.md)。

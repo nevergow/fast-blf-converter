@@ -57,8 +57,8 @@ try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path �
     import theme_tokens
     import ui_kit
     from plot_view import (
-        PreviewWindow, PreviewWorkspace, SIGNAL_DRAG_MIME, SelectedSignalsPanel,
-        TriStateCheckBox, WORKSPACE_DEFAULT_MAX_VISIBLE,
+        ExportProgressDialog, PreviewWindow, PreviewWorkspace, SIGNAL_DRAG_MIME,
+        SelectedSignalsPanel, TriStateCheckBox, WORKSPACE_DEFAULT_MAX_VISIBLE,
     )
     import report_html as report_builder
     from log_setup import LOGGER_NAME, log_dir, log_path, setup_logging, shutdown_logging
@@ -71,8 +71,8 @@ except ImportError:  # 作为包导入（gui.main）时
     from gui import theme_tokens
     from gui import ui_kit
     from gui.plot_view import (
-        PreviewWindow, PreviewWorkspace, SIGNAL_DRAG_MIME, SelectedSignalsPanel,
-        TriStateCheckBox, WORKSPACE_DEFAULT_MAX_VISIBLE,
+        ExportProgressDialog, PreviewWindow, PreviewWorkspace, SIGNAL_DRAG_MIME,
+        SelectedSignalsPanel, TriStateCheckBox, WORKSPACE_DEFAULT_MAX_VISIBLE,
     )
     from gui import report_html as report_builder
     from gui.log_setup import LOGGER_NAME, log_dir, log_path, setup_logging, shutdown_logging
@@ -1140,7 +1140,18 @@ class Worker(QThread):
             if self._cancelled:
                 raise RuntimeError("CANCELLED: 用户已取消任务")
             stats = session.stats(keys) if keys else []
-            info = session.info()
+            # 优先使用 O(K) 轻量 info_for_keys，避免在 2 万信号 DBC 上持 GIL 全量序列化卡顿 UI
+            sel_keys: list[str] = []
+            for ch, msgs in (self.config.get("selected") or {}).items():
+                if isinstance(msgs, dict):
+                    for mname, sigs in msgs.items():
+                        for sname in (sigs or []):
+                            sel_keys.append(f"ch{ch}/{mname}/{sname}")
+            info_keys = list(dict.fromkeys([*keys, *sel_keys]))
+            if info_keys and hasattr(session, "info_for_keys"):
+                info = session.info_for_keys(info_keys)
+            else:
+                info = session.info()
             return {
                 "session": session,
                 "info": info,
@@ -1848,8 +1859,8 @@ class MainWindow(QMainWindow):
         self.btn_presets = QToolButton(bar)
         self.btn_presets.setObjectName("presetPill")
         self.btn_presets.setText("配置 ▾")
-        self.btn_presets.setIcon(ui_icons.icon("preset", size=13))
-        self.btn_presets.setIconSize(QSize(13, 13))
+        self.btn_presets.setIcon(ui_icons.icon("preset", size=15))
+        self.btn_presets.setIconSize(QSize(15, 15))
         self.btn_presets.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.btn_presets.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.btn_presets.setMenu(self._preset_menu)
@@ -1862,8 +1873,8 @@ class MainWindow(QMainWindow):
 
         self.btn_settings = QToolButton(bar)
         self.btn_settings.setObjectName("topIconBtn")
-        self.btn_settings.setIcon(ui_icons.icon("gear", size=15))
-        self.btn_settings.setIconSize(QSize(15, 15))
+        self.btn_settings.setIcon(ui_icons.icon("gear", size=16))
+        self.btn_settings.setIconSize(QSize(16, 16))
         self.btn_settings.setFixedSize(30, 30)
         self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
         self._refresh_settings_tooltip()
@@ -1871,7 +1882,7 @@ class MainWindow(QMainWindow):
 
         self.btn_theme = QToolButton(bar)
         self.btn_theme.setObjectName("themeToggle")
-        self.btn_theme.setIconSize(QSize(15, 15))
+        self.btn_theme.setIconSize(QSize(16, 16))
         self.btn_theme.setFixedSize(30, 30)
         self.btn_theme.setCursor(Qt.CursorShape.PointingHandCursor)
         self._sync_theme_button()
@@ -1960,8 +1971,8 @@ class MainWindow(QMainWindow):
         self.btn_blf_collapse = QToolButton(blf_head)
         self.btn_blf_collapse.setObjectName("sectionCollapseBtn")
         self.btn_blf_collapse.setText("BLF 文件")
-        self.btn_blf_collapse.setIcon(ui_icons.icon("chevron-down", size=12))
-        self.btn_blf_collapse.setIconSize(QSize(12, 12))
+        self.btn_blf_collapse.setIcon(ui_icons.icon("chevron-down", size=15))
+        self.btn_blf_collapse.setIconSize(QSize(15, 15))
         self.btn_blf_collapse.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.btn_blf_collapse.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_blf_collapse.setToolTip("点击折叠或展开「BLF 文件」栏")
@@ -1975,8 +1986,8 @@ class MainWindow(QMainWindow):
 
         self.btn_blf_accordion_add = QPushButton("+ 添加", blf_head)
         self.btn_blf_accordion_add.setObjectName("blfPrimaryAddBtn")
-        self.btn_blf_accordion_add.setIcon(ui_icons.icon("folder-plus", size=13))
-        self.btn_blf_accordion_add.setIconSize(QSize(13, 13))
+        self.btn_blf_accordion_add.setIcon(ui_icons.icon("folder-plus", size=14))
+        self.btn_blf_accordion_add.setIconSize(QSize(14, 14))
         self.btn_blf_accordion_add.setFixedHeight(24)
         self.btn_blf_accordion_add.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_blf_accordion_add.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1985,9 +1996,9 @@ class MainWindow(QMainWindow):
 
         self.btn_blf_parse_toggle = QToolButton(blf_head)
         self.btn_blf_parse_toggle.setObjectName("parseToggleBtn")
-        self.btn_blf_parse_toggle.setIcon(ui_icons.icon("play", size=12, color=theme_tokens.current().accent))
-        self.btn_blf_parse_toggle.setIconSize(QSize(12, 12))
-        self.btn_blf_parse_toggle.setFixedSize(24, 24)
+        self.btn_blf_parse_toggle.setIcon(ui_icons.icon("play", size=14, color=theme_tokens.current().accent))
+        self.btn_blf_parse_toggle.setIconSize(QSize(14, 14))
+        self.btn_blf_parse_toggle.setFixedSize(26, 26)
         self.btn_blf_parse_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_blf_parse_toggle.setToolTip("开始解析 BLF 文件（手动触发，可与 DBC 并行）")
         self.btn_blf_parse_toggle.setEnabled(False)
@@ -1995,9 +2006,9 @@ class MainWindow(QMainWindow):
 
         self.btn_blf_side_remove = QToolButton(blf_head)
         self.btn_blf_side_remove.setObjectName("panelActionBtn")
-        self.btn_blf_side_remove.setIcon(ui_icons.icon("remove", size=13))
-        self.btn_blf_side_remove.setIconSize(QSize(13, 13))
-        self.btn_blf_side_remove.setFixedSize(24, 24)
+        self.btn_blf_side_remove.setIcon(ui_icons.icon("remove", size=15))
+        self.btn_blf_side_remove.setIconSize(QSize(15, 15))
+        self.btn_blf_side_remove.setFixedSize(26, 26)
         self.btn_blf_side_remove.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_blf_side_remove.setToolTip("移除选中的 BLF 文件（支持 Ctrl/Shift 多选，Delete 键）")
         self.btn_blf_side_remove.setEnabled(False)
@@ -2005,9 +2016,9 @@ class MainWindow(QMainWindow):
 
         self.btn_blf_side_clear = QToolButton(blf_head)
         self.btn_blf_side_clear.setObjectName("panelActionBtn")
-        self.btn_blf_side_clear.setIcon(ui_icons.icon("trash", size=13))
-        self.btn_blf_side_clear.setIconSize(QSize(13, 13))
-        self.btn_blf_side_clear.setFixedSize(24, 24)
+        self.btn_blf_side_clear.setIcon(ui_icons.icon("trash", size=15))
+        self.btn_blf_side_clear.setIconSize(QSize(15, 15))
+        self.btn_blf_side_clear.setFixedSize(26, 26)
         self.btn_blf_side_clear.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_blf_side_clear.setToolTip("清空全部 BLF 文件")
         self.btn_blf_side_clear.setEnabled(False)
@@ -2055,8 +2066,8 @@ class MainWindow(QMainWindow):
         self.btn_dbc_collapse = QToolButton(dbc_head)
         self.btn_dbc_collapse.setObjectName("sectionCollapseBtn")
         self.btn_dbc_collapse.setText("DBC 信号")
-        self.btn_dbc_collapse.setIcon(ui_icons.icon("chevron-down", size=12))
-        self.btn_dbc_collapse.setIconSize(QSize(12, 12))
+        self.btn_dbc_collapse.setIcon(ui_icons.icon("chevron-down", size=15))
+        self.btn_dbc_collapse.setIconSize(QSize(15, 15))
         self.btn_dbc_collapse.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.btn_dbc_collapse.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_dbc_collapse.setToolTip("点击折叠或展开「DBC 信号」栏")
@@ -2070,8 +2081,8 @@ class MainWindow(QMainWindow):
 
         self.preview_btn_add_dbc = QPushButton("+ 添加 DBC", dbc_head)
         self.preview_btn_add_dbc.setObjectName("dbcQuickAddBtn")
-        self.preview_btn_add_dbc.setIcon(ui_icons.icon("file-dbc", size=13))
-        self.preview_btn_add_dbc.setIconSize(QSize(13, 13))
+        self.preview_btn_add_dbc.setIcon(ui_icons.icon("file-dbc", size=14))
+        self.preview_btn_add_dbc.setIconSize(QSize(14, 14))
         self.preview_btn_add_dbc.setFixedHeight(24)
         self.preview_btn_add_dbc.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.preview_btn_add_dbc.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -2080,18 +2091,18 @@ class MainWindow(QMainWindow):
 
         self.preview_btn_rescan = QToolButton(dbc_head)
         self.preview_btn_rescan.setObjectName("parseToggleBtn")
-        self.preview_btn_rescan.setIcon(ui_icons.icon("play", size=12, color=theme_tokens.current().accent))
-        self.preview_btn_rescan.setIconSize(QSize(12, 12))
-        self.preview_btn_rescan.setFixedSize(24, 24)
+        self.preview_btn_rescan.setIcon(ui_icons.icon("play", size=14, color=theme_tokens.current().accent))
+        self.preview_btn_rescan.setIconSize(QSize(14, 14))
+        self.preview_btn_rescan.setFixedSize(26, 26)
         self.preview_btn_rescan.setCursor(Qt.CursorShape.PointingHandCursor)
         self.preview_btn_rescan.setToolTip("开始解析全部 DBC 信号（右键单个 DBC 可单独解析）")
         dh_row.addWidget(self.preview_btn_rescan, 0)
 
         self.preview_btn_tree_more = QToolButton(dbc_head)
         self.preview_btn_tree_more.setObjectName("panelActionBtn")
-        self.preview_btn_tree_more.setIcon(ui_icons.icon("more", size=13))
-        self.preview_btn_tree_more.setIconSize(QSize(13, 13))
-        self.preview_btn_tree_more.setFixedSize(24, 24)
+        self.preview_btn_tree_more.setIcon(ui_icons.icon("more", size=15))
+        self.preview_btn_tree_more.setIconSize(QSize(15, 15))
+        self.preview_btn_tree_more.setFixedSize(26, 26)
         self.preview_btn_tree_more.setCursor(Qt.CursorShape.PointingHandCursor)
         self.preview_btn_tree_more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.preview_btn_tree_more.setToolTip("DBC 与信号树操作（添加通道 / 展开 / 折叠 / 扫描 / 全选 / 清除 DBC）")
@@ -2982,7 +2993,7 @@ class MainWindow(QMainWindow):
     def set_sidebar_section_collapsed(self, section: str, collapsed: bool) -> None:
         """折叠或展开预览左侧栏中的指定分区（blf / dbc），智能重分配垂直分栏高度。"""
         if section == "selected":
-            self.selected_panel.set_collapsed(bool(collapsed), emit=False)
+            self.selected_panel.set_collapsed(bool(collapsed), emit=True)
             return
         if section not in self._sidebar_collapsed:
             return
@@ -3000,7 +3011,7 @@ class MainWindow(QMainWindow):
         header_h = 34
         if body is not None:
             body.setVisible(not flag)
-        btn.setIcon(ui_icons.icon("chevron-right" if flag else "chevron-down", size=12))
+        btn.setIcon(ui_icons.icon("chevron-right" if flag else "chevron-down", size=15))
 
         if flag:
             panel.setMinimumHeight(header_h)
@@ -3200,32 +3211,32 @@ class MainWindow(QMainWindow):
         self.act_export_config.setIcon(ui_icons.icon("download"))
         self.act_settings.setIcon(ui_icons.icon("gear"))
         self.act_open_logs.setIcon(ui_icons.icon("terminal"))
-        self.btn_presets.setIcon(ui_icons.icon("preset", size=13))
-        self.btn_settings.setIcon(ui_icons.icon("gear", size=15))
-        self.btn_queue_more.setIcon(ui_icons.icon("more", size=14))
-        self.btn_queue_remove.setIcon(ui_icons.icon("remove", size=14))
-        self.btn_add_channel.setIcon(ui_icons.icon("plus-circle", size=14))
-        self.btn_tree_more.setIcon(ui_icons.icon("more", size=14))
-        self.btn_remove_selected.setIcon(ui_icons.icon("remove", size=13))
-        self.btn_clear_files.setIcon(ui_icons.icon("trash", size=13))
-        self._act_expand_all.setIcon(ui_icons.icon("expand-all", size=13))
-        self._act_collapse_all.setIcon(ui_icons.icon("collapse-all", size=13))
-        self._act_rescan.setIcon(ui_icons.icon("scan", size=13))
-        self.btn_convert_params.setIcon(ui_icons.icon("sliders-h", size=13))
-        self.btn_cancel_task.setIcon(ui_icons.icon("x", size=13, color=pal.error))
-        self.btn_blf_accordion_add.setIcon(ui_icons.icon("folder-plus", size=13))
+        self.btn_presets.setIcon(ui_icons.icon("preset", size=15))
+        self.btn_settings.setIcon(ui_icons.icon("gear", size=16))
+        self.btn_queue_more.setIcon(ui_icons.icon("more", size=15))
+        self.btn_queue_remove.setIcon(ui_icons.icon("remove", size=15))
+        self.btn_add_channel.setIcon(ui_icons.icon("plus-circle", size=15))
+        self.btn_tree_more.setIcon(ui_icons.icon("more", size=15))
+        self.btn_remove_selected.setIcon(ui_icons.icon("remove", size=14))
+        self.btn_clear_files.setIcon(ui_icons.icon("trash", size=14))
+        self._act_expand_all.setIcon(ui_icons.icon("expand-all", size=14))
+        self._act_collapse_all.setIcon(ui_icons.icon("collapse-all", size=14))
+        self._act_rescan.setIcon(ui_icons.icon("scan", size=14))
+        self.btn_convert_params.setIcon(ui_icons.icon("sliders-h", size=14))
+        self.btn_cancel_task.setIcon(ui_icons.icon("x", size=14, color=pal.error))
+        self.btn_blf_accordion_add.setIcon(ui_icons.icon("folder-plus", size=14))
         if hasattr(self, "btn_blf_side_remove"):
-            self.btn_blf_side_remove.setIcon(ui_icons.icon("remove", size=13))
-        self.btn_blf_side_clear.setIcon(ui_icons.icon("trash", size=13))
+            self.btn_blf_side_remove.setIcon(ui_icons.icon("remove", size=15))
+        self.btn_blf_side_clear.setIcon(ui_icons.icon("trash", size=15))
         self.btn_blf_collapse.setIcon(
-            ui_icons.icon("chevron-right" if self._sidebar_collapsed.get("blf") else "chevron-down", size=12)
+            ui_icons.icon("chevron-right" if self._sidebar_collapsed.get("blf") else "chevron-down", size=15)
         )
         self.btn_dbc_collapse.setIcon(
-            ui_icons.icon("chevron-right" if self._sidebar_collapsed.get("dbc") else "chevron-down", size=12)
+            ui_icons.icon("chevron-right" if self._sidebar_collapsed.get("dbc") else "chevron-down", size=15)
         )
-        self.preview_btn_add_dbc.setIcon(ui_icons.icon("file-dbc", size=13))
+        self.preview_btn_add_dbc.setIcon(ui_icons.icon("file-dbc", size=14))
         self._sync_parse_toggle_buttons()
-        self.preview_btn_tree_more.setIcon(ui_icons.icon("more", size=13))
+        self.preview_btn_tree_more.setIcon(ui_icons.icon("more", size=15))
         self._act_check_visible.setIcon(ui_icons.icon("file-dbc", size=13))
         self._act_uncheck_all.setIcon(ui_icons.icon("remove", size=13))
         self.selected_panel.apply_theme()
@@ -3722,9 +3733,11 @@ class MainWindow(QMainWindow):
                 self.stop_parse_blf(silent=True)
                 stopped_scan = True
         if not self.entries:
+            self._check_snapshot = self._capture_checks()
             self._blf_scan_channels.clear()
             self._rebuild_channel_summary()
             self._populate_signal_tree()
+            self._check_snapshot = None
         extra = "（当前 BLF 解析已停止，可点击 ▶ 重新解析）" if stopped_scan else ""
         self._notify(f"已移除 {len(removed_paths)} 个 BLF，剩余 {len(self.entries)} 个{extra}")
         self._notify_preview_inputs_changed()
@@ -3772,9 +3785,11 @@ class MainWindow(QMainWindow):
         self.file_tree.clear()
         self.entries.clear()
         self.entry_by_path.clear()
+        self._check_snapshot = self._capture_checks()
         self._blf_scan_channels.clear()
         self._rebuild_channel_summary()
         self._populate_signal_tree()
+        self._check_snapshot = None
         if prev_paths:
             self._notify(
                 f"已清空 {len(prev_paths)} 个 BLF 文件",
@@ -5144,7 +5159,11 @@ class MainWindow(QMainWindow):
 
         DBC 解析失败只在通道 / DBC 节点上红字 + tooltip 展示，绝不弹窗。
         """
-        snapshot = self._check_snapshot or {}
+        snapshot = (
+            self._check_snapshot
+            if self._check_snapshot is not None
+            else (self._capture_checks() if self.signal_model.rowCount() > 0 else {})
+        )
         previous = self._checks_guard
         self._checks_guard = True
         self.signal_view.setUpdatesEnabled(False)
@@ -5366,12 +5385,19 @@ class MainWindow(QMainWindow):
             self._checks_guard = prev
         self.signal_view.viewport().update()
         if hasattr(self, "selected_panel"):
-            known_set = set(self.preview_workspace.canvas.keys()) if has_data else set()
+            ws = getattr(self, "preview_workspace", None)
+            known_set = set(ws.canvas.keys()) if (ws is not None and has_data) else set()
+            ls_map = ws.line_styles_by_key() if (ws is not None and has_data) else None
+            load_set = ws.loading_keys() if (ws is not None and has_data) else set()
+            grp_map = ws.group_map_for_legend() if (ws is not None and hasattr(ws, "group_map_for_legend")) else None
             self.selected_panel.update_visuals(
                 visible_keys if has_data else {k for k in self._selected_order if self._pre_load_visible.get(k, True)},
                 color_map if has_data else self._pre_load_color_map(),
                 session_active=has_data,
                 session_known_keys=known_set,
+                line_style_map=ls_map,
+                loading_keys=load_set,
+                group_map=grp_map,
             )
 
     def _pre_load_color_map(self) -> dict[str, str]:
@@ -5462,24 +5488,36 @@ class MainWindow(QMainWindow):
         has_data = bool(ws is not None and ws.has_data())
         vis_keys = ws.visible_keys() if has_data else set()
         color_map = ws.colors_by_key() if has_data else self._pre_load_color_map()
+        ls_map = ws.line_styles_by_key() if has_data else {}
+        load_set = ws.loading_keys() if has_data else set()
+        grp_map = ws.group_map_for_legend() if (ws is not None and hasattr(ws, "group_map_for_legend")) else {}
         known_keys = set(ws.canvas.keys()) if has_data else set()
         items: list[dict] = []
         for entry in entries:
             key = entry["key"]
+            grp = grp_map.get(key)
             if has_data:
                 in_session = key in known_keys
                 items.append({
                     **entry,
                     "color": color_map.get(key, ""),
+                    "line_style": ls_map.get(key, "line"),
                     "visible": key in vis_keys,
                     "pending": not in_session,
+                    "loading": key in load_set,
+                    "group_name": grp[0] if grp else "",
+                    "group_color": grp[1] if grp else "",
                 })
             else:
                 items.append({
                     **entry,
                     "color": color_map.get(key, ""),
+                    "line_style": "line",
                     "visible": bool(self._pre_load_visible.get(key, True)),
                     "pending": False,
+                    "loading": False,
+                    "group_name": grp[0] if grp else "",
+                    "group_color": grp[1] if grp else "",
                 })
         self.selected_panel.set_items(items, session_active=has_data)
         self._sync_preview_start_state()
@@ -6729,6 +6767,40 @@ class MainWindow(QMainWindow):
             self._pending_eye_key = None
         if self._workspace_mode != "preview":
             self.switch_workspace("preview", animate=True)
+
+        # 智能增量刷新：若已有活跃会话且 BLF / DBC / 缓存配置均未变，直接复用 PlotSession
+        # 仅对新增/移除信号增量加载，避免重复解析 DBC、重建金字塔或与旧后台预取抢 KeyLock
+        ws = getattr(self, "preview_workspace", None)
+        cur_cfg = self._preview_session_config(effective_sel, self._plot_time_format)
+        last_cfg = getattr(self, "_last_preview_config", None) or {}
+        same_source = bool(
+            ws is not None
+            and ws._session is not None  # noqa: SLF001
+            and last_cfg
+            and list(last_cfg.get("blf_paths") or []) == list(cur_cfg.get("blf_paths") or [])
+            and dict(last_cfg.get("dbc_by_channel") or {}) == dict(cur_cfg.get("dbc_by_channel") or [])
+            and str(last_cfg.get("cache_dir") or "") == str(cur_cfg.get("cache_dir") or "")
+            and int(last_cfg.get("cache_budget_mb") or 0) == int(cur_cfg.get("cache_budget_mb") or 0)
+        )
+        if same_source:
+            selected_set = set(selected_keys)
+            ordered_selected = [k for k in self._selected_order if k in selected_set]
+            for k in selected_keys:
+                if k not in ordered_selected:
+                    ordered_selected.append(k)
+            if ws.sync_selected_keys_incremental(
+                effective_sel, ordered_selected, preferred_visible=self._plot_preferred_visible
+            ):
+                self._last_preview_config = cur_cfg
+                self._plot_preferred_visible = None
+                self._pending_eye_key = None
+                self._sync_selected_panel()
+                self._notify(f"已增量刷新预览（{len(ordered_selected)} 个信号）")
+                return
+
+        # 若需要重建会话，先关闭旧会话以立刻中止可能正在持 KeyLock 的旧后台预取线程
+        if ws is not None and ws._session is not None:  # noqa: SLF001
+            ws._release_previous_session()  # noqa: SLF001
         self._launch_preview_session_worker()
 
     def _close_preview_window(self) -> None:
@@ -6842,6 +6914,11 @@ class MainWindow(QMainWindow):
         meta = self._collect_plot_meta(time_format)
         self._begin_busy("正在生成离线 HTML 报告…")
         self._notify("正在后台抽稀并渲染离线 HTML 报告…")
+        headless = self.quiet_dialogs or QApplication.platformName() == "offscreen"
+        self._html_export_dialog = ExportProgressDialog("导出离线交互报告 (HTML)", parent=self)
+        self._html_export_dialog.set_busy("正在抽稀采样数据并生成 HTML…", str(self._plot_out_path or ""))
+        if not headless:
+            self._html_export_dialog.show()
         self.plot_worker = Worker(
             "export_html",
             config=config,
@@ -6849,6 +6926,7 @@ class MainWindow(QMainWindow):
             report_out_path=self._plot_out_path,
             parent=self,
         )
+        self._html_export_dialog.cancel_requested.connect(self.plot_worker.cancel)
         self._spawn(self.plot_worker, self._on_plot_progress,
                     self._on_plot_ok, self._on_plot_failed, self._on_plot_thread_done)
         self._refresh_action_state()
@@ -6878,6 +6956,9 @@ class MainWindow(QMainWindow):
             return
         label = str(payload.get("message") or "正在抽稀…")
         self.lbl_progress_status.setText(f"正在准备画图数据… {label}")
+        dlg = getattr(self, "_html_export_dialog", None)
+        if dlg is not None and self._plot_action == "export":
+            dlg.set_busy(label, str(self._plot_out_path or ""))
 
     def _on_preview_progress(self, payload: dict) -> None:
         """A4 / §2：``open_plot_session`` 的 progress_cb → 字节级平滑确定进度 + 排序/建索引阶段反馈。"""
@@ -7040,11 +7121,20 @@ class MainWindow(QMainWindow):
                 self._finish_plot_failed("打开预览会话失败：内核返回为空")
             return
         if action == "export":
+            dlg = getattr(self, "_html_export_dialog", None)
+            self._html_export_dialog = None
             if not isinstance(report, dict) or not report.get("ok"):
-                self._finish_plot_failed(str((report or {}).get("error") or "报告生成失败"))
+                err_msg = str((report or {}).get("error") or "报告生成失败")
+                if dlg is not None:
+                    dlg.mark_failed(err_msg)
+                self._finish_plot_failed(err_msg)
                 return
             out_file = str(report.get("path") or self._plot_out_path or "")
             size_text = human_size(int(report.get("bytes") or 0))
+            if dlg is not None:
+                dlg.mark_done(out_file, f"离线 HTML 报告导出完成（{size_text}）")
+                if self.quiet_dialogs or QApplication.platformName() == "offscreen":
+                    dlg.close()
             self._finish_plot_ok(
                 f"✓ 报告已导出：{os.path.basename(out_file)}（{size_text}）")
             self._set_last_output(out_file, is_file=True, label="打开报告")
@@ -7068,6 +7158,12 @@ class MainWindow(QMainWindow):
     def _on_plot_failed(self, message: str) -> None:
         if self._closing:
             return
+        dlg = getattr(self, "_html_export_dialog", None)
+        if dlg is not None and self._plot_action == "export":
+            self._html_export_dialog = None
+            dlg.mark_failed(str(message))
+            if self.quiet_dialogs or QApplication.platformName() == "offscreen":
+                dlg.close()
         if self._plot_action == "preview":
             self._restore_preview_file_statuses()
         if getattr(self.plot_worker, "error_code", None) == "CANCELLED":
@@ -7160,9 +7256,18 @@ class MainWindow(QMainWindow):
             self.switch_workspace("preview", animate=True)
         count = len(self.preview_workspace.canvas.keys())
         hit = "缓存命中" if info.get("cache_hit") else "已建缓存"
-        self._finish_plot_ok(f"✓ 预览就绪：{count} 个信号 · {hit} · "
-                             f"首屏可见 {self.preview_workspace.canvas.visible_count()} 条")
-        self._notify(f"预览就绪：{count} 个信号（{hit}）")
+        has_bg_prefetch = bool(
+            info.get("prefetch_busy")
+            or any(r.get("pending") for r in (result.get("stats") or []))
+            or self.preview_workspace.loading_keys()
+        )
+        if has_bg_prefetch:
+            self._finish_plot_ok(f"✓ 已缓存通道优先显示（{count} 个信号）· 其余通道正在后台补采…")
+            self._notify("已缓存通道已优先显示，缺失报文正在后台补采，完成后自动刷新")
+        else:
+            self._finish_plot_ok(f"✓ 预览就绪：{count} 个信号 · {hit} · "
+                                 f"首屏可见 {self.preview_workspace.canvas.visible_count()} 条")
+            self._notify(f"预览就绪：{count} 个信号（{hit}）")
         self._sync_selected_panel()
 
     def _open_static_preview(self, report: dict) -> None:

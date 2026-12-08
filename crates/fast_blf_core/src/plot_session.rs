@@ -8,7 +8,7 @@
 //!   已可用信号照常绘制；
 //! * `set_time_format` 只改一个枚举，零解码、零 I/O。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -335,6 +335,9 @@ struct SessionInner {
     lease: Mutex<Option<PathBuf>>,
     /// `last_used_at` 刷新节流（Unix 毫秒）。
     last_touch_millis: AtomicU64,
+    /// 后台预取已扫字节与总字节（无锁原子更新，供 `prefetch_status()` 展示真实百分比）。
+    prefetch_bytes_done: AtomicU64,
+    prefetch_bytes_total: AtomicU64,
 }
 
 impl SessionInner {
@@ -588,160 +591,183 @@ impl SessionInner {
             left: Option<(f64, f64)>,
             right: Option<(f64, f64)>,
         }
-        let mut pending: Vec<PendingSeries> = Vec::new();
-        let mut diag = ViewDiag::default();
 
-        // 锁外：打开段文件 / 二分定位 / 逐桶读盘。
-        for (message_key, entries) in &snapshot.by_message {
-            if entries.is_empty() {
-                continue;
-            }
-            let Some(message_meta) = meta.message(message_key.0, message_key.1) else {
-                diag.record(format!(
-                    "缓存 meta 缺少报文段 Ch{}/id{:#x}",
-                    message_key.0, message_key.1
-                ));
-                continue;
-            };
-            if message_meta.frames == 0 {
-                continue;
-            }
-            let path = message_meta.path(&snapshot.dir);
-            let file = match File::open(&path) {
-                Ok(file) => file,
-                Err(err) => {
-                    diag.record(format!(
-                        "打开帧缓存失败：{}（{err}）",
-                        message_meta.file
+        // 锁外：多报文并发打开段文件 / 二分定位 / 逐桶读盘（保持 BTreeMap 确定顺序）。
+        let msg_jobs: Vec<(&(u32, u32), &Vec<(String, Arc<PyramidEntry>, Arc<SignalPlan>)>)> =
+            snapshot.by_message.iter().collect();
+        let process_msg =
+            |&(message_key, entries): &(&(u32, u32), &Vec<(String, Arc<PyramidEntry>, Arc<SignalPlan>)>)|
+             -> (Vec<PendingSeries>, ViewDiag) {
+                let mut local_pending: Vec<PendingSeries> = Vec::new();
+                let mut local_diag = ViewDiag::default();
+                if entries.is_empty() {
+                    return (local_pending, local_diag);
+                }
+                let Some(message_meta) = meta.message(message_key.0, message_key.1) else {
+                    local_diag.record(format!(
+                        "缓存 meta 缺少报文段 Ch{}/id{:#x}",
+                        message_key.0, message_key.1
                     ));
-                    continue;
+                    return (local_pending, local_diag);
+                };
+                if message_meta.frames == 0 {
+                    return (local_pending, local_diag);
                 }
-            };
-            let stride = message_meta.stride as usize;
-            let coarse_idx = snapshot.time_indices.get(message_key).map(|a| a.as_ref());
-            let boundaries = match time_boundaries(
-                &file,
-                stride,
-                message_meta.frames,
-                raw_t0,
-                raw_t1,
-                n_out,
-                coarse_idx,
-            ) {
-                Ok(boundaries) => boundaries,
-                Err(err) => {
-                    diag.record(format!("{}（{}）", err.message, message_meta.file));
-                    continue;
+                let path = message_meta.path(&snapshot.dir);
+                let file = match File::open(&path) {
+                    Ok(file) => file,
+                    Err(err) => {
+                        local_diag.record(format!(
+                            "打开帧缓存失败：{}（{err}）",
+                            message_meta.file
+                        ));
+                        return (local_pending, local_diag);
+                    }
+                };
+                let stride = message_meta.stride as usize;
+                let coarse_idx = snapshot.time_indices.get(message_key).map(|a| a.as_ref());
+                let boundaries = match time_boundaries(
+                    &file,
+                    stride,
+                    message_meta.frames,
+                    raw_t0,
+                    raw_t1,
+                    n_out,
+                    coarse_idx,
+                ) {
+                    Ok(boundaries) => boundaries,
+                    Err(err) => {
+                        local_diag.record(format!("{}（{}）", err.message, message_meta.file));
+                        return (local_pending, local_diag);
+                    }
+                };
+                let first = boundaries.first().copied().unwrap_or(0);
+                let last_exclusive = boundaries.last().copied().unwrap_or(0);
+                let signals: Vec<Arc<SignalPlan>> = entries
+                    .iter()
+                    .map(|(_, _, signal)| Arc::clone(signal))
+                    .collect();
+
+                // 窗口外紧邻左右锚点：放大到两帧之间（窗口内 0 帧）或稀疏视图边缘时，
+                // 前端仍可把线段/阶梯连续绘制穿出视口，绝不出现缩放后曲线凭空消失。
+                let left_anchors = if first > 0 {
+                    decode_neighbor_anchors(
+                        &file,
+                        message_meta,
+                        &signals,
+                        first - 1,
+                        -1,
+                        raw_min,
+                        format,
+                        &mut local_diag,
+                    )
+                } else {
+                    vec![None; signals.len()]
+                };
+                let right_anchors = if last_exclusive < message_meta.frames {
+                    decode_neighbor_anchors(
+                        &file,
+                        message_meta,
+                        &signals,
+                        last_exclusive,
+                        1,
+                        raw_min,
+                        format,
+                        &mut local_diag,
+                    )
+                } else {
+                    vec![None; signals.len()]
+                };
+
+                if last_exclusive <= first {
+                    if left_anchors.iter().all(Option::is_none)
+                        && right_anchors.iter().all(Option::is_none)
+                    {
+                        return (local_pending, local_diag);
+                    }
+                    for (index, (key, _, _)) in entries.iter().enumerate() {
+                        local_pending.push(PendingSeries {
+                            key: key.clone(),
+                            values: vec![None; n_out],
+                            left: left_anchors.get(index).copied().flatten(),
+                            right: right_anchors.get(index).copied().flatten(),
+                        });
+                    }
+                    return (local_pending, local_diag);
                 }
-            };
-            let first = boundaries.first().copied().unwrap_or(0);
-            let last_exclusive = boundaries.last().copied().unwrap_or(0);
-            let signals: Vec<Arc<SignalPlan>> = entries
-                .iter()
-                .map(|(_, _, signal)| Arc::clone(signal))
-                .collect();
-
-            // 窗口外紧邻左右锚点：放大到两帧之间（窗口内 0 帧）或稀疏视图边缘时，
-            // 前端仍可把线段/阶梯连续绘制穿出视口，绝不出现缩放后曲线凭空消失。
-            let left_anchors = if first > 0 {
-                decode_neighbor_anchors(
-                    &file,
-                    message_meta,
-                    &signals,
-                    first - 1,
-                    -1,
-                    raw_min,
-                    format,
-                    &mut diag,
-                )
-            } else {
-                vec![None; signals.len()]
-            };
-            let right_anchors = if last_exclusive < message_meta.frames {
-                decode_neighbor_anchors(
-                    &file,
-                    message_meta,
-                    &signals,
-                    last_exclusive,
-                    1,
-                    raw_min,
-                    format,
-                    &mut diag,
-                )
-            } else {
-                vec![None; signals.len()]
-            };
-
-            if last_exclusive <= first {
-                if left_anchors.iter().all(Option::is_none)
-                    && right_anchors.iter().all(Option::is_none)
-                {
-                    continue;
+                let i0 = first;
+                let i1 = last_exclusive - 1;
+                let (level_index, _, _, _) =
+                    choose_level(&entries[0].1.pyramid, i0, i1, width_px);
+                // P0 修复：每个信号传入**各自**的包络金字塔切片，绝不用第 0 个信号覆盖同报文其余信号。
+                let signal_levels: Vec<&[Level]> = entries
+                    .iter()
+                    .map(|(_, entry, _)| {
+                        let cap = level_index.min(entry.pyramid.levels.len().saturating_sub(1));
+                        entry
+                            .pyramid
+                            .levels
+                            .get(..=cap)
+                            .unwrap_or(&entry.pyramid.levels[..])
+                    })
+                    .collect();
+                let mut values: Vec<Vec<Option<BucketAgg>>> =
+                    vec![Vec::with_capacity(n_out); entries.len()];
+                for bucket in 0..n_out {
+                    let start = boundaries.get(bucket).copied().unwrap_or(0);
+                    let next = boundaries.get(bucket + 1).copied().unwrap_or(0);
+                    if next <= start {
+                        for series in &mut values {
+                            series.push(None);
+                        }
+                        continue;
+                    }
+                    let end = next - 1;
+                    // 同报文的全部信号共享一次边界帧读取与桶对齐，但每个信号各自读取自己的金字塔。
+                    let aggs = exact_range_multi(
+                        &signal_levels,
+                        &file,
+                        message_meta,
+                        &signals,
+                        start,
+                        end,
+                        &mut local_diag,
+                    );
+                    for (index, agg) in aggs.into_iter().enumerate() {
+                        if let Some(series) = values.get_mut(index) {
+                            series.push(if agg.count == 0 { None } else { Some(agg) });
+                        }
+                    }
                 }
                 for (index, (key, _, _)) in entries.iter().enumerate() {
-                    pending.push(PendingSeries {
+                    let values = values
+                        .get_mut(index)
+                        .map(std::mem::take)
+                        .unwrap_or_default();
+                    local_pending.push(PendingSeries {
                         key: key.clone(),
-                        values: vec![None; n_out],
+                        values,
                         left: left_anchors.get(index).copied().flatten(),
                         right: right_anchors.get(index).copied().flatten(),
                     });
                 }
-                continue;
-            }
-            let i0 = first;
-            let i1 = last_exclusive - 1;
-            let (level_index, _, _, _) = choose_level(&entries[0].1.pyramid, i0, i1, width_px);
-            // P0 修复：每个信号传入**各自**的包络金字塔切片，绝不用第 0 个信号覆盖同报文其余信号。
-            let signal_levels: Vec<&[Level]> = entries
-                .iter()
-                .map(|(_, entry, _)| {
-                    let cap = level_index.min(entry.pyramid.levels.len().saturating_sub(1));
-                    entry
-                        .pyramid
-                        .levels
-                        .get(..=cap)
-                        .unwrap_or(&entry.pyramid.levels[..])
-                })
-                .collect();
-            let mut values: Vec<Vec<Option<BucketAgg>>> =
-                vec![Vec::with_capacity(n_out); entries.len()];
-            for bucket in 0..n_out {
-                let start = boundaries.get(bucket).copied().unwrap_or(0);
-                let next = boundaries.get(bucket + 1).copied().unwrap_or(0);
-                if next <= start {
-                    for series in &mut values {
-                        series.push(None);
-                    }
-                    continue;
+                (local_pending, local_diag)
+            };
+
+        let chunk_results: Vec<(Vec<PendingSeries>, ViewDiag)> = if msg_jobs.len() > 1 {
+            msg_jobs.par_iter().map(process_msg).collect()
+        } else {
+            msg_jobs.iter().map(process_msg).collect()
+        };
+        let mut pending: Vec<PendingSeries> = Vec::new();
+        let mut diag = ViewDiag::default();
+        for (mut lp, ld) in chunk_results {
+            pending.append(&mut lp);
+            if ld.errors > 0 {
+                diag.errors = diag.errors.saturating_add(ld.errors);
+                if diag.first.is_none() {
+                    diag.first = ld.first;
                 }
-                let end = next - 1;
-                // 同报文的全部信号共享一次边界帧读取与桶对齐，但每个信号各自读取自己的金字塔。
-                let aggs = exact_range_multi(
-                    &signal_levels,
-                    &file,
-                    message_meta,
-                    &signals,
-                    start,
-                    end,
-                    &mut diag,
-                );
-                for (index, agg) in aggs.into_iter().enumerate() {
-                    if let Some(series) = values.get_mut(index) {
-                        series.push(if agg.count == 0 { None } else { Some(agg) });
-                    }
-                }
-            }
-            for (index, (key, _, _)) in entries.iter().enumerate() {
-                let values = values
-                    .get_mut(index)
-                    .map(std::mem::take)
-                    .unwrap_or_default();
-                pending.push(PendingSeries {
-                    key: key.clone(),
-                    values,
-                    left: left_anchors.get(index).copied().flatten(),
-                    right: right_anchors.get(index).copied().flatten(),
-                });
             }
         }
 
@@ -1017,6 +1043,446 @@ impl SessionInner {
         }
         Ok(out)
     }
+
+    /// 自定义 X-Y 轴取数：基于已落盘帧缓存对 `x_key` 与 `y_keys` 做时间对齐与二维栅格抽稀。
+    #[allow(clippy::too_many_arguments)]
+    fn compute_xy_series(
+        &self,
+        x_key: &str,
+        y_keys: &[String],
+        t0: f64,
+        t1: f64,
+        align_mode: &str,
+        max_points: usize,
+        grid_w: usize,
+        grid_h: usize,
+    ) -> Result<XyData, CoreError> {
+        let (closed, dir, format, meta, time_indices) = {
+            let state = self.lock_state();
+            (
+                state.closed,
+                state.dir.clone(),
+                state.time_format,
+                Arc::clone(&state.meta),
+                state.time_indices.clone(),
+            )
+        };
+        let empty = |truncated: bool| XyData {
+            x_key: x_key.to_string(),
+            x_min: f64::NAN,
+            x_max: f64::NAN,
+            series: Vec::new(),
+            truncated,
+        };
+        if closed || y_keys.is_empty() {
+            return Ok(empty(false));
+        }
+        let Some(&x_idx) = self.catalog_by_key.get(x_key) else {
+            return Ok(empty(false));
+        };
+        let x_cat = &self.catalog[x_idx];
+        let Some(x_meta) = meta.message(x_cat.channel, x_cat.frame_id) else {
+            return Ok(empty(true));
+        };
+        if x_meta.frames == 0 {
+            return Ok(empty(false));
+        }
+
+        let (t0, t1) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+        let raw_min = if meta.t_min.is_finite() {
+            meta.t_min
+        } else {
+            0.0
+        };
+        let raw_t0 = to_raw_seconds(t0, raw_min, format);
+        let raw_t1 = to_raw_seconds(t1, raw_min, format);
+        if !raw_t0.is_finite() || !raw_t1.is_finite() || raw_t1 < raw_t0 {
+            return Ok(empty(true));
+        }
+
+        // 读取 X 信号在 [raw_t0, raw_t1] 范围内的时间序列（前/后各多取 1 帧作 ZOH/线性插值锚点）。
+        let x_coarse = time_indices
+            .get(&(x_cat.channel, x_cat.frame_id))
+            .map(|a| a.as_ref());
+        let x_samples = read_signal_window_samples(
+            &dir,
+            x_meta,
+            &x_cat.signal,
+            raw_t0,
+            raw_t1,
+            true,
+            true,
+            x_coarse,
+        )?;
+        if x_samples.is_empty() {
+            return Ok(empty(false));
+        }
+
+        // 按报文分组 Y 信号（同报文只读一遍 .bin），保留调用方顺序。
+        let mut by_msg: BTreeMap<(u32, u32), Vec<(usize, String, Arc<SignalPlan>)>> =
+            BTreeMap::new();
+        let mut any_missing = false;
+        let mut valid_count = 0usize;
+        for (ord, yk) in y_keys.iter().enumerate() {
+            let Some(&y_idx) = self.catalog_by_key.get(yk) else {
+                continue;
+            };
+            let y_cat = &self.catalog[y_idx];
+            if meta.message(y_cat.channel, y_cat.frame_id).is_none() {
+                any_missing = true;
+                continue;
+            }
+            by_msg
+                .entry((y_cat.channel, y_cat.frame_id))
+                .or_default()
+                .push((ord, yk.clone(), Arc::clone(&y_cat.signal)));
+            valid_count += 1;
+        }
+        if valid_count == 0 {
+            return Ok(empty(any_missing));
+        }
+
+        let linear = align_mode.eq_ignore_ascii_case("linear");
+        let cap_points = max_points.clamp(64, 100_000);
+        let gw = grid_w.clamp(32, 4096);
+        let gh = grid_h.clamp(32, 4096);
+        let jobs: Vec<((u32, u32), Vec<(usize, String, Arc<SignalPlan>)>)> =
+            by_msg.into_iter().collect();
+
+        let process_y_msg = |((ch, fid), entries): &((u32, u32), Vec<(usize, String, Arc<SignalPlan>)>)|
+         -> Result<Vec<(usize, XySeriesItem, f64, f64)>, CoreError> {
+            let Some(y_meta) = meta.message(*ch, *fid) else {
+                return Ok(Vec::new());
+            };
+            if y_meta.frames == 0 {
+                return Ok(Vec::new());
+            }
+            let y_coarse = time_indices.get(&(*ch, *fid)).map(|a| a.as_ref());
+            let sigs: Vec<Arc<SignalPlan>> = entries.iter().map(|(_, _, s)| Arc::clone(s)).collect();
+            let streams = read_multi_signal_window_samples(
+                &dir,
+                y_meta,
+                &sigs,
+                raw_t0,
+                raw_t1,
+                y_coarse,
+            )?;
+            let mut local = Vec::with_capacity(entries.len());
+            for (slot, (ord, key, _)) in entries.iter().enumerate() {
+                let y_samples = &streams[slot];
+                let (item, xmin, xmax) = align_and_decimate_xy(
+                    key,
+                    &x_samples,
+                    y_samples,
+                    linear,
+                    raw_min,
+                    format,
+                    cap_points,
+                    gw,
+                    gh,
+                );
+                local.push((*ord, item, xmin, xmax));
+            }
+            Ok(local)
+        };
+
+        let batches: Vec<Result<Vec<(usize, XySeriesItem, f64, f64)>, CoreError>> =
+            if jobs.len() > 1 {
+                jobs.par_iter().map(process_y_msg).collect()
+            } else {
+                jobs.iter().map(process_y_msg).collect()
+            };
+
+        let mut ordered: Vec<(usize, XySeriesItem)> = Vec::with_capacity(valid_count);
+        let mut global_xmin = f64::INFINITY;
+        let mut global_xmax = f64::NEG_INFINITY;
+        for batch in batches {
+            for (ord, item, xmin, xmax) in batch? {
+                if xmin.is_finite() && xmin < global_xmin {
+                    global_xmin = xmin;
+                }
+                if xmax.is_finite() && xmax > global_xmax {
+                    global_xmax = xmax;
+                }
+                ordered.push((ord, item));
+            }
+        }
+        ordered.sort_by_key(|(ord, _)| *ord);
+        let series: Vec<XySeriesItem> = ordered.into_iter().map(|(_, item)| item).collect();
+        Ok(XyData {
+            x_key: x_key.to_string(),
+            x_min: if global_xmin.is_finite() { global_xmin } else { f64::NAN },
+            x_max: if global_xmax.is_finite() { global_xmax } else { f64::NAN },
+            series,
+            truncated: any_missing,
+        })
+    }
+}
+
+struct XySeriesItem {
+    key: String,
+    x: Vec<f64>,
+    y: Vec<f64>,
+    t: Vec<f64>,
+    raw_count: u64,
+    y_min: f64,
+    y_max: f64,
+}
+
+struct XyData {
+    x_key: String,
+    x_min: f64,
+    x_max: f64,
+    series: Vec<XySeriesItem>,
+    truncated: bool,
+}
+
+const XY_MAX_SCAN_FRAMES: u64 = 500_000;
+const XY_READ_CHUNK: usize = 16_384;
+
+fn window_frame_bounds(
+    file: &File,
+    stride: usize,
+    frames: u64,
+    raw_t0: f64,
+    raw_t1: f64,
+    coarse: Option<&CoarseTimeIndex>,
+) -> Result<(u64, u64), CoreError> {
+    if frames == 0 {
+        return Ok((0, 0));
+    }
+    let (lo0, hi0) = coarse
+        .map(|idx| idx.narrow_lower(raw_t0, 0, frames))
+        .unwrap_or((0, frames));
+    let start = lower_bound_time_in(file, stride, lo0, hi0, raw_t0)?;
+    let (lo1, hi1) = coarse
+        .map(|idx| idx.narrow_upper(raw_t1, start, frames))
+        .unwrap_or((start, frames));
+    let end = upper_bound_time_in(file, stride, lo1, hi1, raw_t1)?;
+    Ok((start, end))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_signal_window_samples(
+    dir: &Path,
+    meta: &CachedMessageMeta,
+    signal: &SignalPlan,
+    raw_t0: f64,
+    raw_t1: f64,
+    include_prev: bool,
+    include_next: bool,
+    coarse: Option<&CoarseTimeIndex>,
+) -> Result<Vec<(f64, f64)>, CoreError> {
+    let path = meta.path(dir);
+    let file = File::open(&path).map_err(|err| {
+        CoreError::blf_parse(format!("打开帧缓存失败：{}（{err}）", meta.file))
+    })?;
+    let stride = meta.stride as usize;
+    let (mut start, mut end) = window_frame_bounds(&file, stride, meta.frames, raw_t0, raw_t1, coarse)?;
+    if include_prev && start > 0 {
+        start -= 1;
+    }
+    if include_next && end < meta.frames {
+        end += 1;
+    }
+    if end <= start {
+        return Ok(Vec::new());
+    }
+    let total = end - start;
+    let step = (total / XY_MAX_SCAN_FRAMES).max(1) as usize;
+    let est = (total as usize / step).saturating_add(2);
+    let mut out = Vec::with_capacity(est.min(XY_MAX_SCAN_FRAMES as usize + 2));
+    let mut pos = start;
+    let mut counter: usize = 0;
+    while pos < end {
+        let take = ((end - pos) as usize).min(XY_READ_CHUNK);
+        let recs = frame_cache::read_records_range_file(&file, meta, pos, take, &path)?;
+        for (i, rec) in recs.iter().enumerate() {
+            let is_edge = (pos == start && i == 0) || (pos + i as u64 + 1 == end);
+            let keep = is_edge || (counter % step == 0);
+            counter = counter.wrapping_add(1);
+            if !keep || !rec.timestamp.is_finite() {
+                continue;
+            }
+            let data_len = rec.data_len.min(rec.dlc as usize);
+            if let Ok(Some(val)) = decode_signal_bytes_opt(signal, rec.dlc, &rec.payload[..data_len]) {
+                if val.is_finite() {
+                    out.push((rec.timestamp, val));
+                }
+            }
+        }
+        pos += take as u64;
+    }
+    Ok(out)
+}
+
+fn read_multi_signal_window_samples(
+    dir: &Path,
+    meta: &CachedMessageMeta,
+    signals: &[Arc<SignalPlan>],
+    raw_t0: f64,
+    raw_t1: f64,
+    coarse: Option<&CoarseTimeIndex>,
+) -> Result<Vec<Vec<(f64, f64)>>, CoreError> {
+    let path = meta.path(dir);
+    let file = File::open(&path).map_err(|err| {
+        CoreError::blf_parse(format!("打开帧缓存失败：{}（{err}）", meta.file))
+    })?;
+    let stride = meta.stride as usize;
+    let (start, end) = window_frame_bounds(&file, stride, meta.frames, raw_t0, raw_t1, coarse)?;
+    if end <= start {
+        return Ok(vec![Vec::new(); signals.len()]);
+    }
+    let total = end - start;
+    let step = (total / XY_MAX_SCAN_FRAMES).max(1) as usize;
+    let est = ((total as usize / step).saturating_add(2)).min(XY_MAX_SCAN_FRAMES as usize + 2);
+    let mut streams: Vec<Vec<(f64, f64)>> = (0..signals.len())
+        .map(|_| Vec::with_capacity(est))
+        .collect();
+    let mut pos = start;
+    let mut counter: usize = 0;
+    while pos < end {
+        let take = ((end - pos) as usize).min(XY_READ_CHUNK);
+        let recs = frame_cache::read_records_range_file(&file, meta, pos, take, &path)?;
+        for (i, rec) in recs.iter().enumerate() {
+            let is_edge = (pos == start && i == 0) || (pos + i as u64 + 1 == end);
+            let keep = is_edge || (counter % step == 0);
+            counter = counter.wrapping_add(1);
+            if !keep || !rec.timestamp.is_finite() {
+                continue;
+            }
+            let data_len = rec.data_len.min(rec.dlc as usize);
+            let payload = &rec.payload[..data_len];
+            for (s_idx, sig) in signals.iter().enumerate() {
+                if let Ok(Some(val)) = decode_signal_bytes_opt(sig, rec.dlc, payload) {
+                    if val.is_finite() {
+                        streams[s_idx].push((rec.timestamp, val));
+                    }
+                }
+            }
+        }
+        pos += take as u64;
+    }
+    Ok(streams)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn align_and_decimate_xy(
+    key: &str,
+    x_samples: &[(f64, f64)],
+    y_samples: &[(f64, f64)],
+    linear: bool,
+    raw_min: f64,
+    format: TimeFormat,
+    max_points: usize,
+    grid_w: usize,
+    grid_h: usize,
+) -> (XySeriesItem, f64, f64) {
+    let mut pairs: Vec<(f64, f64, f64)> = Vec::with_capacity(y_samples.len());
+    let mut xi: usize = 0;
+    let xn = x_samples.len();
+    let mut xmin = f64::INFINITY;
+    let mut xmax = f64::NEG_INFINITY;
+    let mut ymin = f64::INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+
+    for &(ty, yv) in y_samples {
+        if xn == 0 || ty < x_samples[0].0 {
+            continue;
+        }
+        while xi + 1 < xn && x_samples[xi + 1].0 <= ty {
+            xi += 1;
+        }
+        let xv = if linear && xi + 1 < xn {
+            let (tx0, x0) = x_samples[xi];
+            let (tx1, x1) = x_samples[xi + 1];
+            let dt = tx1 - tx0;
+            if dt > 0.0 && ty >= tx0 && ty <= tx1 {
+                x0 + (x1 - x0) * ((ty - tx0) / dt)
+            } else {
+                x0
+            }
+        } else {
+            x_samples[xi].1
+        };
+        if !xv.is_finite() || !yv.is_finite() {
+            continue;
+        }
+        if xv < xmin {
+            xmin = xv;
+        }
+        if xv > xmax {
+            xmax = xv;
+        }
+        if yv < ymin {
+            ymin = yv;
+        }
+        if yv > ymax {
+            ymax = yv;
+        }
+        let disp_t = from_raw_seconds(ty, raw_min, format);
+        pairs.push((xv, yv, disp_t));
+    }
+
+    let raw_count = pairs.len() as u64;
+    if pairs.len() > max_points {
+        let x_span = (xmax - xmin).abs();
+        let y_span = (ymax - ymin).abs();
+        let mut seen: HashSet<u64> = HashSet::with_capacity(max_points.min(pairs.len()));
+        let mut deduped: Vec<(f64, f64, f64)> = Vec::with_capacity(max_points);
+        let last_idx = pairs.len() - 1;
+        for (idx, &(xv, yv, tv)) in pairs.iter().enumerate() {
+            let gx = if x_span > 1e-18 {
+                (((xv - xmin) / x_span) * (grid_w as f64)).clamp(0.0, grid_w as f64) as u64
+            } else {
+                0
+            };
+            let gy = if y_span > 1e-18 {
+                (((yv - ymin) / y_span) * (grid_h as f64)).clamp(0.0, grid_h as f64) as u64
+            } else {
+                0
+            };
+            let cell = (gx << 32) | gy;
+            if idx == 0 || idx == last_idx || seen.insert(cell) {
+                deduped.push((xv, yv, tv));
+            }
+        }
+        if deduped.len() > max_points {
+            let n = deduped.len();
+            let mut sub = Vec::with_capacity(max_points);
+            let denom = (max_points.saturating_sub(1)).max(1) as f64;
+            for i in 0..max_points {
+                let pick = ((i as f64) * ((n - 1) as f64) / denom).round() as usize;
+                sub.push(deduped[pick.min(n - 1)]);
+            }
+            pairs = sub;
+        } else {
+            pairs = deduped;
+        }
+    }
+
+    let mut out_x = Vec::with_capacity(pairs.len());
+    let mut out_y = Vec::with_capacity(pairs.len());
+    let mut out_t = Vec::with_capacity(pairs.len());
+    for (xv, yv, tv) in pairs {
+        out_x.push(xv);
+        out_y.push(yv);
+        out_t.push(tv);
+    }
+
+    (
+        XySeriesItem {
+            key: key.to_string(),
+            x: out_x,
+            y: out_y,
+            t: out_t,
+            raw_count,
+            y_min: if ymin.is_finite() { ymin } else { f64::NAN },
+            y_max: if ymax.is_finite() { ymax } else { f64::NAN },
+        },
+        if xmin.is_finite() { xmin } else { f64::NAN },
+        if xmax.is_finite() { xmax } else { f64::NAN },
+    )
 }
 
 /// `compute_view` 的锁内快照：全部是 `Arc` / 克隆句柄，不包含任何文件 I/O。
@@ -1254,6 +1720,8 @@ pub fn open_session_cancellable(
         messages,
         lease: Mutex::new(lease),
         last_touch_millis: AtomicU64::new(now_millis()),
+        prefetch_bytes_done: AtomicU64::new(0),
+        prefetch_bytes_total: AtomicU64::new(0),
     });
 
     // 部分命中：open 已立即返回；缺失段转后台预取（不阻塞调用方）。
@@ -1360,6 +1828,69 @@ impl PlotSession {
         Ok(out)
     }
 
+    /// 轻量版 `info()`：仅序列化指定 `keys`（或为空时序列化当前 `active` 信号），
+    /// 避免在 2 万信号 DBC 上持 GIL 全量构造 PyDict 导致 UI 卡顿。
+    pub fn info_for_keys<'py>(
+        &self,
+        py: Python<'py>,
+        items: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let keys = extract_keys(items)?;
+        let inner = Arc::clone(&self.inner);
+        let (snapshot, target_keys) = py.detach(move || {
+            let snap = inner.info_snapshot();
+            let chosen: Vec<String> = if keys.is_empty() {
+                let state = inner.lock_state();
+                state.active.iter().cloned().collect()
+            } else {
+                keys
+            };
+            (snap, chosen)
+        });
+        let out = PyDict::new(py);
+        let time_info = &snapshot.time_info;
+        out.set_item("t_min", time_info.t_min)?;
+        out.set_item("t_max", time_info.t_max)?;
+        out.set_item("t_min_str", time_info.t_min_str.as_deref())?;
+        out.set_item("t_max_str", time_info.t_max_str.as_deref())?;
+        out.set_item("t_axis", axis_to_pylist(py, &time_info.t_axis)?)?;
+        out.set_item("files", snapshot.files)?;
+        out.set_item("cache_bytes", snapshot.cache_bytes)?;
+        out.set_item("cache_hit", snapshot.cache_hit)?;
+        out.set_item("evicted_bytes", snapshot.evicted_bytes)?;
+
+        let signals = PyList::empty(py);
+        let mut seen = HashSet::with_capacity(target_keys.len());
+        for key in &target_keys {
+            if !seen.insert(key.as_str()) {
+                continue;
+            }
+            let Some(&idx) = self.inner.catalog_by_key.get(key.as_str()) else {
+                continue;
+            };
+            let signal = &self.inner.catalog[idx];
+            let item = PyDict::new(py);
+            item.set_item("channel", signal.channel)?;
+            item.set_item("message", &signal.message)?;
+            item.set_item("signal", &signal.signal.name)?;
+            item.set_item("unit", signal.unit.as_deref())?;
+            item.set_item(
+                "cached",
+                snapshot
+                    .message_set
+                    .contains(&(signal.channel, signal.frame_id)),
+            )?;
+            item.set_item("key", &signal.key)?;
+            signals.append(item)?;
+        }
+        out.set_item("signals", signals)?;
+        out.set_item("warnings", snapshot.warnings)?;
+        out.set_item("pyramid_bytes", snapshot.pyramid_bytes)?;
+        out.set_item("pyramid_budget_bytes", snapshot.pyramid_budget_bytes)?;
+        out.set_item("prefetch_busy", snapshot.prefetch_busy)?;
+        Ok(out)
+    }
+
     /// 轻量时间边界查询（O(1)，不序列化全量 DBC 信号目录，用于切换时间口径探测）。
     pub fn time_bounds<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let inner = Arc::clone(&self.inner);
@@ -1440,13 +1971,15 @@ impl PlotSession {
 
     pub fn prefetch_status<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let inner = Arc::clone(&self.inner);
-        let (busy, done, total, message) = py.detach(move || {
+        let (busy, done, total, message, bytes_done, bytes_total) = py.detach(move || {
             let state = inner.lock_state();
             (
                 state.prefetch.busy,
                 state.prefetch.done,
                 state.prefetch.total,
                 state.prefetch.message.clone(),
+                inner.prefetch_bytes_done.load(Ordering::Relaxed),
+                inner.prefetch_bytes_total.load(Ordering::Relaxed),
             )
         });
         let out = PyDict::new(py);
@@ -1454,6 +1987,62 @@ impl PlotSession {
         out.set_item("done", done)?;
         out.set_item("total", total)?;
         out.set_item("message", message)?;
+        out.set_item("bytes_done", bytes_done)?;
+        out.set_item("bytes_total", bytes_total)?;
+        Ok(out)
+    }
+
+    /// 自定义 X-Y 轴绘图取数：基于已落盘帧缓存对 `x_key` 与 `y_keys` 做时间对齐与二维栅格抽稀。
+    #[pyo3(signature = (x_key, y_keys, t0, t1, align_mode="zoh", max_points=8000, grid_w=1200, grid_h=800))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn xy_series<'py>(
+        &self,
+        py: Python<'py>,
+        x_key: &str,
+        y_keys: &Bound<'py, PyAny>,
+        t0: f64,
+        t1: f64,
+        align_mode: &str,
+        max_points: usize,
+        grid_w: usize,
+        grid_h: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let y_list = extract_keys(y_keys)?;
+        let x_owned = x_key.to_string();
+        let align_owned = align_mode.to_string();
+        let inner = Arc::clone(&self.inner);
+        let data = py.detach(move || {
+            catch_session_panic("xy_series", || {
+                inner.compute_xy_series(
+                    &x_owned,
+                    &y_list,
+                    t0,
+                    t1,
+                    &align_owned,
+                    max_points,
+                    grid_w,
+                    grid_h,
+                )
+            })
+        })?;
+        let out = PyDict::new(py);
+        out.set_item("x_key", &data.x_key)?;
+        out.set_item("x_min", data.x_min)?;
+        out.set_item("x_max", data.x_max)?;
+        out.set_item("truncated", data.truncated)?;
+        let series = PyList::empty(py);
+        for item in &data.series {
+            let dict = PyDict::new(py);
+            dict.set_item("key", &item.key)?;
+            dict.set_item("x", PyList::new(py, item.x.iter().copied())?)?;
+            dict.set_item("y", PyList::new(py, item.y.iter().copied())?)?;
+            dict.set_item("t", PyList::new(py, item.t.iter().copied())?)?;
+            dict.set_item("raw_count", item.raw_count)?;
+            dict.set_item("y_min", item.y_min)?;
+            dict.set_item("y_max", item.y_max)?;
+            series.append(dict)?;
+        }
+        out.set_item("series", series)?;
         Ok(out)
     }
 
@@ -2429,10 +3018,32 @@ fn prefetch_worker_loop(inner: &Arc<SessionInner>) {
             let mut state = progress_inner.lock_state();
             state.prefetch.message = payload.message;
         };
+        let total_blf_bytes: u64 = inner
+            .blf_paths
+            .iter()
+            .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            .sum();
+        inner.prefetch_bytes_done.store(0, Ordering::Relaxed);
+        inner
+            .prefetch_bytes_total
+            .store(total_blf_bytes, Ordering::Relaxed);
+        let bytes_inner = Arc::clone(inner);
+        let on_bytes = move |delta: u64| {
+            bytes_inner
+                .prefetch_bytes_done
+                .fetch_add(delta, Ordering::Relaxed);
+        };
         // 每个块（≈ 50 ms）检查一次 closed：`close()` 后预取立即收手。
         let abort_inner = Arc::clone(inner);
         let abort = move || abort_inner.lock_state().closed;
-        let result = frame_cache::prefetch_cache(&options, &inner.key, &refs, &progress, &abort);
+        let result = frame_cache::prefetch_cache_with_bytes(
+            &options,
+            &inner.key,
+            &refs,
+            &progress,
+            &on_bytes,
+            &abort,
+        );
 
         match result {
             Ok((meta, evicted)) => {
@@ -2477,14 +3088,36 @@ fn prefetch_worker_loop(inner: &Arc<SessionInner>) {
                     jobs
                 };
 
-                for (message_key, wanted) in jobs {
-                    {
-                        let state = inner.lock_state();
-                        if state.closed {
-                            return;
-                        }
-                    }
-                    match inner.build_for_message(message_key, &wanted) {
+                let built_batches: Vec<
+                    (
+                        (u32, u32),
+                        Vec<String>,
+                        Result<(Vec<(String, PyramidEntry)>, Option<CoarseTimeIndex>), CoreError>,
+                    ),
+                > = if jobs.len() > 1 {
+                    jobs.into_par_iter()
+                        .map(|(message_key, wanted)| {
+                            if inner.lock_state().closed {
+                                return (message_key, wanted, Ok((Vec::new(), None)));
+                            }
+                            let res = inner.build_for_message(message_key, &wanted);
+                            (message_key, wanted, res)
+                        })
+                        .collect()
+                } else {
+                    jobs.into_iter()
+                        .map(|(message_key, wanted)| {
+                            if inner.lock_state().closed {
+                                return (message_key, wanted, Ok((Vec::new(), None)));
+                            }
+                            let res = inner.build_for_message(message_key, &wanted);
+                            (message_key, wanted, res)
+                        })
+                        .collect()
+                };
+
+                for (message_key, wanted, res) in built_batches {
+                    match res {
                         Ok((built, time_index)) => {
                             let protect: BTreeSet<String> = wanted.into_iter().collect();
                             let mut state = inner.lock_state();
@@ -2509,6 +3142,8 @@ fn prefetch_worker_loop(inner: &Arc<SessionInner>) {
 
                 let mut state = inner.lock_state();
                 state.prefetch.done = state.prefetch.done.saturating_add(batch.len() as u64);
+                let bt = inner.prefetch_bytes_total.load(Ordering::Relaxed);
+                inner.prefetch_bytes_done.store(bt, Ordering::Relaxed);
                 state.prefetch.message = if state.prefetch_queue.is_empty() {
                     "预取完成".to_string()
                 } else {
@@ -3250,6 +3885,8 @@ mod tests {
             messages: BTreeMap::new(),
             lease: Mutex::new(None),
             last_touch_millis: AtomicU64::new(now_millis()),
+            prefetch_bytes_done: AtomicU64::new(0),
+            prefetch_bytes_total: AtomicU64::new(0),
         })
     }
 
@@ -3441,5 +4078,34 @@ mod tests {
         let (rt1, _) = s1.right.expect("窗内 1 帧也必须提供右边界锚点");
         assert!((lt1 - 0.001).abs() < 1e-9, "左锚点应为 0.001，实际 {lt1}");
         assert!((rt1 - 0.003).abs() < 1e-9, "右锚点应为 0.003，实际 {rt1}");
+    }
+
+    /// X-Y 自定义信号轴测试：验证 ZOH / 线性插值对齐与二维栅格抽稀上限。
+    #[test]
+    fn compute_xy_series_aligns_and_decimates() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let meta_x = write_b2_segment(dir.path(), "ch1_id256.bin", 0x100, 1000, 0);
+        let meta_y = write_b2_segment(dir.path(), "ch1_id257.bin", 0x101, 1000, 1);
+        let kx = "ch1/Msg0/Sig".to_string();
+        let ky = "ch1/Msg1/Sig".to_string();
+        let inner = b2_session(dir.path(), vec![meta_x, meta_y], &[kx.clone(), ky.clone()]);
+
+        let zoh = inner
+            .compute_xy_series(&kx, std::slice::from_ref(&ky), 0.0, 1.0, "zoh", 200, 120, 80)
+            .expect("ZOH xy_series 不应失败");
+        assert!(!zoh.truncated);
+        assert_eq!(zoh.series.len(), 1);
+        let s = &zoh.series[0];
+        assert_eq!(s.key, ky);
+        assert_eq!(s.raw_count, 1000);
+        assert!(s.x.len() <= 200 && s.x.len() == s.y.len() && s.x.len() == s.t.len());
+        assert!(zoh.x_min.is_finite() && zoh.x_max >= zoh.x_min);
+        assert!(s.y_min.is_finite() && s.y_max >= s.y_min);
+
+        let lin = inner
+            .compute_xy_series(&kx, std::slice::from_ref(&ky), 0.1, 0.5, "linear", 2000, 400, 300)
+            .expect("linear xy_series 不应失败");
+        assert_eq!(lin.series.len(), 1);
+        assert!(lin.series[0].raw_count > 300 && lin.series[0].raw_count <= 405);
     }
 }
