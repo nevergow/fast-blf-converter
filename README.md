@@ -294,6 +294,16 @@ build_windows_portable.bat
 ## 变更历史
 
 <details open>
+<summary><b>v0.10.0</b> —— 原生支持 ETAS INCA `.dat`（ASAM MDF 3.x）、启动绝对时间计算与 macOS Apple Silicon 双平台自动发布</summary>
+
+> 完整发布说明见 [`docs/releases/v0.10.0.md`](docs/releases/v0.10.0.md)。
+
+- **原生支持 ETAS INCA `.dat` / `.mdf`（ASAM MDF 3.x）**：新增纯 Rust 多核 MDF 3.x 解析引擎，无需 DBC 直接拖入即可预览波形与批量导出（CSV / Parquet / Excel / 离线 HTML）；支持全部数值位宽/字节序、排序与未排序块、Linear / Tabular / Rational 等物理换算公式与多片 `.dat` 按启动时间自动拼接；绝对时间优先按 MDF `HDBLOCK` 启动时间计算（缺省自动回退文件属性时间）。
+- **macOS Apple Silicon 自动编译发布**：`FastBLFConverter.spec` 新增 macOS `.app` 捆绑包配置，GitHub Actions 打标签时并行构建 Windows 绿色版 `.zip` 与 macOS Apple Silicon `.dmg`，均通过冻结态自检后统一发布到 GitHub Release。
+
+</details>
+
+<details>
 <summary><b>v0.9.1</b> —— 坐标轴与视图重构、参考平行线、X-Y 轴信号绘图、Common Axis 共轴分组、导出进度/绝对时间绑定与并行刷新</summary>
 
 > 完整发布说明见 [`docs/releases/v0.9.1.md`](docs/releases/v0.9.1.md)。

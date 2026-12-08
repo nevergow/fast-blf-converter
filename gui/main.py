@@ -165,6 +165,16 @@ SIG_ROLE = Qt.ItemDataRole.UserRole + 5      # 信号名 str
 DBC_PATH_ROLE = Qt.ItemDataRole.UserRole + 6  # DBC 绝对路径 str
 MSG_FRAMES_ROLE = Qt.ItemDataRole.UserRole + 7  # 报文观测帧数 int
 
+#: 支持的日志文件后缀（Vector BLF + ETAS INCA DAT / ASAM MDF 3.x）。
+LOG_FILE_EXTS = (".blf", ".dat", ".mdf")
+#: INCA / MDF 3.x 在统一信号树中的专属虚拟通道号（与 Rust `mdf3::MDF_VIRTUAL_CHANNEL` 一致）。
+MDF_VIRTUAL_CHANNEL = 100
+
+
+def _is_log_file(path: str) -> bool:
+    return bool(path) and path.lower().endswith(LOG_FILE_EXTS)
+
+
 #: 节点类型（存于 NODE_ROLE）。
 NODE_CHANNEL, NODE_DBC, NODE_MESSAGE, NODE_SIGNAL = "channel", "dbc", "message", "signal"
 
@@ -435,12 +445,12 @@ class BlfFileTree(QTreeWidget):
             ui_icons.pixmap("upload-drop", size=34, color=theme_tokens.current().icon_empty))
         ov_layout.addWidget(self._empty_icon_lbl)
 
-        title_lbl = QLabel("拖入 .blf 日志文件至此", self._empty_overlay)
+        title_lbl = QLabel("拖入 .blf / .dat 日志文件至此", self._empty_overlay)
         title_lbl.setObjectName("emptyDropTitle")
         title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         ov_layout.addWidget(title_lbl)
 
-        sub_lbl = QLabel("或点击下方「+ 添加 BLF 文件或文件夹」\n支持多片按时间自动拼接 · 多核并行解码",
+        sub_lbl = QLabel("或点击下方「+ 添加文件或文件夹」\n支持 Vector BLF 与 INCA .dat (MDF 3.x) · 多片自动拼接",
                          self._empty_overlay)
         sub_lbl.setObjectName("emptyDropSub")
         sub_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -502,7 +512,7 @@ class BlfFileTree(QTreeWidget):
 
     @staticmethod
     def _blf_paths(mime) -> list[str]:
-        """接受 ``.blf`` 文件以及包含 ``.blf`` 的文件夹（递归扫描）。"""
+        """接受 ``.blf`` / ``.dat`` / ``.mdf`` 文件以及包含日志的文件夹（递归扫描）。"""
         found: list[str] = []
         seen: set[str] = set()
         if not mime.hasUrls():
@@ -514,12 +524,12 @@ class BlfFileTree(QTreeWidget):
             if os.path.isdir(local):
                 for root, _dirs, files in os.walk(local):
                     for fname in sorted(files):
-                        if fname.lower().endswith(".blf"):
+                        if _is_log_file(fname):
                             full = os.path.join(root, fname)
                             if full not in seen:
                                 seen.add(full)
                                 found.append(full)
-            elif local.lower().endswith(".blf") and local not in seen:
+            elif _is_log_file(local) and local not in seen:
                 seen.add(local)
                 found.append(local)
         return found
@@ -529,7 +539,7 @@ class BlfFileTree(QTreeWidget):
             return False
         for url in mime.urls():
             local = url.toLocalFile()
-            if local and (local.lower().endswith(".blf") or os.path.isdir(local)):
+            if local and (_is_log_file(local) or os.path.isdir(local)):
                 return True
         return False
 
@@ -569,7 +579,7 @@ class BlfFileTree(QTreeWidget):
         # 仅取顶层本地路径，绝不在 dropEvent 中同步 os.walk 阻塞系统拖拽会话。
         raw_paths = [
             url.toLocalFile() for url in event.mimeData().urls()
-            if url.toLocalFile() and (url.toLocalFile().lower().endswith(".blf") or os.path.isdir(url.toLocalFile()))
+            if url.toLocalFile() and (_is_log_file(url.toLocalFile()) or os.path.isdir(url.toLocalFile()))
         ]
         if raw_paths:
             event.acceptProposedAction()
@@ -833,7 +843,7 @@ class SignalTreeView(QTreeView):
             if low.endswith(".dbc"):
                 has_dbc = True
                 paths.append(local)
-            elif low.endswith(".blf") or os.path.isdir(local):
+            elif _is_log_file(local) or os.path.isdir(local):
                 has_blf = True
                 paths.append(local)
         return has_dbc, has_blf, paths
@@ -1499,7 +1509,7 @@ class _PreviewBlfList(QListWidget):
             return False
         for url in mime.urls():
             local = url.toLocalFile()
-            if local and (local.lower().endswith(".blf") or os.path.isdir(local)):
+            if local and (_is_log_file(local) or os.path.isdir(local)):
                 return True
         return False
 
@@ -1529,7 +1539,7 @@ class _PreviewBlfList(QListWidget):
             return
         raw_paths = [
             url.toLocalFile() for url in event.mimeData().urls()
-            if url.toLocalFile() and (url.toLocalFile().lower().endswith(".blf") or os.path.isdir(url.toLocalFile()))
+            if url.toLocalFile() and (_is_log_file(url.toLocalFile()) or os.path.isdir(url.toLocalFile()))
         ]
         if raw_paths:
             event.acceptProposedAction()
@@ -2033,11 +2043,11 @@ class MainWindow(QMainWindow):
         blf_empty_lay = QVBoxLayout(blf_empty_page)
         blf_empty_lay.setContentsMargins(10, 8, 10, 8)
         blf_empty_lay.setSpacing(4)
-        self.btn_blf_empty_add = QPushButton("+ 添加或拖入 .blf 日志文件", blf_empty_page)
+        self.btn_blf_empty_add = QPushButton("+ 添加或拖入 .blf / .dat 文件", blf_empty_page)
         self.btn_blf_empty_add.setObjectName("dashedAddButton")
         self.btn_blf_empty_add.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_blf_empty_add.setMinimumHeight(40)
-        self.btn_blf_empty_add.setToolTip("点击选择 .blf 文件，或直接拖拽文件/文件夹至此")
+        self.btn_blf_empty_add.setToolTip("点击选择 .blf / INCA .dat / .mdf 文件，或直接拖拽文件/文件夹至此")
         blf_empty_lay.addWidget(self.btn_blf_empty_add, 1)
         self._blf_side_stack.addWidget(blf_empty_page)
 
@@ -3655,13 +3665,17 @@ class MainWindow(QMainWindow):
     def add_blf_dialog(self) -> None:
         start_dir = self._pref_dir("last_blf_dir", "")
         paths, _filter = QFileDialog.getOpenFileNames(
-            self, "批量添加 BLF 文件", start_dir, "Vector BLF 日志 (*.blf);;所有文件 (*)")
+            self,
+            "批量添加日志文件（BLF / INCA DAT）",
+            start_dir,
+            "日志文件 (*.blf *.dat *.mdf);;Vector BLF 日志 (*.blf);;INCA DAT / MDF (*.dat *.mdf);;所有文件 (*)",
+        )
         if paths:
             self._remember_dir("last_blf_dir", paths[0])
             self.add_blf_paths(paths)
 
     def add_blf_paths(self, paths: list[str]) -> int:
-        """把 ``.blf``（或文件夹下的递归 ``.blf``）加入左侧列表，返回新增数量；已存在的自动跳过。"""
+        """把 ``.blf`` / ``.dat`` / ``.mdf``（或文件夹下的递归日志）加入左侧列表，返回新增数量；已存在的自动跳过。"""
         expanded: list[str] = []
         for raw in paths:
             if not raw:
@@ -3669,9 +3683,9 @@ class MainWindow(QMainWindow):
             if os.path.isdir(raw):
                 for root, _dirs, files in os.walk(raw):
                     for fname in sorted(files):
-                        if fname.lower().endswith(".blf"):
+                        if _is_log_file(fname):
                             expanded.append(os.path.join(root, fname))
-            elif raw.lower().endswith(".blf"):
+            elif _is_log_file(raw):
                 expanded.append(raw)
         added = 0
         self.file_tree.setUpdatesEnabled(False)
@@ -4059,6 +4073,20 @@ class MainWindow(QMainWindow):
         if kind not in (NODE_CHANNEL, NODE_DBC):
             return
         channel = int(item.data(CH_ROLE) or 0)
+        if channel == MDF_VIRTUAL_CHANNEL:
+            menu = QMenu(self.signal_view)
+            act_all = menu.addAction(ui_icons.icon("check-all"), "全选全部 INCA / MDF 信号")
+            act_none = menu.addAction(ui_icons.icon("clear"), "取消全选 INCA / MDF 信号")
+            menu.addSeparator()
+            act_prev = menu.addAction(ui_icons.icon("waveform"), "刷新波形预览")
+            chosen = menu.exec(self.signal_view.viewport().mapToGlobal(pos))
+            if chosen is act_all:
+                item.setCheckState(Qt.CheckState.Checked)
+            elif chosen is act_none:
+                item.setCheckState(Qt.CheckState.Unchecked)
+            elif chosen is act_prev:
+                self.start_plot_preview()
+            return
         has_dbc = channel in self.dbc_by_channel or kind == NODE_DBC
         dbc_path = self.dbc_by_channel.get(channel) or str(item.data(DBC_PATH_ROLE) or "")
         locked = self._is_export_or_preview_busy()
@@ -4728,6 +4756,19 @@ class MainWindow(QMainWindow):
         for ch in all_channels:
             blf_ch = self._blf_scan_channels.get(ch) or {}
             dbc_ch = self._dbc_parse_channels.get(ch) or {}
+            if blf_ch.get("source_type") == "mdf" or ch == MDF_VIRTUAL_CHANNEL:
+                msgs = list(blf_ch.get("messages") or [])
+                if msgs:
+                    merged[str(ch)] = {
+                        "dbc": None,
+                        "dbc_error": None,
+                        "dbc_note": blf_ch.get("dbc_note"),
+                        "source_type": "mdf",
+                        "start_time": blf_ch.get("start_time"),
+                        "start_time_source": blf_ch.get("start_time_source"),
+                        "messages": msgs,
+                    }
+                continue
             blf_msgs_by_id: dict[int, dict] = {
                 int(m.get("id", 0)): dict(m)
                 for m in (blf_ch.get("messages") or [])
@@ -5173,7 +5214,7 @@ class MainWindow(QMainWindow):
             keys = {int(k) for k in channels if str(k).isdigit()}
             keys |= {int(k) for k in self.dbc_by_channel}
             keys |= set(self.channel_slots)
-            self.channel_slots |= keys
+            self.channel_slots |= {k for k in keys if k != MDF_VIRTUAL_CHANNEL}
             for channel in sorted(keys):
                 ch_info = channels.get(str(channel))
                 observed = ch_info is not None
@@ -5181,6 +5222,32 @@ class MainWindow(QMainWindow):
                     ch_info = channels.get(channel)
                     observed = ch_info is not None
                 ch_info = ch_info or {}
+                is_mdf = (channel == MDF_VIRTUAL_CHANNEL or ch_info.get("source_type") == "mdf")
+                if is_mdf:
+                    if not (ch_info.get("messages") or []):
+                        continue
+                    start_t = ch_info.get("start_time") or ""
+                    start_src = ch_info.get("start_time_source") or ""
+                    tip_lines = ["INCA / MDF (.dat) 测量数据（无需 DBC）"]
+                    if start_t:
+                        tip_lines.append(f"启动时间：{start_t}")
+                    if start_src:
+                        tip_lines.append(f"时间来源：{start_src}")
+                    title = f"INCA / MDF (.dat)  ·  {start_t[:19]}" if start_t else "INCA / MDF (.dat)"
+                    pal = theme_tokens.current()
+                    ch_item = self._make_node(
+                        title, NODE_CHANNEL, f"INCA MDF DAT Ch{channel}",
+                        "\n".join(tip_lines), tristate=True, channel=channel,
+                    )
+                    ch_font = QFont()
+                    ch_font.setWeight(QFont.Weight.DemiBold)
+                    ch_item.setFont(ch_font)
+                    ch_item.setForeground(QColor(pal.accent))
+                    for msg in ch_info.get("messages") or []:
+                        if isinstance(msg, dict):
+                            ch_item.appendRow(self._build_message_item(channel, msg, snapshot))
+                    self.signal_model.appendRow(ch_item)
+                    continue
                 dbc_error = ch_info.get("dbc_error")
                 dbc_path = ch_info.get("dbc") or self.dbc_by_channel.get(channel)
                 is_missing = channel in self.missing_dbc_channels
@@ -7416,7 +7483,7 @@ class MainWindow(QMainWindow):
         for local in paths:
             if not local:
                 continue
-            if os.path.isdir(local) or local.lower().endswith(".blf"):
+            if os.path.isdir(local) or _is_log_file(local):
                 blf_or_dirs.append(local)
             elif local.lower().endswith(".dbc"):
                 dbc_paths.append(local)
@@ -7454,7 +7521,7 @@ class MainWindow(QMainWindow):
             local = url.toLocalFile()
             if not local:
                 continue
-            if local.lower().endswith(".blf") or os.path.isdir(local):
+            if _is_log_file(local) or os.path.isdir(local):
                 has_blf = True
             elif local.lower().endswith(".dbc"):
                 has_dbc = True
@@ -7481,7 +7548,7 @@ class MainWindow(QMainWindow):
             local = url.toLocalFile()
             if not local:
                 continue
-            if local.lower().endswith(".blf") or os.path.isdir(local):
+            if _is_log_file(local) or os.path.isdir(local):
                 has_blf = True
             elif local.lower().endswith(".dbc"):
                 has_dbc = True

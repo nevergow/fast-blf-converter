@@ -1,4 +1,4 @@
-name: Build Windows Portable
+name: Build & Release (Windows + macOS)
 
 # 只在手动触发或打 tag 时跑（不在每次 push 时跑，避免消耗 Actions 分钟）。
 on:
@@ -176,30 +176,154 @@ jobs:
           path: dist/FastBLFConverter-portable.zip
           retention-days: 30
 
-      - name: 组装发布说明（手写说明 + 产物大小/sha256）
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: pwsh
-        run: |
-          $tag = $env:GITHUB_REF_NAME
-          $zip = Get-Item "dist\FastBLFConverter-portable.zip"
-          $hash = (Get-FileHash $zip.FullName -Algorithm SHA256).Hash.ToLower()
-          $size = [math]::Round($zip.Length / 1MB, 1)
-          $meta = "`n---`n`n**FastBLFConverter-portable.zip** · $size MB · sha256 ``$hash```n"
-          $src = "docs\releases\$tag.md"
-          if (Test-Path $src) {
-            $body = [string](Get-Content $src -Raw) + $meta
-            Write-Host "使用手写发布说明：$src"
-          } else {
-            $body = "# $tag`n`nCI 构建的 Windows 绿色包（PyInstaller onedir，解压即用）。" + $meta
-            Write-Host "未找到 docs/releases/$tag.md，使用通用说明"
-          }
-          if ([string]::IsNullOrWhiteSpace($body)) { throw "发布说明为空，拒绝发版" }
-          Set-Content -Path "release_body.md" -Value $body -Encoding utf8
-          Write-Host "发布说明 $($body.Length) 字符；zip $size MB；sha256 $hash"
+  macos-arm64:
+    runs-on: macos-14
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    timeout-minutes: 60
 
-      - name: 打 tag 时发布 Release
-        if: startsWith(github.ref, 'refs/tags/')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 cargo 构建产物
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/fast_blf_core
+
+      - name: 建 venv 并安装构建期依赖
+        run: |
+          python3 -m venv .venv-mac
+          PY=".venv-mac/bin/python"
+          "$PY" -m pip install --upgrade pip
+          "$PY" -m pip install maturin pyinstaller PySide6
+          "$PY" -c "import sys, PySide6; print('venv python', sys.version.split()[0], '| PySide6', PySide6.__version__)"
+
+      - name: 编译 Rust 扩展（release, abi3, Apple Silicon arm64）
+        env:
+          PYO3_PYTHON: ${{ github.workspace }}/.venv-mac/bin/python
+        run: |
+          PY=".venv-mac/bin/python"
+          "$PY" -m maturin build --release --features extension-module --out dist/wheels
+          ls -lh dist/wheels/*.whl
+
+      - name: 安装扩展并校验未链接 libpython
+        run: |
+          PY=".venv-mac/bin/python"
+          WHL=$(ls -t dist/wheels/*.whl | head -1)
+          "$PY" -m pip install --force-reinstall --no-deps "$WHL"
+          SO=$(find .venv-mac -name 'fast_blf_core*.so' | head -1)
+          if otool -L "$SO" | grep -qi libpython; then
+            echo "错误：$SO 链接了 libpython"
+            otool -L "$SO"
+            exit 1
+          fi
+          "$PY" -c "import fast_blf_core; print('fast_blf_core', fast_blf_core.version())"
+
+      - name: PyInstaller 打包 macOS .app
+        run: |
+          PY=".venv-mac/bin/python"
+          "$PY" -m PyInstaller --noconfirm --clean packaging/FastBLFConverter.spec
+          test -d "dist/FastBLFConverter.app"
+          test -x "dist/FastBLFConverter.app/Contents/MacOS/FastBLFConverter"
+
+      - name: 冻结态离屏自检（macOS .app）
+        run: |
+          export QT_QPA_PLATFORM=offscreen
+          export FAST_BLF_LOG_DIR="/tmp/fblf_mac_ci_logs"
+          export FBLF_CONFIG_DIR="/tmp/fblf_mac_ci_cfg"
+          rm -rf "$FAST_BLF_LOG_DIR" "$FBLF_CONFIG_DIR"
+          APP_BIN="dist/FastBLFConverter.app/Contents/MacOS/FastBLFConverter"
+          "$APP_BIN" --selftest
+          "$APP_BIN" --selftest-config
+          "$APP_BIN" --selftest-plot
+
+      - name: 制作 macOS .dmg 安装镜像（含 Applications 快捷方式）
+        run: |
+          STAGE="dist/dmg_stage"
+          rm -rf "$STAGE" dist/FastBLFConverter-macos-arm64.dmg
+          mkdir -p "$STAGE"
+          cp -R "dist/FastBLFConverter.app" "$STAGE/"
+          cp "使用说明.txt" "$STAGE/"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create \
+            -volname "Fast BLF Converter" \
+            -srcfolder "$STAGE" \
+            -ov -format UDZO \
+            "dist/FastBLFConverter-macos-arm64.dmg"
+          ls -lh "dist/FastBLFConverter-macos-arm64.dmg"
+
+      - name: 上传 macOS artifact（保留 30 天）
+        uses: actions/upload-artifact@v4
+        with:
+          name: FastBLFConverter-macos-arm64
+          path: dist/FastBLFConverter-macos-arm64.dmg
+          retention-days: 30
+
+  publish-release:
+    needs: [windows-portable, macos-arm64]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载双平台构建产物
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: 组装发布说明（手写说明 + 双平台产物大小/sha256）
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          WIN_FILE="release-assets/FastBLFConverter-portable.zip"
+          MAC_FILE="release-assets/FastBLFConverter-macos-arm64.dmg"
+          WIN_SHA=$(sha256sum "$WIN_FILE" | awk '{print $1}')
+          MAC_SHA=$(sha256sum "$MAC_FILE" | awk '{print $1}')
+          WIN_MB=$(awk -v b="$(stat -c%s "$WIN_FILE")" 'BEGIN{printf "%.1f", b/1048576}')
+          MAC_MB=$(awk -v b="$(stat -c%s "$MAC_FILE")" 'BEGIN{printf "%.1f", b/1048576}')
+
+          SRC="docs/releases/${TAG}.md"
+          if [ -f "$SRC" ]; then
+            cat "$SRC" > release_body.md
+            echo "使用手写发布说明：$SRC"
+          else
+            printf '# %s\n\nCI 自动构建的 Windows 绿色便携版与 macOS Apple Silicon 版本。\n' "$TAG" > release_body.md
+          fi
+
+          cat >> release_body.md <<EOF
+
+---
+
+### 构建产物与校验和
+
+| 平台 | 文件 | 大小 | SHA-256 |
+|---|---|---|---|
+| Windows (x64 绿色便携版) | \`FastBLFConverter-portable.zip\` | ${WIN_MB} MB | \`${WIN_SHA}\` |
+| macOS (Apple Silicon M 系列) | \`FastBLFConverter-macos-arm64.dmg\` | ${MAC_MB} MB | \`${MAC_SHA}\` |
+
+> **macOS 首次打开提示**：由于开源构建未做 Apple 商业公证，若拖入「应用程序」后首次打开提示"无法验证开发者 / 已损坏"，在终端执行一次即可：
+> \`\`\`bash
+> xattr -cr /Applications/FastBLFConverter.app
+> \`\`\`
+EOF
+          cat release_body.md
+
+      - name: 打 tag 时发布双平台 Release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/FastBLFConverter-portable.zip
+          files: |
+            release-assets/FastBLFConverter-portable.zip
+            release-assets/FastBLFConverter-macos-arm64.dmg
           body_path: release_body.md

@@ -127,8 +127,11 @@ pub struct FileTiming {
     pub header_epoch: f64,
 }
 
-/// 读 BLF 文件头的墙钟时间（`docs/DEPS.md` §8）。
+/// 读输入文件头的墙钟时间（BLF 走 `SYSTEMTIME`，INCA `.dat`/MDF 3.x 走 `HDBLOCK` 启动时间）。
 pub fn read_file_timing(path: &Path) -> FileTiming {
+    if crate::mdf3::is_mdf3_path(path) {
+        return crate::mdf3::read_mdf3_timing(path);
+    }
     let mut wall = None;
     let mut header_epoch = 0.0;
 
@@ -596,6 +599,13 @@ impl DecodePlan {
 
     pub fn messages(&self) -> impl Iterator<Item = &MessagePlan> {
         self.map.values()
+    }
+
+    /// 合并外部生成的通道/组解码计划（例如 INCA `.dat` MDF 3.x 通道组）。
+    pub fn extend_messages(&mut self, messages: Vec<MessagePlan>) {
+        for msg in messages {
+            self.map.insert((msg.channel, msg.frame_id), msg);
+        }
     }
 }
 
@@ -1083,9 +1093,13 @@ pub fn sanitize_identifier(raw: &str) -> String {
     out
 }
 
-/// 子表名：`Ch{channel}_{sanitized_message}`。
+/// 子表名：CAN 通道用 `Ch{channel}_{sanitized_message}`，INCA/MDF 通道用 `INCA_{sanitized_message}`。
 pub fn table_name(channel: u32, message: &str) -> String {
-    format!("Ch{}_{}", channel, sanitize_identifier(message))
+    if channel == crate::mdf3::MDF_VIRTUAL_CHANNEL {
+        format!("INCA_{}", sanitize_identifier(message))
+    } else {
+        format!("Ch{}_{}", channel, sanitize_identifier(message))
+    }
 }
 
 static RUN_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -1298,6 +1312,164 @@ impl ShardSink {
         );
         Ok(())
     }
+
+    /// 支持可空 `Vec<Option<f64>>` 列的公开 flush（供 INCA `.dat` / MDF 3.x 流式解码写分片）。
+    pub fn flush_nullable_table(
+        &self,
+        key: &TableKey,
+        file: &Path,
+        signal_names: &[String],
+        timestamps: &mut Vec<f64>,
+        columns: &mut [Vec<Option<f64>>],
+    ) -> Result<(), CoreError> {
+        if timestamps.is_empty() {
+            return Ok(());
+        }
+        let rows = timestamps.len() as u64;
+        let (t_min, t_max) = slice_min_max(timestamps);
+        let (path, name) = self.reserve(key);
+
+        let ts = std::mem::take(timestamps);
+        let mut cols: Vec<Column> = Vec::with_capacity(1 + signal_names.len());
+        cols.push(Column::from(Series::from_vec("timestamp".into(), ts)));
+        for (idx, col_name) in signal_names.iter().enumerate() {
+            let values = std::mem::take(&mut columns[idx]);
+            cols.push(Column::from(Series::new(col_name.as_str().into(), values)));
+        }
+        let mut df = DataFrame::new_infer_height(cols).map_err(|err| {
+            CoreError::export_failed(format!("组装分片 DataFrame 失败（{name}）：{err}"))
+        })?;
+        if let Err(err) = write_parquet(&mut df, &path) {
+            let _ = std::fs::remove_file(&path);
+            return Err(err);
+        }
+        self.commit(
+            key.clone(),
+            file.to_path_buf(),
+            name,
+            signal_names.to_vec(),
+            path,
+            rows,
+            t_min,
+            t_max,
+        );
+        timestamps.clear();
+        for c in columns {
+            c.clear();
+        }
+        Ok(())
+    }
+}
+
+/// 将单个 INCA `.dat`（MDF 3.x）文件按 `DecodePlan` 中属于 `MDF_VIRTUAL_CHANNEL` 的组流式解码落分片。
+pub fn process_mdf3_file_cancellable<F>(
+    path: &Path,
+    plan: &DecodePlan,
+    sink: &ShardSink,
+    mem_budget_bytes: usize,
+    cancel: &AtomicBool,
+    on_progress: &F,
+) -> Result<FileStat, CoreError>
+where
+    F: Fn(Progress),
+{
+    let mdf = crate::mdf3::Mdf3File::open(path)?;
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string_lossy().to_string());
+    let mut total_rows = 0u64;
+
+    // 找出本文件中匹配 plan 的 MDF 通道组
+    let mdf_plans: Vec<&MessagePlan> = plan
+        .messages()
+        .filter(|m| m.channel == crate::mdf3::MDF_VIRTUAL_CHANNEL && !m.signals.is_empty())
+        .collect();
+
+    on_progress(Progress {
+        phase: 1,
+        stage: "decode".to_string(),
+        done: 0,
+        total: 1,
+        file: Some(file_name.clone()),
+        frames_done: 0,
+        message: format!("解码 {file_name}"),
+    });
+
+    for msg_plan in mdf_plans {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CoreError::cancelled("已取消：用户在解码阶段取消了任务"));
+        }
+        let Some(group) = mdf.groups.iter().find(|g| g.group_name == msg_plan.name) else {
+            continue;
+        };
+        let mut sig_names: Vec<String> = Vec::with_capacity(msg_plan.signals.len());
+        let mut sig_indices: Vec<usize> = Vec::with_capacity(msg_plan.signals.len());
+        for sp in &msg_plan.signals {
+            if let Some(idx) = group.channels.iter().position(|c| c.name == sp.name) {
+                sig_names.push(sp.name.clone());
+                sig_indices.push(idx);
+            }
+        }
+        if sig_indices.is_empty() {
+            continue;
+        }
+        let key = TableKey {
+            channel: msg_plan.channel,
+            frame_id: msg_plan.frame_id,
+            message: msg_plan.name.clone(),
+        };
+        let bytes_per_row = (1 + sig_names.len()) * 16;
+        let flush_rows = (mem_budget_bytes / bytes_per_row.max(16)).clamp(4096, 131_072);
+        let mut ts_buf: Vec<f64> = Vec::with_capacity(flush_rows.min(16384));
+        let mut col_bufs: Vec<Vec<Option<f64>>> = (0..sig_names.len())
+            .map(|_| Vec::with_capacity(flush_rows.min(16384)))
+            .collect();
+
+        mdf.stream_group_signals(group, &sig_indices, cancel, &|_| {}, |times, cols| {
+            for &t in times {
+                sink.observe_timestamp(t);
+            }
+            ts_buf.extend_from_slice(times);
+            for (ci, col) in cols.iter().enumerate() {
+                col_bufs[ci].extend_from_slice(col);
+            }
+            total_rows += times.len() as u64;
+            if ts_buf.len() >= flush_rows {
+                sink.flush_nullable_table(&key, path, &sig_names, &mut ts_buf, &mut col_bufs)?;
+                on_progress(Progress {
+                    phase: 1,
+                    stage: "decode".to_string(),
+                    done: 0,
+                    total: 1,
+                    file: Some(file_name.clone()),
+                    frames_done: total_rows,
+                    message: format!("解码 {file_name}"),
+                });
+            }
+            Ok(())
+        })?;
+        if !ts_buf.is_empty() {
+            sink.flush_nullable_table(&key, path, &sig_names, &mut ts_buf, &mut col_bufs)?;
+        }
+    }
+
+    on_progress(Progress {
+        phase: 1,
+        stage: "decode".to_string(),
+        done: 1,
+        total: 1,
+        file: Some(file_name.clone()),
+        frames_done: total_rows,
+        message: format!("完成 {file_name}"),
+    });
+
+    Ok(FileStat {
+        path: path.to_string_lossy().to_string(),
+        rows: total_rows,
+        error: None,
+        decode_errors: 0,
+    })
 }
 
 fn slice_min_max(ts: &[f64]) -> (Option<f64>, Option<f64>) {

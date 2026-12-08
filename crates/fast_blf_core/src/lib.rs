@@ -24,6 +24,7 @@ mod error;
 mod exporter;
 mod fast_blf;
 pub mod frame_cache;
+pub mod mdf3;
 pub mod plot_session;
 mod series;
 
@@ -485,16 +486,17 @@ pub fn scan<'py>(
     ));
     let cancel_flag = throttle.cancel_flag();
     let parallel_containers = paths.len() < rayon::current_num_threads().max(2);
-    // DBC 解析与 BLF 扫描全程 detach，绝不持有 GIL 阻塞 Qt 主线程或并行 DBC 解析线程。
-    let (plan, dbc_errors, dbc_notes, scans): (
+    // DBC 解析与 BLF / INCA .dat 扫描全程 detach，绝不持有 GIL 阻塞 Qt 主线程或并行 DBC 解析线程。
+    let (plan, dbc_errors, dbc_notes, scans, mdf_files): (
         DecodePlan,
         BTreeMap<u32, CoreError>,
         BTreeMap<u32, Vec<String>>,
         Vec<FileScan>,
+        Vec<mdf3::Mdf3File>,
     ) = py.detach(|| {
         let (plan, dbc_errors, dbc_notes) =
             DecodePlan::build_lenient(&dbc_map, &Selection::default());
-        let scans: Vec<FileScan> = paths
+        let results: Vec<(FileScan, Option<mdf3::Mdf3File>)> = paths
             .par_iter()
             .map(|path| {
                 let throttle = Arc::clone(&throttle);
@@ -506,7 +508,87 @@ pub fn scan<'py>(
                 let on_bytes = move |delta: u64| {
                     throttle_bytes.add_bytes(delta);
                 };
-                match catch_unwind(AssertUnwindSafe(|| {
+                if mdf3::is_mdf3_path(path) {
+                    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                    let fname = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.to_string_lossy().to_string());
+                    emit(Progress {
+                        phase: 1,
+                        stage: "scan".to_string(),
+                        done: 0,
+                        total: 1,
+                        file: Some(fname.clone()),
+                        frames_done: 0,
+                        message: format!("扫描 DAT/MDF {fname}"),
+                    });
+                    let out = match catch_unwind(AssertUnwindSafe(|| mdf3::Mdf3File::open(path))) {
+                        Ok(Ok(mdf)) => {
+                            let frames: u64 = mdf.groups.iter().map(|g| g.num_records).sum();
+                            on_bytes(size);
+                            emit(Progress {
+                                phase: 1,
+                                stage: "scan".to_string(),
+                                done: 1,
+                                total: 1,
+                                file: Some(fname.clone()),
+                                frames_done: frames,
+                                message: format!("完成 {fname}"),
+                            });
+                            (
+                                FileScan {
+                                    path: path.to_string_lossy().to_string(),
+                                    size,
+                                    ok: true,
+                                    error: None,
+                                    ..Default::default()
+                                },
+                                Some(mdf),
+                            )
+                        }
+                        Ok(Err(err)) => {
+                            on_bytes(size);
+                            emit(Progress {
+                                phase: 1,
+                                stage: "scan".to_string(),
+                                done: 1,
+                                total: 1,
+                                file: Some(fname),
+                                frames_done: 0,
+                                message: format!("扫描失败：{}", err.message),
+                            });
+                            (
+                                FileScan {
+                                    path: path.to_string_lossy().to_string(),
+                                    size,
+                                    ok: false,
+                                    error: Some(err.to_string()),
+                                    ..Default::default()
+                                },
+                                None,
+                            )
+                        }
+                        Err(payload) => (
+                            FileScan {
+                                path: path.to_string_lossy().to_string(),
+                                size,
+                                ok: false,
+                                error: Some(
+                                    CoreError::export_internal(format!(
+                                        "扫描 DAT/MDF 阶段内部异常：{}",
+                                        panic_payload_text(payload.as_ref())
+                                    ))
+                                    .to_string(),
+                                ),
+                                ..Default::default()
+                            },
+                            None,
+                        ),
+                    };
+                    return out;
+                }
+                let scan_res = match catch_unwind(AssertUnwindSafe(|| {
                     decoder::scan_file_cancellable_with_bytes(
                         path,
                         &plan,
@@ -530,10 +612,19 @@ pub fn scan<'py>(
                         ),
                         ..Default::default()
                     },
-                }
+                };
+                (scan_res, None)
             })
             .collect();
-        (plan, dbc_errors, dbc_notes, scans)
+        let mut scans = Vec::with_capacity(results.len());
+        let mut mdf_files = Vec::new();
+        for (sc, mdf) in results {
+            scans.push(sc);
+            if let Some(m) = mdf {
+                mdf_files.push(m);
+            }
+        }
+        (plan, dbc_errors, dbc_notes, scans, mdf_files)
     });
     if cancel_flag.load(Ordering::Relaxed) {
         return Err(CoreError::cancelled("已取消：用户在扫描阶段取消了任务").into());
@@ -692,6 +783,90 @@ pub fn scan<'py>(
         }
         channel_dict.set_item("messages", messages_list)?;
         channels_dict.set_item(channel.to_string(), channel_dict)?;
+    }
+
+    // ---------------- INCA / MDF 3.x (.dat) 虚拟通道 ----------------
+    if !mdf_files.is_empty() {
+        let mdf_plans = mdf3::build_mdf_message_plans(&mdf_files);
+        let mut group_frames: HashMap<String, u64> = HashMap::new();
+        let mut group_cycles: HashMap<String, Vec<f64>> = HashMap::new();
+        for mdf in &mdf_files {
+            for g in &mdf.groups {
+                *group_frames.entry(g.group_name.clone()).or_insert(0) += g.num_records;
+                if let Some(c) = g.cycle_ms {
+                    group_cycles
+                        .entry(g.group_name.clone())
+                        .or_default()
+                        .push(c);
+                }
+            }
+        }
+        let earliest_mdf = mdf_files
+            .iter()
+            .min_by(|a, b| a.start_epoch.total_cmp(&b.start_epoch));
+        let start_str = earliest_mdf
+            .and_then(|m| m.start_wall.as_ref())
+            .map(|w| {
+                format!(
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+                    w.year, w.month, w.day, w.hour, w.minute, w.second, w.millis
+                )
+            });
+        let start_src = earliest_mdf.map(|m| m.start_source.label_zh().to_string());
+        let mdf_note = match (&start_str, &start_src) {
+            (Some(st), Some(src)) => Some(format!("启动时间：{st}（{src}）")),
+            _ => None,
+        };
+
+        let ch_dict = PyDict::new(py);
+        ch_dict.set_item("dbc", py.None())?;
+        ch_dict.set_item("dbc_error", py.None())?;
+        ch_dict.set_item("dbc_note", mdf_note.as_deref())?;
+        ch_dict.set_item("source_type", "mdf")?;
+        ch_dict.set_item("start_time", start_str.as_deref())?;
+        ch_dict.set_item("start_time_source", start_src.as_deref())?;
+
+        let messages_list = PyList::empty(py);
+        for plan_msg in &mdf_plans {
+            let msg_dict = PyDict::new(py);
+            msg_dict.set_item("id", plan_msg.frame_id)?;
+            msg_dict.set_item("id_hex", "MDF")?;
+            msg_dict.set_item("is_extended", false)?;
+            msg_dict.set_item("name", &plan_msg.name)?;
+            let cyc = group_cycles.get(&plan_msg.name).and_then(median_of);
+            match cyc {
+                Some(v) => msg_dict.set_item("cycle_ms", v)?,
+                None => msg_dict.set_item("cycle_ms", py.None())?,
+            }
+            let fc = group_frames.get(&plan_msg.name).copied().unwrap_or(0);
+            msg_dict.set_item("frame_count", fc)?;
+            msg_dict.set_item("is_fd", false)?;
+
+            let signals_list = PyList::empty(py);
+            for signal in &plan_msg.signals {
+                let signal_dict = PyDict::new(py);
+                signal_dict.set_item("name", &signal.name)?;
+                signal_dict.set_item("unit", &signal.unit)?;
+                signal_dict.set_item("bit_len", signal.bit_len)?;
+                signal_dict.set_item("is_signed", signal.is_signed)?;
+                signal_dict.set_item(
+                    "byte_order",
+                    match signal.order {
+                        ByteOrder::Intel => "intel",
+                        ByteOrder::Motorola => "motorola",
+                    },
+                )?;
+                signal_dict.set_item("factor", signal.factor)?;
+                signal_dict.set_item("offset", signal.offset)?;
+                set_optional_number(py, &signal_dict, "min", signal.min)?;
+                set_optional_number(py, &signal_dict, "max", signal.max)?;
+                signals_list.append(signal_dict)?;
+            }
+            msg_dict.set_item("signals", signals_list)?;
+            messages_list.append(msg_dict)?;
+        }
+        ch_dict.set_item("messages", messages_list)?;
+        channels_dict.set_item(mdf3::MDF_VIRTUAL_CHANNEL.to_string(), ch_dict)?;
     }
     out.set_item("channels", channels_dict)?;
 
@@ -1050,14 +1225,47 @@ pub fn convert<'py>(
         None
     };
 
-    // §5.9：单通道 DBC 失败不得拖垮整体。在 detach 中解析 DBC，避免阻塞 GIL。
-    let (plan, dbc_errors, dbc_notes) =
-        py.detach(|| DecodePlan::build_lenient(&dbc_map, &selection));
+    // §5.9：单通道 DBC 失败不得拖垮整体。在 detach 中解析 DBC 与 INCA .dat 元数据，避免阻塞 GIL。
+    let paths: Vec<PathBuf> = blf_paths.iter().map(PathBuf::from).collect();
+    let (mut plan, dbc_errors, dbc_notes, mdf_open_warnings) = py.detach(|| {
+        let (plan, dbc_errors, dbc_notes) = DecodePlan::build_lenient(&dbc_map, &selection);
+        let mut mdf_files = Vec::new();
+        let mut mdf_warns = Vec::new();
+        for p in &paths {
+            if mdf3::is_mdf3_path(p) {
+                match mdf3::Mdf3File::open(p) {
+                    Ok(m) => mdf_files.push(m),
+                    Err(err) => mdf_warns.push(format!(
+                        "打开 DAT/MDF 文件失败（{}）：{}",
+                        p.display(),
+                        err.message
+                    )),
+                }
+            }
+        }
+        (plan, dbc_errors, dbc_notes, mdf_warns)
+    });
+    if paths.iter().any(|p| mdf3::is_mdf3_path(p)) {
+        let mdf_plans = py.detach(|| {
+            let mut mdf_files = Vec::new();
+            for p in &paths {
+                if mdf3::is_mdf3_path(p) {
+                    if let Ok(m) = mdf3::Mdf3File::open(p) {
+                        mdf_files.push(m);
+                    }
+                }
+            }
+            let mut tmp = DecodePlan::build_lenient(&BTreeMap::new(), &Selection::default()).0;
+            tmp.extend_messages(mdf3::build_mdf_message_plans(&mdf_files));
+            tmp.filter(&selection).messages().cloned().collect::<Vec<_>>()
+        });
+        plan.extend_messages(mdf_plans);
+    }
     let dbc_error_reasons: BTreeMap<u32, String> = dbc_errors
         .iter()
         .map(|(&channel, err)| (channel, err.message.clone()))
         .collect();
-    let dbc_warnings: Vec<String> = dbc_errors
+    let mut dbc_warnings: Vec<String> = dbc_errors
         .iter()
         .map(|(&channel, err)| {
             format!(
@@ -1066,6 +1274,7 @@ pub fn convert<'py>(
             )
         })
         .collect();
+    dbc_warnings.extend(mdf_open_warnings);
 
     // Step 9：DBC 预规范化 notes（去 BOM / GB18030 解码 / 忽略不支持语句）逐条并入 warnings，
     // 统一带 `DBC「<文件名>」：` 前缀，便于用户定位到具体通道/文件。
@@ -1090,7 +1299,6 @@ pub fn convert<'py>(
         .into());
     }
 
-    let paths: Vec<PathBuf> = blf_paths.iter().map(PathBuf::from).collect();
     let total_files = paths.len() as u64;
     // 按并行线程数切分每文件的 Phase 1 缓冲预算，防止多核×多表并发超出总内存预算。
     let parallel_files = (paths.len())
@@ -1150,14 +1358,25 @@ pub fn convert<'py>(
                     throttle.emit_decode(payload);
                 };
                 match catch_unwind(AssertUnwindSafe(|| {
-                    decoder::process_file_cancellable(
-                        path,
-                        &plan,
-                        &sink,
-                        mem_budget,
-                        &cancel_flag,
-                        &emit,
-                    )
+                    if mdf3::is_mdf3_path(path) {
+                        decoder::process_mdf3_file_cancellable(
+                            path,
+                            &plan,
+                            &sink,
+                            mem_budget,
+                            &cancel_flag,
+                            &emit,
+                        )
+                    } else {
+                        decoder::process_file_cancellable(
+                            path,
+                            &plan,
+                            &sink,
+                            mem_budget,
+                            &cancel_flag,
+                            &emit,
+                        )
+                    }
                 })) {
                     Ok(result) => result,
                     Err(payload) => {

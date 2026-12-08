@@ -43,6 +43,8 @@ pub const MAX_CACHE_BUDGET_MB: u64 = 8192;
 pub const CLASSIC_STRIDE: usize = 17;
 /// CAN FD 记录长度。
 pub const FD_STRIDE: usize = 73;
+/// 标量物理值（INCA `.dat` / MDF 3.x）记录长度：`t f64(0..8) + val f64(8..16)`。
+pub const SCALAR_F64_STRIDE: usize = 16;
 
 const MIB: u64 = 1024 * 1024;
 const PAYLOAD_CLASSIC: usize = 8;
@@ -94,12 +96,15 @@ pub struct CachedMessageMeta {
     pub message: String,
     /// 相对缓存目录的文件名。
     pub file: String,
-    /// 17 或 73。
+    /// 16（标量 f64）、17（经典 CAN）或 73（CAN FD）。
     pub stride: u32,
     /// 记录条数。
     pub frames: u64,
     /// 该段是否按 FD 编码。
     pub is_fd: bool,
+    /// 按信号独立缓存时的信号名（INCA/MDF 标量段为 `Some(sig_name)`，CAN 报文段为 `None`）。
+    #[serde(default)]
+    pub signal: Option<String>,
 }
 
 /// `meta.json`：版本、文件清单、DBC 哈希、已存在段清单、时间范围、生成时间、总字节。
@@ -133,16 +138,66 @@ pub struct CacheMeta {
 }
 
 impl CacheMeta {
-    /// 按 `(channel, frame_id)` 查报文段。
+    /// 按 `(channel, frame_id)` 查报文段（CAN 报文整段优先）。
     pub fn message(&self, channel: u32, frame_id: u32) -> Option<&CachedMessageMeta> {
         self.messages
             .iter()
-            .find(|message| message.channel == channel && message.frame_id == frame_id)
+            .find(|message| {
+                message.channel == channel
+                    && message.frame_id == frame_id
+                    && message.signal.is_none()
+            })
+            .or_else(|| {
+                self.messages
+                    .iter()
+                    .find(|message| message.channel == channel && message.frame_id == frame_id)
+            })
+    }
+
+    /// 按 `(channel, frame_id, signal)` 查对应缓存段：优先匹配按信号独立缓存的标量段，
+    /// 否则回退到 CAN 报文整段。
+    pub fn segment_for_signal(
+        &self,
+        channel: u32,
+        frame_id: u32,
+        signal: &str,
+    ) -> Option<&CachedMessageMeta> {
+        self.messages
+            .iter()
+            .find(|m| {
+                m.channel == channel
+                    && m.frame_id == frame_id
+                    && m.signal.as_deref() == Some(signal)
+            })
+            .or_else(|| {
+                self.messages.iter().find(|m| {
+                    m.channel == channel && m.frame_id == frame_id && m.signal.is_none()
+                })
+            })
+    }
+
+    /// 缓存里是否已有该信号可用段。
+    pub fn has_signal(&self, channel: u32, frame_id: u32, signal: &str) -> bool {
+        self.segment_for_signal(channel, frame_id, signal).is_some()
     }
 
     /// 缓存里是否已有该报文的数据文件。
     pub fn has_message(&self, channel: u32, frame_id: u32) -> bool {
-        self.message(channel, frame_id).is_some()
+        self.messages
+            .iter()
+            .any(|message| message.channel == channel && message.frame_id == frame_id)
+    }
+
+    /// 判断 `MessagePlan` 是否有任何尚未缓存的段（CAN 看整报文，MDF 看所选信号集合）。
+    pub fn message_needs_cache(&self, message: &MessagePlan) -> bool {
+        if message.channel == crate::mdf3::MDF_VIRTUAL_CHANNEL {
+            message
+                .signals
+                .iter()
+                .any(|sig| !self.has_signal(message.channel, message.frame_id, &sig.name))
+        } else {
+            !self.has_message(message.channel, message.frame_id)
+        }
     }
 }
 
@@ -290,12 +345,13 @@ pub fn open_cache_with_hooks(
     let _lock = KeyLock::acquire(&dir, KEY_LOCK_TIMEOUT)?;
 
     if let Some((mut meta, pruned)) = load_existing_meta(&dir, &key) {
-        let existing: BTreeSet<(u32, u32)> = meta
-            .messages
+        let missing: Vec<(u32, u32)> = messages
             .iter()
+            .filter(|message| meta.message_needs_cache(message))
             .map(|message| (message.channel, message.frame_id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect();
-        let missing: Vec<(u32, u32)> = required.difference(&existing).copied().collect();
         if pruned {
             meta.cache_bytes = directory_bytes(&dir);
         }
@@ -418,7 +474,7 @@ pub fn prefetch_cache_with_bytes(
     let missing: Vec<&MessagePlan> = messages
         .iter()
         .copied()
-        .filter(|message| !meta.has_message(message.channel, message.frame_id))
+        .filter(|message| meta.message_needs_cache(message))
         .collect();
     if missing.is_empty() {
         let (evicted, deleted) = enforce_lru(options.cache_dir, options.budget_mb, key);
@@ -446,11 +502,13 @@ pub fn prefetch_cache_with_bytes(
     )?;
     meta.messages.extend(additions.messages);
     meta.messages
-        .sort_by_key(|message| (message.channel, message.frame_id));
+        .sort_by(|a, b| (a.channel, a.frame_id, &a.signal).cmp(&(b.channel, b.frame_id, &b.signal)));
     meta.message_set = meta
         .messages
         .iter()
         .map(|message| (message.channel, message.frame_id))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
     meta.warnings.extend(additions.warnings);
     if additions.t_min.is_finite() && additions.t_max >= additions.t_min {
@@ -1037,10 +1095,57 @@ fn build_segments_single_pass(
 ) -> Result<CacheMeta, CoreError> {
     let mut writers: Vec<SegmentWriter> = Vec::with_capacity(messages.len());
     let mut key_to_idx: fast_blf::FxHashMap<(u32, u32), u16> = fast_blf::FxHashMap::default();
+    let mut mdf_sig_to_idx: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut files: Vec<SourceFileMeta> = Vec::with_capacity(paths.len());
 
     for message in messages {
+        if message.channel == crate::mdf3::MDF_VIRTUAL_CHANNEL {
+            for sig in &message.signals {
+                let already = append
+                    && existing
+                        .map(|meta| meta.has_signal(message.channel, message.frame_id, &sig.name))
+                        .unwrap_or(false);
+                let map_key = (message.name.clone(), sig.name.clone());
+                if already || mdf_sig_to_idx.contains_key(&map_key) {
+                    continue;
+                }
+                let mut hasher = Sha256::new();
+                hasher.update(sig.name.as_bytes());
+                let sig_hash = hex(&hasher.finish());
+                let short_hash = &sig_hash[..12];
+                let file = format!(
+                    "mdf_ch{}_id{}_{short_hash}.bin",
+                    message.channel, message.frame_id
+                );
+                let path = dir.join(&file);
+                let idx = writers.len();
+                mdf_sig_to_idx.insert(map_key, idx);
+                writers.push(SegmentWriter {
+                    meta: CachedMessageMeta {
+                        channel: message.channel,
+                        frame_id: message.frame_id,
+                        message: message.name.clone(),
+                        file,
+                        stride: SCALAR_F64_STRIDE as u32,
+                        frames: 0,
+                        is_fd: false,
+                        signal: Some(sig.name.clone()),
+                    },
+                    path,
+                    writer: None,
+                    created: false,
+                    last_use_seq: 0,
+                    last_timestamp: f64::NEG_INFINITY,
+                    unsorted: false,
+                    first_is_fd: None,
+                    warned_mismatch: false,
+                    short_payload_frames: 0,
+                });
+            }
+            continue;
+        }
         let key = (message.channel, message.frame_id);
         let already = append
             && existing
@@ -1067,6 +1172,7 @@ fn build_segments_single_pass(
                 stride: stride as u32,
                 frames: 0,
                 is_fd: stride == FD_STRIDE,
+                signal: None,
             },
             path,
             writer: None,
@@ -1162,6 +1268,138 @@ fn build_segments_single_pass(
             reported_bytes.fetch_add(delta, Ordering::Relaxed);
             on_bytes(delta);
         };
+
+        if crate::mdf3::is_mdf3_path(path) {
+            let mdf = match crate::mdf3::Mdf3File::open(path) {
+                Ok(m) => m,
+                Err(err) => {
+                    warnings.push(format!("打开 DAT/MDF 文件失败（{label}）：{}", err.message));
+                    continue;
+                }
+            };
+            let cancel_atomic = std::sync::atomic::AtomicBool::new(false);
+            let mut mdf_err: Option<CoreError> = None;
+            for group in &mdf.groups {
+                if abort() {
+                    cancel_atomic.store(true, Ordering::Relaxed);
+                    cleanup_partial_segments(&mut writers);
+                    return Err(cancel_err());
+                }
+                let mut chan_indices: Vec<usize> = Vec::new();
+                let mut writer_indices: Vec<usize> = Vec::new();
+                for (ci, ch) in group.channels.iter().enumerate() {
+                    if let Some(&widx) =
+                        mdf_sig_to_idx.get(&(group.group_name.clone(), ch.name.clone()))
+                    {
+                        chan_indices.push(ci);
+                        writer_indices.push(widx);
+                    }
+                }
+                if chan_indices.is_empty() {
+                    continue;
+                }
+                let res = mdf.stream_group_signals(
+                    group,
+                    &chan_indices,
+                    &cancel_atomic,
+                    &track_bytes,
+                    |times, cols| {
+                        if abort() {
+                            cancel_atomic.store(true, Ordering::Relaxed);
+                            return Err(cancel_err());
+                        }
+                        if let (Some(&first_t), Some(&last_t)) = (times.first(), times.last()) {
+                            let bmin = times.iter().copied().fold(first_t, f64::min);
+                            let bmax = times.iter().copied().fold(last_t, f64::max);
+                            if bmin < raw_min {
+                                raw_min = bmin;
+                                abs_min_micros = if timing.wall.is_some() {
+                                    absolute_micros(&timing, raw_min, wall_micros)
+                                } else {
+                                    None
+                                };
+                            }
+                            if bmax > raw_max {
+                                raw_max = bmax;
+                                abs_max_micros = if timing.wall.is_some() {
+                                    absolute_micros(&timing, raw_max, wall_micros)
+                                } else {
+                                    None
+                                };
+                            }
+                        }
+                        frames_processed += times.len() as u64;
+                        for (local_i, &widx) in writer_indices.iter().enumerate() {
+                            let col = &cols[local_i];
+                            let mut rec_bytes = [0u8; SCALAR_F64_STRIDE];
+                            for (ri, &t) in times.iter().enumerate() {
+                                let Some(val) = col[ri] else {
+                                    continue;
+                                };
+                                let projected =
+                                    budget_used.saturating_add(SCALAR_F64_STRIDE as u64);
+                                if projected > budget_limit {
+                                    return Err(budget_error(projected, budget_mb));
+                                }
+                                let seg = ensure_writer_with_limit(
+                                    &mut writers,
+                                    widx,
+                                    &mut open_count,
+                                    &mut use_seq,
+                                )?;
+                                rec_bytes[0..8].copy_from_slice(&t.to_le_bytes());
+                                rec_bytes[8..16].copy_from_slice(&val.to_le_bytes());
+                                seg.writer.as_mut().unwrap().write_all(&rec_bytes).map_err(|err| {
+                                    CoreError::new(DISK_FULL, format!("写入标量缓存失败：{err}"))
+                                })?;
+                                if t < seg.last_timestamp {
+                                    seg.unsorted = true;
+                                }
+                                seg.last_timestamp = t;
+                                seg.meta.frames += 1;
+                                budget_used = projected;
+                            }
+                        }
+                        if !emitted_first || last_emit.elapsed() >= throttle {
+                            emitted_first = true;
+                            last_emit = std::time::Instant::now();
+                            progress(Progress {
+                                phase: 1,
+                                stage: "cache".to_string(),
+                                done: 0,
+                                total: 1,
+                                file: Some(path.to_string_lossy().to_string()),
+                                frames_done: frames_processed,
+                                message: format!("正在构建缓存 {label}"),
+                            });
+                        }
+                        Ok(())
+                    },
+                );
+                if let Err(err) = res {
+                    mdf_err = Some(err);
+                    break;
+                }
+            }
+            if let Some(err) = mdf_err {
+                cleanup_partial_segments(&mut writers);
+                return Err(err);
+            }
+            let reported = reported_bytes.load(Ordering::Relaxed);
+            if file_size > reported {
+                on_bytes(file_size - reported);
+            }
+            progress(Progress {
+                phase: 1,
+                stage: "cache".to_string(),
+                done: 1,
+                total: 1,
+                file: Some(path.to_string_lossy().to_string()),
+                frames_done: frames_processed,
+                message: format!("缓存构建完成 {label}"),
+            });
+            continue;
+        }
 
         // Rayon 工作线程：全核并行解压 + FxHashMap O(1) 过滤，只保留选中报文记录！
         let parse_chunk = |buf: &[u8],
@@ -1492,7 +1730,7 @@ fn build_segments_single_pass(
             message: format!("缓存段排序完成 ({unsorted_total}/{unsorted_total})"),
         });
     }
-    metas.sort_by_key(|message| (message.channel, message.frame_id));
+    metas.sort_by(|a, b| (a.channel, a.frame_id, &a.signal).cmp(&(b.channel, b.frame_id, &b.signal)));
 
     Ok(CacheMeta {
         format_version: CACHE_FORMAT_VERSION.to_string(),
@@ -1774,7 +2012,7 @@ fn merge_chunks<W: Write>(
 ///   「排序前的完整内容」，绝不会出现写了一半或排了一半的段；
 /// * 写出记录数必须等于 `frames`，否则报错（meta 的 `frames`/时间范围不会被写坏）。
 pub fn sort_segment(path: &Path, stride: usize, frames: u64) -> Result<u64, CoreError> {
-    if stride != CLASSIC_STRIDE && stride != FD_STRIDE {
+    if stride != SCALAR_F64_STRIDE && stride != CLASSIC_STRIDE && stride != FD_STRIDE {
         return Err(CoreError::blf_parse("帧缓存 stride 非法"));
     }
     if frames <= 1 {
@@ -1924,7 +2162,8 @@ fn load_existing_meta(dir: &Path, key: &str) -> Option<(CacheMeta, bool)> {
 }
 
 fn segment_is_valid(dir: &Path, message: &CachedMessageMeta) -> bool {
-    if message.stride as usize != CLASSIC_STRIDE && message.stride as usize != FD_STRIDE {
+    let s = message.stride as usize;
+    if s != SCALAR_F64_STRIDE && s != CLASSIC_STRIDE && s != FD_STRIDE {
         return false;
     }
     let Ok(metadata) = std::fs::metadata(message.path(dir)) else {
@@ -2185,24 +2424,49 @@ pub fn read_record_at_file(
     if let Some(head) = buf.get(..8) {
         timestamp.copy_from_slice(head);
     }
-    let dlc = buf.get(8).copied().unwrap_or(0);
-    let data_len = if stride == FD_STRIDE {
-        PAYLOAD_FD
-    } else {
-        PAYLOAD_CLASSIC
-    };
     let mut payload = [0u8; PAYLOAD_FD];
-    if let Some(source) = buf.get(9..9 + data_len) {
-        if let Some(target) = payload.get_mut(..data_len) {
-            target.copy_from_slice(source);
+    let (dlc, data_len) = if stride == SCALAR_F64_STRIDE {
+        payload[..8].copy_from_slice(&buf[8..16]);
+        (8u8, 8usize)
+    } else {
+        let dlc = buf.get(8).copied().unwrap_or(0);
+        let data_len = if stride == FD_STRIDE {
+            PAYLOAD_FD
+        } else {
+            PAYLOAD_CLASSIC
+        };
+        if let Some(source) = buf.get(9..9 + data_len) {
+            if let Some(target) = payload.get_mut(..data_len) {
+                target.copy_from_slice(source);
+            }
         }
-    }
+        (dlc, data_len)
+    };
     Ok(CachedRecord {
         timestamp: f64::from_le_bytes(timestamp),
         dlc,
         payload,
         data_len,
     })
+}
+
+/// 从已读取的缓存记录解码物理值：标量段（stride=16）直接取 `f64`，CAN 段走 DBC 位域解码。
+#[inline]
+pub fn decode_cached_record(
+    message: &CachedMessageMeta,
+    signal: &SignalPlan,
+    record: &CachedRecord,
+) -> Option<f64> {
+    if message.stride as usize == SCALAR_F64_STRIDE {
+        let val = f64::from_le_bytes(record.payload[0..8].try_into().ok()?);
+        val.is_finite().then_some(val)
+    } else {
+        let data_len = record.data_len.min(record.payload.len());
+        decode_signal_bytes_opt(signal, record.dlc, &record.payload[..data_len])
+            .ok()
+            .flatten()
+            .filter(|v| v.is_finite())
+    }
 }
 
 /// 批量一次 `read_at` 读取连续 `count` 条原始记录（用于 `view` 边界帧兜底，大幅减少 `pread`）。
@@ -2230,19 +2494,25 @@ pub fn read_records_range_file(
     read_at_exact(file, &mut buf, start.saturating_mul(stride as u64)).map_err(|err| {
         CoreError::blf_parse(format!("批量读取帧缓存失败：{}（{err}）", path.display()))
     })?;
-    let data_len = if stride == FD_STRIDE {
-        PAYLOAD_FD
-    } else {
-        PAYLOAD_CLASSIC
-    };
     let mut out = Vec::with_capacity(count);
     for idx in 0..count {
         let off = idx * stride;
         let rec = &buf[off..off + stride];
         let ts_bytes: [u8; 8] = rec[0..8].try_into().unwrap();
-        let dlc = rec[8];
         let mut payload = [0u8; PAYLOAD_FD];
-        payload[..data_len].copy_from_slice(&rec[9..9 + data_len]);
+        let (dlc, data_len) = if stride == SCALAR_F64_STRIDE {
+            payload[..8].copy_from_slice(&rec[8..16]);
+            (8u8, 8usize)
+        } else {
+            let dlc = rec[8];
+            let data_len = if stride == FD_STRIDE {
+                PAYLOAD_FD
+            } else {
+                PAYLOAD_CLASSIC
+            };
+            payload[..data_len].copy_from_slice(&rec[9..9 + data_len]);
+            (dlc, data_len)
+        };
         out.push(CachedRecord {
             timestamp: f64::from_le_bytes(ts_bytes),
             dlc,
@@ -2547,6 +2817,7 @@ mod tests {
             stride: CLASSIC_STRIDE as u32,
             frames: 0,
             is_fd: false,
+            signal: None,
         }
     }
 

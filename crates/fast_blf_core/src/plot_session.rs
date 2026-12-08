@@ -421,7 +421,19 @@ impl SessionInner {
                 .meta
                 .messages
                 .iter()
+                .filter(|message| message.signal.is_none())
                 .map(|message| (message.channel, message.frame_id))
+                .collect(),
+            cached_signals: state
+                .meta
+                .messages
+                .iter()
+                .filter_map(|message| {
+                    message
+                        .signal
+                        .as_ref()
+                        .map(|sig| (message.channel, message.frame_id, sig.clone()))
+                })
                 .collect(),
             pyramid_bytes: state.pyramid_bytes,
             pyramid_budget_bytes: PYRAMID_BUDGET_LIMIT,
@@ -449,7 +461,10 @@ impl SessionInner {
                     continue;
                 };
                 let catalog = &self.catalog[index];
-                if !state.meta.has_message(catalog.channel, catalog.frame_id) {
+                if !state
+                    .meta
+                    .has_signal(catalog.channel, catalog.frame_id, &catalog.signal.name)
+                {
                     continue;
                 }
                 jobs.entry((catalog.channel, catalog.frame_id))
@@ -524,6 +539,33 @@ impl SessionInner {
         message_key: (u32, u32),
         wanted: &[String],
     ) -> Result<(Vec<(String, PyramidEntry)>, Option<CoarseTimeIndex>), CoreError> {
+        if message_key.0 == crate::mdf3::MDF_VIRTUAL_CHANNEL {
+            let mut per_sig_jobs: Vec<(CachedMessageMeta, PathBuf, String, Arc<SignalPlan>)> =
+                Vec::new();
+            {
+                let state = self.lock_state();
+                let dir = state.dir.clone();
+                for key in wanted {
+                    if let Some(&index) = self.catalog_by_key.get(key) {
+                        let sig = Arc::clone(&self.catalog[index].signal);
+                        if let Some(seg) = state
+                            .meta
+                            .segment_for_signal(message_key.0, message_key.1, &sig.name)
+                            .cloned()
+                        {
+                            per_sig_jobs.push((seg, dir.clone(), key.clone(), sig));
+                        }
+                    }
+                }
+            }
+            let mut all_built = Vec::with_capacity(per_sig_jobs.len());
+            for (seg_meta, dir, key, sig) in per_sig_jobs {
+                let (built, _) = build_pyramids(&dir, &seg_meta, &[(key, sig)], false)?;
+                all_built.extend(built);
+            }
+            return Ok((all_built, None));
+        }
+
         let state = self.lock_state();
         let Some(message_meta) = state.meta.message(message_key.0, message_key.1).cloned() else {
             return Ok((Vec::new(), None));
@@ -593,25 +635,14 @@ impl SessionInner {
         }
 
         // 锁外：多报文并发打开段文件 / 二分定位 / 逐桶读盘（保持 BTreeMap 确定顺序）。
-        let msg_jobs: Vec<(&(u32, u32), &Vec<(String, Arc<PyramidEntry>, Arc<SignalPlan>)>)> =
-            snapshot.by_message.iter().collect();
-        let process_msg =
-            |&(message_key, entries): &(&(u32, u32), &Vec<(String, Arc<PyramidEntry>, Arc<SignalPlan>)>)|
-             -> (Vec<PendingSeries>, ViewDiag) {
-                let mut local_pending: Vec<PendingSeries> = Vec::new();
-                let mut local_diag = ViewDiag::default();
-                if entries.is_empty() {
-                    return (local_pending, local_diag);
-                }
-                let Some(message_meta) = meta.message(message_key.0, message_key.1) else {
-                    local_diag.record(format!(
-                        "缓存 meta 缺少报文段 Ch{}/id{:#x}",
-                        message_key.0, message_key.1
-                    ));
-                    return (local_pending, local_diag);
-                };
-                if message_meta.frames == 0 {
-                    return (local_pending, local_diag);
+        let process_segment =
+            |message_meta: &CachedMessageMeta,
+             entries: &[(String, Arc<PyramidEntry>, Arc<SignalPlan>)],
+             coarse_idx: Option<&CoarseTimeIndex>,
+             local_pending: &mut Vec<PendingSeries>,
+             local_diag: &mut ViewDiag| {
+                if message_meta.frames == 0 || entries.is_empty() {
+                    return;
                 }
                 let path = message_meta.path(&snapshot.dir);
                 let file = match File::open(&path) {
@@ -621,11 +652,10 @@ impl SessionInner {
                             "打开帧缓存失败：{}（{err}）",
                             message_meta.file
                         ));
-                        return (local_pending, local_diag);
+                        return;
                     }
                 };
                 let stride = message_meta.stride as usize;
-                let coarse_idx = snapshot.time_indices.get(message_key).map(|a| a.as_ref());
                 let boundaries = match time_boundaries(
                     &file,
                     stride,
@@ -638,7 +668,7 @@ impl SessionInner {
                     Ok(boundaries) => boundaries,
                     Err(err) => {
                         local_diag.record(format!("{}（{}）", err.message, message_meta.file));
-                        return (local_pending, local_diag);
+                        return;
                     }
                 };
                 let first = boundaries.first().copied().unwrap_or(0);
@@ -648,8 +678,6 @@ impl SessionInner {
                     .map(|(_, _, signal)| Arc::clone(signal))
                     .collect();
 
-                // 窗口外紧邻左右锚点：放大到两帧之间（窗口内 0 帧）或稀疏视图边缘时，
-                // 前端仍可把线段/阶梯连续绘制穿出视口，绝不出现缩放后曲线凭空消失。
                 let left_anchors = if first > 0 {
                     decode_neighbor_anchors(
                         &file,
@@ -659,7 +687,7 @@ impl SessionInner {
                         -1,
                         raw_min,
                         format,
-                        &mut local_diag,
+                        local_diag,
                     )
                 } else {
                     vec![None; signals.len()]
@@ -673,7 +701,7 @@ impl SessionInner {
                         1,
                         raw_min,
                         format,
-                        &mut local_diag,
+                        local_diag,
                     )
                 } else {
                     vec![None; signals.len()]
@@ -683,7 +711,7 @@ impl SessionInner {
                     if left_anchors.iter().all(Option::is_none)
                         && right_anchors.iter().all(Option::is_none)
                     {
-                        return (local_pending, local_diag);
+                        return;
                     }
                     for (index, (key, _, _)) in entries.iter().enumerate() {
                         local_pending.push(PendingSeries {
@@ -693,13 +721,12 @@ impl SessionInner {
                             right: right_anchors.get(index).copied().flatten(),
                         });
                     }
-                    return (local_pending, local_diag);
+                    return;
                 }
                 let i0 = first;
                 let i1 = last_exclusive - 1;
                 let (level_index, _, _, _) =
                     choose_level(&entries[0].1.pyramid, i0, i1, width_px);
-                // P0 修复：每个信号传入**各自**的包络金字塔切片，绝不用第 0 个信号覆盖同报文其余信号。
                 let signal_levels: Vec<&[Level]> = entries
                     .iter()
                     .map(|(_, entry, _)| {
@@ -723,7 +750,6 @@ impl SessionInner {
                         continue;
                     }
                     let end = next - 1;
-                    // 同报文的全部信号共享一次边界帧读取与桶对齐，但每个信号各自读取自己的金字塔。
                     let aggs = exact_range_multi(
                         &signal_levels,
                         &file,
@@ -731,7 +757,7 @@ impl SessionInner {
                         &signals,
                         start,
                         end,
-                        &mut local_diag,
+                        local_diag,
                     );
                     for (index, agg) in aggs.into_iter().enumerate() {
                         if let Some(series) = values.get_mut(index) {
@@ -751,6 +777,50 @@ impl SessionInner {
                         right: right_anchors.get(index).copied().flatten(),
                     });
                 }
+            };
+
+        let msg_jobs: Vec<(&(u32, u32), &Vec<(String, Arc<PyramidEntry>, Arc<SignalPlan>)>)> =
+            snapshot.by_message.iter().collect();
+        let process_msg =
+            |&(message_key, entries): &(&(u32, u32), &Vec<(String, Arc<PyramidEntry>, Arc<SignalPlan>)>)|
+             -> (Vec<PendingSeries>, ViewDiag) {
+                let mut local_pending: Vec<PendingSeries> = Vec::new();
+                let mut local_diag = ViewDiag::default();
+                if entries.is_empty() {
+                    return (local_pending, local_diag);
+                }
+                if message_key.0 == crate::mdf3::MDF_VIRTUAL_CHANNEL {
+                    for entry in entries.iter() {
+                        let Some(seg_meta) =
+                            meta.segment_for_signal(message_key.0, message_key.1, &entry.2.name)
+                        else {
+                            continue;
+                        };
+                        process_segment(
+                            seg_meta,
+                            std::slice::from_ref(entry),
+                            None,
+                            &mut local_pending,
+                            &mut local_diag,
+                        );
+                    }
+                    return (local_pending, local_diag);
+                }
+                let Some(message_meta) = meta.message(message_key.0, message_key.1) else {
+                    local_diag.record(format!(
+                        "缓存 meta 缺少报文段 Ch{}/id{:#x}",
+                        message_key.0, message_key.1
+                    ));
+                    return (local_pending, local_diag);
+                };
+                let coarse_idx = snapshot.time_indices.get(message_key).map(|a| a.as_ref());
+                process_segment(
+                    message_meta,
+                    entries,
+                    coarse_idx,
+                    &mut local_pending,
+                    &mut local_diag,
+                );
                 (local_pending, local_diag)
             };
 
@@ -893,7 +963,10 @@ impl SessionInner {
                 if state.active.insert(key.clone()) {
                     added += 1;
                 }
-                if state.meta.has_message(catalog.channel, catalog.frame_id) {
+                if state
+                    .meta
+                    .has_signal(catalog.channel, catalog.frame_id, &catalog.signal.name)
+                {
                     if !state.pyramids.contains_key(key) {
                         to_build.entry(message_key).or_default().push(key.clone());
                     }
@@ -1081,7 +1154,9 @@ impl SessionInner {
             return Ok(empty(false));
         };
         let x_cat = &self.catalog[x_idx];
-        let Some(x_meta) = meta.message(x_cat.channel, x_cat.frame_id) else {
+        let Some(x_meta) =
+            meta.segment_for_signal(x_cat.channel, x_cat.frame_id, &x_cat.signal.name)
+        else {
             return Ok(empty(true));
         };
         if x_meta.frames == 0 {
@@ -1128,7 +1203,10 @@ impl SessionInner {
                 continue;
             };
             let y_cat = &self.catalog[y_idx];
-            if meta.message(y_cat.channel, y_cat.frame_id).is_none() {
+            if meta
+                .segment_for_signal(y_cat.channel, y_cat.frame_id, &y_cat.signal.name)
+                .is_none()
+            {
                 any_missing = true;
                 continue;
             }
@@ -1151,6 +1229,40 @@ impl SessionInner {
 
         let process_y_msg = |((ch, fid), entries): &((u32, u32), Vec<(usize, String, Arc<SignalPlan>)>)|
          -> Result<Vec<(usize, XySeriesItem, f64, f64)>, CoreError> {
+            let mut local = Vec::with_capacity(entries.len());
+            if *ch == crate::mdf3::MDF_VIRTUAL_CHANNEL {
+                for (ord, yk, sig) in entries {
+                    let Some(y_meta) = meta.segment_for_signal(*ch, *fid, &sig.name) else {
+                        continue;
+                    };
+                    if y_meta.frames == 0 {
+                        continue;
+                    }
+                    let y_stream = read_signal_window_samples(
+                        &dir,
+                        y_meta,
+                        sig,
+                        raw_t0,
+                        raw_t1,
+                        false,
+                        false,
+                        None,
+                    )?;
+                    let (item, xlo, xhi) = align_and_decimate_xy(
+                        yk,
+                        &x_samples,
+                        &y_stream,
+                        linear,
+                        raw_min,
+                        format,
+                        cap_points,
+                        gw,
+                        gh,
+                    );
+                    local.push((*ord, item, xlo, xhi));
+                }
+                return Ok(local);
+            }
             let Some(y_meta) = meta.message(*ch, *fid) else {
                 return Ok(Vec::new());
             };
@@ -1167,7 +1279,6 @@ impl SessionInner {
                 raw_t1,
                 y_coarse,
             )?;
-            let mut local = Vec::with_capacity(entries.len());
             for (slot, (ord, key, _)) in entries.iter().enumerate() {
                 let y_samples = &streams[slot];
                 let (item, xmin, xmax) = align_and_decimate_xy(
@@ -1304,11 +1415,8 @@ fn read_signal_window_samples(
             if !keep || !rec.timestamp.is_finite() {
                 continue;
             }
-            let data_len = rec.data_len.min(rec.dlc as usize);
-            if let Ok(Some(val)) = decode_signal_bytes_opt(signal, rec.dlc, &rec.payload[..data_len]) {
-                if val.is_finite() {
-                    out.push((rec.timestamp, val));
-                }
+            if let Some(val) = frame_cache::decode_cached_record(meta, signal, rec) {
+                out.push((rec.timestamp, val));
             }
         }
         pos += take as u64;
@@ -1351,13 +1459,9 @@ fn read_multi_signal_window_samples(
             if !keep || !rec.timestamp.is_finite() {
                 continue;
             }
-            let data_len = rec.data_len.min(rec.dlc as usize);
-            let payload = &rec.payload[..data_len];
             for (s_idx, sig) in signals.iter().enumerate() {
-                if let Ok(Some(val)) = decode_signal_bytes_opt(sig, rec.dlc, payload) {
-                    if val.is_finite() {
-                        streams[s_idx].push((rec.timestamp, val));
-                    }
+                if let Some(val) = frame_cache::decode_cached_record(meta, sig, rec) {
+                    streams[s_idx].push((rec.timestamp, val));
                 }
             }
         }
@@ -1523,10 +1627,20 @@ struct InfoSnapshot {
     evicted_bytes: u64,
     warnings: Vec<String>,
     message_set: BTreeSet<(u32, u32)>,
+    cached_signals: BTreeSet<(u32, u32, String)>,
     pyramid_bytes: u64,
     /// 当前生效的预算（测试下会被压小，见 [`PYRAMID_BUDGET_LIMIT`]）。
     pyramid_budget_bytes: u64,
     prefetch_busy: bool,
+}
+
+impl InfoSnapshot {
+    fn is_signal_cached(&self, channel: u32, frame_id: u32, sig_name: &str) -> bool {
+        self.message_set.contains(&(channel, frame_id))
+            || self
+                .cached_signals
+                .contains(&(channel, frame_id, sig_name.to_string()))
+    }
 }
 
 /// `stats()` 的一行：未就绪时 `pending = true` 且 `count == 0`（保持与入参等长）。
@@ -1567,8 +1681,20 @@ pub fn open_session_cancellable(
 ) -> Result<PlotSession, CoreError> {
     frame_cache::validate_budget(config.cache_budget_mb)?;
 
-    let (catalog_plan, dbc_errors, dbc_notes) =
+    let (mut catalog_plan, dbc_errors, dbc_notes) =
         DecodePlan::build_lenient(&config.dbc_by_channel, &Selection::default());
+    // 合并 INCA `.dat` / MDF 3.x 文件自带的通道组与信号定义（无需 DBC）。
+    let mut mdf_files: Vec<crate::mdf3::Mdf3File> = Vec::new();
+    for p in &config.blf_paths {
+        if crate::mdf3::is_mdf3_path(p) {
+            if let Ok(mdf) = crate::mdf3::Mdf3File::open(p) {
+                mdf_files.push(mdf);
+            }
+        }
+    }
+    if !mdf_files.is_empty() {
+        catalog_plan.extend_messages(crate::mdf3::build_mdf_message_plans(&mdf_files));
+    }
     if catalog_plan.is_empty() {
         return Err(CoreError::new(
             EMPTY_RESULT,
@@ -1798,7 +1924,7 @@ impl PlotSession {
         out.set_item("t_min_str", time_info.t_min_str.as_deref())?;
         out.set_item("t_max_str", time_info.t_max_str.as_deref())?;
         out.set_item("t_axis", axis_to_pylist(py, &time_info.t_axis)?)?;
-        out.set_item("files", snapshot.files)?;
+        out.set_item("files", &snapshot.files)?;
         out.set_item("cache_bytes", snapshot.cache_bytes)?;
         out.set_item("cache_hit", snapshot.cache_hit)?;
         out.set_item("evicted_bytes", snapshot.evicted_bytes)?;
@@ -1812,9 +1938,7 @@ impl PlotSession {
             item.set_item("unit", signal.unit.as_deref())?;
             item.set_item(
                 "cached",
-                snapshot
-                    .message_set
-                    .contains(&(signal.channel, signal.frame_id)),
+                snapshot.is_signal_cached(signal.channel, signal.frame_id, &signal.signal.name),
             )?;
             // 全链路唯一标识，与 stats/add_signals/remove_signals 入参一致。
             item.set_item("key", &signal.key)?;
@@ -1854,7 +1978,7 @@ impl PlotSession {
         out.set_item("t_min_str", time_info.t_min_str.as_deref())?;
         out.set_item("t_max_str", time_info.t_max_str.as_deref())?;
         out.set_item("t_axis", axis_to_pylist(py, &time_info.t_axis)?)?;
-        out.set_item("files", snapshot.files)?;
+        out.set_item("files", &snapshot.files)?;
         out.set_item("cache_bytes", snapshot.cache_bytes)?;
         out.set_item("cache_hit", snapshot.cache_hit)?;
         out.set_item("evicted_bytes", snapshot.evicted_bytes)?;
@@ -1876,9 +2000,7 @@ impl PlotSession {
             item.set_item("unit", signal.unit.as_deref())?;
             item.set_item(
                 "cached",
-                snapshot
-                    .message_set
-                    .contains(&(signal.channel, signal.frame_id)),
+                snapshot.is_signal_cached(signal.channel, signal.frame_id, &signal.signal.name),
             )?;
             item.set_item("key", &signal.key)?;
             signals.append(item)?;
@@ -2199,21 +2321,28 @@ fn decode_neighbor_anchors(
         if !display_t.is_finite() {
             continue;
         }
-        let data_len = record.data_len.min(record.dlc as usize);
         for (sig_idx, signal) in signals.iter().enumerate() {
             if anchors[sig_idx].is_some() {
                 continue;
             }
-            match decode_signal_bytes_opt(signal, record.dlc, &record.payload[..data_len]) {
-                Ok(Some(value)) if value.is_finite() => {
+            if message.stride as usize == frame_cache::SCALAR_F64_STRIDE {
+                if let Some(value) = frame_cache::decode_cached_record(message, signal, &record) {
                     anchors[sig_idx] = Some((display_t, value));
                     remaining -= 1;
                 }
-                Ok(_) => {}
-                Err(err) => diag.record(format!(
-                    "解码 Ch{}/{} 失败：{}（{}）",
-                    message.channel, signal.name, err.message, message.file
-                )),
+            } else {
+                let data_len = record.data_len.min(record.dlc as usize);
+                match decode_signal_bytes_opt(signal, record.dlc, &record.payload[..data_len]) {
+                    Ok(Some(value)) if value.is_finite() => {
+                        anchors[sig_idx] = Some((display_t, value));
+                        remaining -= 1;
+                    }
+                    Ok(_) => {}
+                    Err(err) => diag.record(format!(
+                        "解码 Ch{}/{} 失败：{}（{}）",
+                        message.channel, signal.name, err.message, message.file
+                    )),
+                }
             }
         }
         if remaining == 0 {
@@ -2542,24 +2671,39 @@ fn exact_range_multi(
         match frame_cache::read_records_range_file(file, message, index, count, path) {
             Ok(records) => {
                 for record in records {
-                    let data_len = record.data_len.min(record.dlc as usize);
                     for (signal_index, signal) in signals.iter().enumerate() {
-                        match decode_signal_bytes_opt(
-                            signal,
-                            record.dlc,
-                            &record.payload[..data_len],
-                        ) {
-                            // A5：与金字塔构建同一个谓词过滤非有限值；多路复用未激活分支返回 Ok(None) 静默跳过。
-                            Ok(Some(value)) if value.is_finite() => {
+                        if message.stride as usize == frame_cache::SCALAR_F64_STRIDE {
+                            if let Some(value) =
+                                frame_cache::decode_cached_record(message, signal, &record)
+                            {
                                 if let Some(agg) = aggs.get_mut(signal_index) {
                                     agg.merge(f32_min_cover(value), f32_max_cover(value), value, 1);
                                 }
                             }
-                            Ok(_) => {}
-                            Err(err) => diag.record(format!(
-                                "解码 Ch{}/{} 失败：{}（{}）",
-                                message.channel, signal.name, err.message, message.file
-                            )),
+                        } else {
+                            let data_len = record.data_len.min(record.dlc as usize);
+                            match decode_signal_bytes_opt(
+                                signal,
+                                record.dlc,
+                                &record.payload[..data_len],
+                            ) {
+                                // A5：与金字塔构建同一个谓词过滤非有限值；多路复用未激活分支返回 Ok(None) 静默跳过。
+                                Ok(Some(value)) if value.is_finite() => {
+                                    if let Some(agg) = aggs.get_mut(signal_index) {
+                                        agg.merge(
+                                            f32_min_cover(value),
+                                            f32_max_cover(value),
+                                            value,
+                                            1,
+                                        );
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(err) => diag.record(format!(
+                                    "解码 Ch{}/{} 失败：{}（{}）",
+                                    message.channel, signal.name, err.message, message.file
+                                )),
+                            }
                         }
                     }
                 }
@@ -2827,6 +2971,30 @@ fn build_pyramids(
             let ts_bytes: [u8; 8] = record[0..8].try_into().unwrap();
             coarse_ts.push(f64::from_le_bytes(ts_bytes));
         }
+        if stride == frame_cache::SCALAR_F64_STRIDE {
+            let val_bytes: [u8; 8] = record[8..16].try_into().unwrap();
+            let value = f64::from_le_bytes(val_bytes);
+            if value.is_finite() {
+                for signal_index in 0..signals.len() {
+                    let entry = &mut stats[signal_index];
+                    if entry.count == 0 {
+                        entry.first = value;
+                        entry.vmin = value;
+                        entry.vmax = value;
+                    } else {
+                        entry.vmin = entry.vmin.min(value);
+                        entry.vmax = entry.vmax.max(value);
+                    }
+                    entry.last = value;
+                    entry.count = entry.count.saturating_add(1);
+                    entry.mean += value;
+                    if let Some(builder) = builders.get_mut(signal_index) {
+                        builder.push(index, value);
+                    }
+                }
+            }
+            continue;
+        }
         let dlc = record.get(8).copied().unwrap_or(0);
         let data_len = if stride == frame_cache::FD_STRIDE {
             64
@@ -3007,11 +3175,43 @@ fn prefetch_worker_loop(inner: &Arc<SessionInner>) {
             batch
         };
 
-        let plans: Vec<Arc<MessagePlan>> = batch
+        let active_snapshot: BTreeSet<String> = {
+            let state = inner.lock_state();
+            state.active.clone()
+        };
+        let plans: Vec<MessagePlan> = batch
             .iter()
-            .filter_map(|key| inner.messages.get(key).cloned())
+            .filter_map(|key| {
+                let full = inner.messages.get(key)?;
+                if full.channel == crate::mdf3::MDF_VIRTUAL_CHANNEL {
+                    // MDF 通道组按需仅缓存当前 active 中请求的信号，避免把 500 路未选信号全落盘
+                    let filtered_sigs: Vec<SignalPlan> = full
+                        .signals
+                        .iter()
+                        .filter(|sig| {
+                            let sk = format!("ch{}/{}/{}", full.channel, full.name, sig.name);
+                            active_snapshot.contains(&sk)
+                        })
+                        .cloned()
+                        .collect();
+                    let signals = if filtered_sigs.is_empty() {
+                        full.signals.clone()
+                    } else {
+                        filtered_sigs
+                    };
+                    Some(MessagePlan {
+                        channel: full.channel,
+                        frame_id: full.frame_id,
+                        name: full.name.clone(),
+                        is_fd: full.is_fd,
+                        signals,
+                    })
+                } else {
+                    Some((**full).clone())
+                }
+            })
             .collect();
-        let refs: Vec<&MessagePlan> = plans.iter().map(|plan| plan.as_ref()).collect();
+        let refs: Vec<&MessagePlan> = plans.iter().collect();
         let options = inner.cache_options();
         let progress_inner = Arc::clone(inner);
         let progress = move |payload: Progress| {
@@ -3501,6 +3701,45 @@ fn key_from_dict(dict: &Bound<'_, PyDict>) -> Option<String> {
 }
 
 #[cfg(test)]
+impl PlotSession {
+    pub(crate) fn add_signals_for_test(&self, keys: &[String]) -> Result<(u64, u64), CoreError> {
+        Arc::clone(&self.inner).add_signals_with_arc(keys)
+    }
+
+    pub(crate) fn compute_view_for_test(
+        &self,
+        t0: f64,
+        t1: f64,
+        width_px: usize,
+    ) -> Result<(usize, Option<String>, Option<String>), CoreError> {
+        let v = self.inner.compute_view(t0, t1, width_px)?;
+        Ok((v.series.len(), v.t_min_str, v.t_max_str))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compute_xy_for_test(
+        &self,
+        x_key: &str,
+        y_keys: &[String],
+        t0: f64,
+        t1: f64,
+        align_mode: &str,
+        max_points: usize,
+        grid_w: usize,
+        grid_h: usize,
+    ) -> Result<Vec<(String, Vec<f64>, Vec<f64>)>, CoreError> {
+        let res = self
+            .inner
+            .compute_xy_series(x_key, y_keys, t0, t1, align_mode, max_points, grid_w, grid_h)?;
+        Ok(res
+            .series
+            .into_iter()
+            .map(|s| (s.key, s.x, s.y))
+            .collect())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3613,6 +3852,7 @@ mod tests {
             stride: frame_cache::CLASSIC_STRIDE as u32,
             frames: raws.len() as u64,
             is_fd: false,
+            signal: None,
         }
     }
 
@@ -3717,6 +3957,7 @@ mod tests {
             stride: frame_cache::CLASSIC_STRIDE as u32,
             frames: n_frames,
             is_fd: false,
+            signal: None,
         };
         let sig_a = Arc::new(SignalPlan {
             name: "SigA".to_string(),
@@ -3804,6 +4045,7 @@ mod tests {
             stride: frame_cache::CLASSIC_STRIDE as u32,
             frames,
             is_fd: false,
+            signal: None,
         }
     }
 

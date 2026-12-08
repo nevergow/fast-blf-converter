@@ -1514,7 +1514,7 @@ def test_v091_rust_version_info_for_keys_and_xy_series(tmp_path: Path) -> None:
     """v0.9.1 回归：验证已安装的 Rust 扩展版本为 0.9.1，且 info_for_keys / xy_series / prefetch_status 字节进度可用。"""
     import fast_blf_core as core
 
-    assert core.version() == "0.9.1"
+    assert tuple(int(p) for p in core.version().split(".")[:3]) >= (0, 9, 1)
     blf = ROOT / "fixtures" / "multi_channel.blf"
     dbc = ROOT / "fixtures" / "demo.dbc"
     if not (blf.exists() and dbc.exists()):
@@ -1603,6 +1603,201 @@ def test_v4_streaming_partial_preview_and_core_hook(qapp, tmp_path: Path) -> Non
         assert ws._inline_notice.isVisible() is True
     finally:
         ws.close()
+
+
+def _build_synthetic_inca_dat(path: Path, date_str: str = "08:12:2026",
+                              time_str: str = "14:30:00", start_ts_ns: int = 0,
+                              utc_offset: int = 8) -> None:
+    """用标准 ASAM MDF 3.20 字节布局生成最小合规 INCA .dat 测试文件。"""
+    import struct
+
+    buf = bytearray()
+    # IDBLOCK (64 bytes)
+    buf.extend(b"MDF     3.20    INCA    ")
+    buf.extend(struct.pack("<HHHH", 0, 0, 320, 65001))
+    buf.extend(b"\x00" * (64 - len(buf)))
+
+    # HDBLOCK (208 bytes at offset 64)
+    hd_off = len(buf)
+    buf.extend(b"HD")
+    buf.extend(struct.pack("<H", 208))
+    hd_first_dg_pos = len(buf)
+    buf.extend(struct.pack("<IIIH", 0, 0, 0, 1))
+    buf.extend(date_str.encode("ascii").ljust(10, b"\x00")[:10])
+    buf.extend(time_str.encode("ascii").ljust(8, b"\x00")[:8])
+    buf.extend(b"\x00" * (hd_off + 164 - len(buf)))
+    buf.extend(struct.pack("<Qh", start_ts_ns, utc_offset))
+    buf.extend(b"\x00" * (hd_off + 208 - len(buf)))
+
+    def write_tx(text: str) -> int:
+        off = len(buf)
+        raw = text.encode("utf-8") + b"\x00"
+        buf.extend(b"TX")
+        buf.extend(struct.pack("<H", 4 + len(raw)))
+        buf.extend(raw)
+        return off
+
+    def write_cc(unit: str, offset: float = 0.0, factor: float = 1.0, linear: bool = False) -> int:
+        off = len(buf)
+        extra = struct.pack("<dd", offset, factor) if linear else b""
+        conv_type = 0 if linear else 65535
+        size_info = 2 if linear else 0
+        buf.extend(b"CC")
+        buf.extend(struct.pack("<HHdd", 46 + len(extra), 0, 0.0, 0.0))
+        buf.extend(unit.encode("utf-8").ljust(20, b"\x00")[:20])
+        buf.extend(struct.pack("<HH", conv_type, size_info))
+        buf.extend(extra)
+        return off
+
+    # DGBLOCK (28 bytes)
+    dg_off = len(buf)
+    struct.pack_into("<I", buf, hd_first_dg_pos, dg_off)
+    buf.extend(b"DG")
+    buf.extend(struct.pack("<H", 28))
+    buf.extend(struct.pack("<I", 0))  # next_dg
+    dg_first_cg_pos = len(buf)
+    buf.extend(struct.pack("<I", 0))  # first_cg
+    buf.extend(struct.pack("<I", 0))  # trigger
+    dg_data_pos = len(buf)
+    buf.extend(struct.pack("<I", 0))  # data_block
+    buf.extend(struct.pack("<HHI", 1, 0, 0))  # num_cgs=1, num_record_ids=0
+
+    cg_comment_off = write_tx("10ms")
+    cg_off = len(buf)
+    struct.pack_into("<I", buf, dg_first_cg_pos, cg_off)
+    # CGBLOCK (26 bytes): record_size = 8 (t f64) + 2 (u16) + 2 (i16) = 12
+    buf.extend(b"CG")
+    buf.extend(struct.pack("<H", 26))
+    buf.extend(struct.pack("<I", 0))
+    cg_first_cn_pos = len(buf)
+    buf.extend(struct.pack("<IIHHHHI", 0, cg_comment_off, 1, 3, 12, 4, 0)[:20])
+    # fix exact CGBLOCK length = 26 (2+2+4+4+4+2+2+2+4 = 26)
+    del buf[cg_off:]
+    buf.extend(b"CG")
+    buf.extend(struct.pack("<HII", 26, 0, 0))
+    cg_first_cn_pos = cg_off + 8
+    buf.extend(struct.pack("<IHHHI", cg_comment_off, 1, 3, 12, 4))
+
+    prev_cn_next: list[int | None] = [None]
+
+    def append_cn(ch_type: int, name: str, byte_off: int, nbits: int, dtype: int, cc_off: int) -> None:
+        ln_off = write_tx(name)
+        cn_off = len(buf)
+        if prev_cn_next[0] is None:
+            struct.pack_into("<I", buf, cg_first_cn_pos, cn_off)
+        else:
+            struct.pack_into("<I", buf, prev_cn_next[0], cn_off)
+        buf.extend(b"CN")
+        buf.extend(struct.pack("<H", 228))
+        next_pos = len(buf)
+        buf.extend(struct.pack("<IIIIIH", 0, cc_off, 0, 0, 0, ch_type))
+        buf.extend(name.encode("utf-8").ljust(32, b"\x00")[:32])
+        buf.extend(b"\x00" * 128)
+        buf.extend(struct.pack("<HHHHdddIIH", byte_off * 8, nbits, dtype, 0, 0.0, 0.0, 0.01, ln_off, 0, 0))
+        assert len(buf) - cn_off == 228
+        prev_cn_next[0] = next_pos
+
+    append_cn(1, "time", 0, 64, 3, write_cc("s"))
+    append_cn(0, "Eng_RPM", 8, 16, 0, write_cc("rpm", 0.0, 0.5, True))
+    append_cn(0, "Coolant_Temp", 10, 16, 1, write_cc("°C", -40.0, 0.1, True))
+
+    data_off = len(buf)
+    struct.pack_into("<I", buf, dg_data_pos, data_off)
+    samples = [
+        (0.00, 2000, 900),   # 1000 rpm, 50 °C
+        (0.01, 2400, 950),   # 1200 rpm, 55 °C
+        (0.02, 3000, 1000),  # 1500 rpm, 60 °C
+        (0.03, 3600, 1050),  # 1800 rpm, 65 °C
+    ]
+    for t_s, rpm_raw, temp_raw in samples:
+        buf.extend(struct.pack("<dHh", t_s, rpm_raw, temp_raw))
+    path.write_bytes(bytes(buf))
+
+
+def test_v010_inca_dat_end_to_end_scan_plot_convert_and_gui(qapp, tmp_path: Path, monkeypatch) -> None:
+    """v0.10.0 回归：INCA .dat（MDF 3.x）扫描、启动绝对时间、PlotSession 预览/X-Y、CSV 转换及 GUI 信号树展示。"""
+    import fast_blf_core as core
+
+    assert core.version() == "0.10.0"
+    dat = tmp_path / "inca_test.dat"
+    _build_synthetic_inca_dat(dat, "08:12:2026", "14:30:00", 0, 8)
+
+    # 1) Rust scan 无需 DBC 即可识别 INCA/MDF 虚拟通道 100 与启动时间
+    report = core.scan([str(dat)], {})
+    assert report["files"][0]["ok"] is True
+    ch100 = report["channels"].get("100")
+    assert ch100 is not None
+    assert ch100.get("source_type") == "mdf"
+    assert (ch100.get("start_time") or "").startswith("2026-12-08 14:30:00")
+    assert ch100["messages"][0]["name"] == "10ms"
+    sig_names = [s["name"] for s in ch100["messages"][0]["signals"]]
+    assert sig_names == ["Eng_RPM", "Coolant_Temp"]
+
+    # 2) PlotSession 绝对时间预览 + X-Y 轴取数
+    session = core.open_plot_session({
+        "blf_paths": [str(dat)],
+        "dbc_by_channel": {},
+        "selected": {"100": {"10ms": ["Eng_RPM", "Coolant_Temp"]}},
+        "time_format": "absolute",
+        "cache_dir": str(tmp_path / "cache"),
+        "cache_budget_mb": 64,
+    })
+    try:
+        info = session.info()
+        assert (info.get("t_min_str") or "").startswith("2026-12-08 14:30:00.000")
+        assert (info.get("t_max_str") or "").startswith("2026-12-08 14:30:00.030")
+        add_res = session.add_signals(["ch100/10ms/Eng_RPM", "ch100/10ms/Coolant_Temp"])
+        assert add_res["added"] == 2 and add_res["pending"] == 0
+        view = session.view(float(info["t_min"]), float(info["t_max"]), 200)
+        assert len(view["series"]) == 2
+        xy = session.xy_series(
+            "ch100/10ms/Eng_RPM",
+            ["ch100/10ms/Coolant_Temp"],
+            float(info["t_min"]),
+            float(info["t_max"]),
+            "zoh",
+            2000,
+            800,
+            600,
+        )
+        assert len(xy["series"]) == 1
+        assert abs(xy["series"][0]["x"][0] - 1000.0) < 1e-6
+        assert abs(xy["series"][0]["y"][-1] - 65.0) < 1e-6
+    finally:
+        session.close()
+
+    # 3) 批量转换导出 CSV（绝对时间）
+    out_dir = tmp_path / "csv_out"
+    conv = core.convert({
+        "blf_paths": [str(dat)],
+        "dbc_by_channel": {},
+        "selected": {"100": {"10ms": ["Eng_RPM", "Coolant_Temp"]}},
+        "split_by_message": True,
+        "resample_hz": None,
+        "export_format": "csv",
+        "out_dir": str(out_dir),
+        "temp_dir": str(tmp_path / "tmp"),
+        "time_format": "absolute",
+    })
+    assert len(conv["tables"]) == 1
+    csv_text = Path(conv["tables"][0]["path"]).read_text(encoding="utf-8")
+    assert "2026-12-08 14:30:00.000000" in csv_text
+    assert "2026-12-08 14:30:00.030000" in csv_text
+    assert "1800" in csv_text and "65" in csv_text
+
+    # 4) GUI 接受 .dat 导入并渲染 INCA / MDF (.dat) 专属通道（无"未绑定 DBC"提示）
+    theme_tokens.set_reduce_motion(True)
+    win = _make_window(tmp_path, monkeypatch)
+    try:
+        added = win.add_blf_paths([str(dat)])
+        assert added == 1
+        win._on_scan_ok(report)
+        qapp.processEvents()
+        ch_texts = [win.signal_model.item(r).text() for r in range(win.signal_model.rowCount())]
+        assert any("INCA / MDF (.dat)" in t and "未绑定 DBC" not in t for t in ch_texts)
+        assert win.build_selection() == {"100": {"10ms": ["Eng_RPM", "Coolant_Temp"]}}
+    finally:
+        win.close()
 
 
 

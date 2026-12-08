@@ -74,13 +74,27 @@ a = Analysis(
 pyz = PYZ(a.pure)
 
 
-# ---------------------------------------------------------------------- 图标 --
-# exe 资源图标（Windows 任务栏/资源管理器显示的那一张）。源图只有 gui/assets/icon.png，
-# .ico 由 scripts/make_icons.py 生成并随仓库提交，打包期只做引用、不做转换（不引入 Pillow）。
-# macOS 的 onedir 产物不是 .app，Dock 图标由 gui/main.py 的 apply_app_icon() 在运行时设，
-# 因此这里只在 Windows 上给 icon=（其他平台传 .ico 会被 PyInstaller 警告或忽略）。
+# ------------------------------------------------------------------ 图标与版本 --
+# Windows exe 用 icon.ico，macOS .app 用 icon.icns（均由 scripts/make_icons.py 随仓库提交）。
+import re as _re
+
+def _read_workspace_version(root: Path) -> str:
+    cargo = root / "Cargo.toml"
+    if cargo.is_file():
+        m = _re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo.read_text(encoding="utf-8"))
+        if m:
+            return m.group(1)
+    return "0.10.0"
+
+_APP_VERSION = _read_workspace_version(ROOT)
 _ICON_ICO = ROOT / "packaging" / "icon.ico"
-_EXE_ICON = str(_ICON_ICO) if sys.platform == "win32" and _ICON_ICO.is_file() else None
+_ICON_ICNS = ROOT / "packaging" / "icon.icns"
+if sys.platform == "win32" and _ICON_ICO.is_file():
+    _EXE_ICON = str(_ICON_ICO)
+elif sys.platform == "darwin" and _ICON_ICNS.is_file():
+    _EXE_ICON = str(_ICON_ICNS)
+else:
+    _EXE_ICON = None
 
 
 # ------------------------------------------------------------------ 可执行体 --
@@ -115,3 +129,20 @@ coll = COLLECT(
     upx_exclude=[],
     name="FastBLFConverter",
 )
+
+# macOS 生成标准 .app 捆绑包（Apple Silicon / Universal 均适用，支持 Retina 高清渲染）。
+if sys.platform == "darwin":
+    app = BUNDLE(
+        coll,
+        name="FastBLFConverter.app",
+        icon=str(_ICON_ICNS) if _ICON_ICNS.is_file() else None,
+        bundle_identifier="com.fastblf.converter",
+        info_plist={
+            "CFBundleName": "Fast BLF Converter",
+            "CFBundleDisplayName": "Fast BLF Converter",
+            "CFBundleShortVersionString": _APP_VERSION,
+            "CFBundleVersion": _APP_VERSION,
+            "NSHighResolutionCapable": True,
+            "LSMinimumSystemVersion": "12.0",
+        },
+    )

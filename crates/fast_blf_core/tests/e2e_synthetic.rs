@@ -6328,6 +6328,7 @@ fn fixb_b1_sort_segment_is_chunked_and_strictly_sorted() {
         stride: stride as u32,
         frames: FRAMES,
         is_fd: false,
+        signal: None,
     };
     let meta = fast_blf_core::CacheMeta {
         format_version: fast_blf_core::CACHE_FORMAT_VERSION.to_string(),
