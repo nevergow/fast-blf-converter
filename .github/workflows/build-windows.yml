@@ -177,7 +177,7 @@ jobs:
           retention-days: 30
 
   macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-latest
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
