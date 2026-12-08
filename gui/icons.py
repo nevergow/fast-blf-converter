@@ -410,6 +410,15 @@ def _draw_glyph(painter: QPainter, name: str, color: QColor, size: float) -> Non
         painter.drawRoundedRect(QRectF(3.5, 4.5, 17, 15), 2.5, 2.5)
         painter.drawLine(QPointF(9.2, 4.5), QPointF(9.2, 19.5))
 
+    elif name == "panel-right":
+        painter.drawRoundedRect(QRectF(3.5, 4.5, 17, 15), 2.5, 2.5)
+        painter.drawLine(QPointF(14.8, 4.5), QPointF(14.8, 19.5))
+
+    elif name == "cursor-line":
+        painter.drawLine(QPointF(12.0, 3.5), QPointF(12.0, 20.5))
+        painter.drawRoundedRect(QRectF(8.5, 4.0, 7.0, 5.2), 1.5, 1.5)
+        painter.drawEllipse(QPointF(12.0, 14.5), 2.0, 2.0)
+
     elif name == "fit-all":
         tl = QPainterPath()
         tl.moveTo(4.5, 9)

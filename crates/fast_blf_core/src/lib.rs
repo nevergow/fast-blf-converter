@@ -219,6 +219,85 @@ impl ProgressThrottle {
         }
     }
 
+    /// 推送渐进式流式预览快照（不阻塞缓存落盘，供 GUI 边加载边出图）。
+    pub fn emit_partial_preview(
+        &self,
+        snap: frame_cache::PartialPreviewSnapshot,
+        time_format: TimeFormat,
+    ) {
+        let Some(callback) = self.callback.as_ref() else {
+            return;
+        };
+        let bytes_done_val = if self.bytes_total > 0 {
+            self.bytes_done.load(Ordering::Relaxed).min(self.bytes_total)
+        } else {
+            0
+        };
+        let done_files = self.files_done.load(Ordering::Relaxed);
+        let t0_raw = snap.t_min;
+        let t1_raw = snap.t_max;
+        let convert_t = |raw: f64| -> f64 {
+            match time_format {
+                TimeFormat::RelativeS => raw - t0_raw,
+                TimeFormat::RelativeMs => (raw - t0_raw) * 1000.0,
+                TimeFormat::UnixS => raw,
+                TimeFormat::Absolute => raw - t0_raw,
+            }
+        };
+        let t_min_out = convert_t(t0_raw);
+        let t_max_out = convert_t(t1_raw);
+        let t_min_str: Option<String> = snap.abs_min_micros.and_then(|us| {
+            let secs = us.div_euclid(1_000_000);
+            let sub_us = us.rem_euclid(1_000_000) as u32;
+            chrono::DateTime::from_timestamp(secs, sub_us * 1000)
+                .map(|dt| dt.format("%Y-%m-%d %H:%M:%S%.6f").to_string())
+        });
+
+        let called = Python::attach(|py| -> PyResult<()> {
+            let event = PyDict::new(py);
+            event.set_item("phase", 1u8)?;
+            event.set_item("stage", "preview_chunk")?;
+            event.set_item("done", done_files)?;
+            event.set_item("total", self.files_total)?;
+            event.set_item("bytes_done", bytes_done_val)?;
+            event.set_item("bytes_total", self.bytes_total)?;
+
+            let pv = PyDict::new(py);
+            pv.set_item("t_min", t_min_out)?;
+            pv.set_item("t_max", t_max_out)?;
+            pv.set_item("raw_min", t0_raw)?;
+            pv.set_item("raw_max", t1_raw)?;
+            pv.set_item("t_min_str", t_min_str.as_deref())?;
+            pv.set_item("t_max_str", py.None())?;
+            let series_list = PyList::empty(py);
+            for s in &snap.series {
+                let sd = PyDict::new(py);
+                sd.set_item("key", &s.key)?;
+                sd.set_item("channel", s.channel)?;
+                sd.set_item("message", &s.message)?;
+                sd.set_item("signal", &s.signal)?;
+                sd.set_item("unit", &s.unit)?;
+                let t_vec: Vec<f64> = s.t.iter().map(|&v| convert_t(v)).collect();
+                sd.set_item("t", t_vec)?;
+                sd.set_item("min", &s.min)?;
+                sd.set_item("max", &s.max)?;
+                sd.set_item("mean", &s.mean)?;
+                series_list.append(sd)?;
+            }
+            pv.set_item("series", series_list)?;
+            event.set_item("partial_preview", pv)?;
+            callback.call1(py, (event,))?;
+            Ok(())
+        });
+        if let Err(err) = called {
+            let message = format!("渐进预览回调异常（已忽略）：{err}");
+            let lowered = message.to_ascii_lowercase();
+            if lowered.contains("cancel") || message.contains("取消") {
+                self.cancel.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
     /// 取消标志（共享给 exporter，在 phase 2 行块边界检查）。
     pub fn cancel_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancel)
@@ -1382,6 +1461,7 @@ pub fn open_plot_session(
     let cache_dir: Option<String> = config_optional(config, "cache_dir", None)?;
     let cache_budget_mb: u64 =
         config_optional(config, "cache_budget_mb", frame_cache::DEFAULT_CACHE_BUDGET_MB)?;
+    let preview_keys: Vec<String> = config_optional(config, "preview_keys", Vec::new())?;
 
     let mut dbc_map: BTreeMap<u32, PathBuf> = BTreeMap::new();
     for (channel, path) in dbc_raw {
@@ -1424,7 +1504,9 @@ pub fn open_plot_session(
     let session = py.detach(move || {
         let throttle_emit = Arc::clone(&throttle);
         let throttle_bytes = Arc::clone(&throttle);
+        let throttle_preview = Arc::clone(&throttle);
         let abort_flag = Arc::clone(&cancel_flag);
+        let fmt_for_preview = session_config.time_format;
         let emit = move |payload: Progress| {
             if payload.phase == 1 {
                 throttle_emit.emit_decode(payload);
@@ -1435,9 +1517,19 @@ pub fn open_plot_session(
         let on_bytes = move |delta: u64| {
             throttle_bytes.add_bytes(delta);
         };
+        let on_preview = move |snap: frame_cache::PartialPreviewSnapshot| {
+            throttle_preview.emit_partial_preview(snap, fmt_for_preview);
+        };
         let abort = move || abort_flag.load(Ordering::Relaxed);
         match catch_unwind(AssertUnwindSafe(|| {
-            plot_session::open_session_cancellable(session_config, &emit, &on_bytes, &abort)
+            plot_session::open_session_cancellable(
+                session_config,
+                &emit,
+                &on_bytes,
+                &abort,
+                &preview_keys,
+                &on_preview,
+            )
         })) {
             Ok(res) => res,
             Err(payload) => Err(CoreError::export_internal(format!(

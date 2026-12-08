@@ -596,7 +596,7 @@ def test_bug1_curve_stays_visible_when_zoomed_between_samples(qapp) -> None:
 def test_bug2_and_bug6_preview_splitters_and_blf_panel_prominent(
     qapp, tmp_path: Path, monkeypatch
 ) -> None:
-    """Bug #2 & #6 回归：预览侧栏支持横向/纵向拖拽缩放，BLF 文件栏默认展开且与 DBC 栏平级。"""
+    """Bug #2 & #6 回归：预览左侧栏仅保留 BLF + DBC 两栏，右侧图例栏支持拖拽缩放。"""
     theme_tokens.set_reduce_motion(True)
     win = _make_window(tmp_path, monkeypatch)
     try:
@@ -606,10 +606,11 @@ def test_bug2_and_bug6_preview_splitters_and_blf_panel_prominent(
         qapp.processEvents()
 
         assert win.preview_splitter.count() == 2
-        assert win.preview_sidebar_splitter.count() == 3
+        assert win.preview_sidebar_splitter.count() == 2
         assert win.blf_panel.isVisible() is True
         assert win.dbc_side_panel.isVisible() is True
         assert win.selected_panel.isVisible() is True
+        assert win.selected_panel.parentWidget() is win.preview_workspace._right_splitter
         assert win.btn_blf_accordion_add.isVisible() is True
 
         # 验证水平与垂直 splitter 均可拖拽调尺寸
@@ -617,10 +618,10 @@ def test_bug2_and_bug6_preview_splitters_and_blf_panel_prominent(
         qapp.processEvents()
         assert win.preview_sidebar.width() >= 340
 
-        win.preview_sidebar_splitter.setSizes([180, 280, 260])
+        win.preview_sidebar_splitter.setSizes([180, 480])
         qapp.processEvents()
         assert win.blf_panel.height() >= 140
-        assert win.selected_panel.height() >= 200
+        assert win.dbc_side_panel.height() >= 300
     finally:
         win.close()
 
@@ -843,36 +844,35 @@ def test_ux_collapsible_sidebar_sections_and_ergonomics(
         win.show()
         qapp.processEvents()
 
-        # 默认三栏全部展开
+        # 默认左侧两栏与右侧图例均展开
         assert win.is_sidebar_section_collapsed("blf") is False
         assert win.is_sidebar_section_collapsed("dbc") is False
-        assert win.is_sidebar_section_collapsed("selected") is False
+        assert win.preview_workspace.is_legend_visible() is True
 
-        # 折叠 BLF 与 DBC：高度缩至 34px 标题栏，主体隐藏，释放空间给已选信号栏
+        # 折叠 BLF：高度缩至 34px 标题栏，释放全部空间给 DBC 栏
         win.set_sidebar_section_collapsed("blf", True)
-        win.set_sidebar_section_collapsed("dbc", True)
         qapp.processEvents()
         assert win.blf_panel.height() <= 36
         assert win._blf_side_stack.isVisible() is False
+        assert win.dbc_side_panel.height() >= 450
+
+        # 折叠 DBC 后再 Ctrl+F：自动展开已折叠的 DBC 栏
+        win.set_sidebar_section_collapsed("dbc", True)
+        qapp.processEvents()
         assert win.dbc_side_panel.height() <= 36
         assert win.dbc_side_body.isVisible() is False
-        assert win.selected_panel.height() >= 450
-
-        # Ctrl+F 搜索时自动展开已折叠的 DBC 栏
         win._focus_search_edit()
         qapp.processEvents()
         assert win.is_sidebar_section_collapsed("dbc") is False
         assert win.dbc_side_body.isVisible() is True
 
-        # 折叠再展开「已选信号」栏
-        win.selected_panel.btn_collapse.click()
+        # 右侧图例栏可一键收起与恢复
+        win.preview_workspace.set_legend_visible(False)
         qapp.processEvents()
-        assert win.is_sidebar_section_collapsed("selected") is True
-        assert win.selected_panel.height() <= 36
-        win.selected_panel.btn_collapse.click()
+        assert win.preview_workspace.is_legend_visible() is False
+        win.preview_workspace.set_legend_visible(True)
         qapp.processEvents()
-        assert win.is_sidebar_section_collapsed("selected") is False
-        assert win.selected_panel.height() >= 110
+        assert win.preview_workspace.is_legend_visible() is True
 
         # +DBC 快捷按钮：Ch1 已绑定时自动选首个未绑定通道 Ch2
         picked: list[int] = []
@@ -984,7 +984,7 @@ def test_ux_manual_parse_buttons_and_single_dbc_parse(
 def test_bug1_collapse_all_three_sidebar_sections_stays_pinned_top(
     qapp, tmp_path: Path, monkeypatch
 ) -> None:
-    """Bug 1：同时折叠 BLF、DBC、已选信号三栏时，三栏紧贴顶部（y≈0）不下移，且展开后正常恢复。"""
+    """Bug 1：同时折叠左侧 BLF 与 DBC 两栏时，标题栏紧贴顶部（y≈0）不下移，且展开后正常恢复。"""
     theme_tokens.set_reduce_motion(True)
     win = _make_window(tmp_path, monkeypatch)
     try:
@@ -995,20 +995,18 @@ def test_bug1_collapse_all_three_sidebar_sections_stays_pinned_top(
 
         win.set_sidebar_section_collapsed("blf", True)
         win.set_sidebar_section_collapsed("dbc", True)
-        win.set_sidebar_section_collapsed("selected", True)
         qapp.processEvents()
 
         assert win.blf_panel.y() <= 4
         assert win.blf_panel.height() <= 36
         assert win.dbc_side_panel.height() <= 36
-        assert win.selected_panel.height() <= 36
         assert win.preview_sidebar_splitter.y() <= 4
-        assert win.preview_sidebar_splitter.height() <= 130
+        assert win.preview_sidebar_splitter.height() <= 96
 
         # 重新展开任一栏：底部占位隐藏，分栏恢复占满侧栏高度
         win.set_sidebar_section_collapsed("dbc", False)
         qapp.processEvents()
-        assert win.dbc_side_panel.height() >= 140
+        assert win.dbc_side_panel.height() >= 160
         assert win.preview_sidebar_splitter.height() >= 400
     finally:
         win.close()
@@ -1142,6 +1140,250 @@ def test_bug10_axis_wheel_zoom_both_in_and_out(qapp) -> None:
     canvas.wheel_at(x_center, +120)
     x_back_span = canvas._view[1] - canvas._view[0]
     assert x_back_span < x_out_span * 0.9, "X 轴滚轮放大未生效"
+
+
+def test_v4_unit_lanes_mode_groups_same_units(qapp) -> None:
+    """第 4 种显示模式：同单位合并（unit_lanes）将相同单位曲线融合至同一子图共享 Y 轴。"""
+    ws = plot_view.PreviewWorkspace()
+    try:
+        ws.resize(1100, 680)
+        ws.set_static_data({
+            "t_min": 0.0, "t_max": 10.0, "t_min_str": "", "t_max_str": "",
+            "series": [
+                {"channel": 1, "message": "M", "signal": "SpeedA", "unit": "km/h",
+                 "t": [0.0, 5.0, 10.0], "min": [0.0, 50.0, 100.0],
+                 "max": [0.0, 50.0, 100.0], "mean": [0.0, 50.0, 100.0]},
+                {"channel": 1, "message": "M", "signal": "SpeedB", "unit": "km/h",
+                 "t": [0.0, 5.0, 10.0], "min": [10.0, 80.0, 120.0],
+                 "max": [10.0, 80.0, 120.0], "mean": [10.0, 80.0, 120.0]},
+                {"channel": 1, "message": "M", "signal": "Temp", "unit": "degC",
+                 "t": [0.0, 5.0, 10.0], "min": [20.0, 25.0, 30.0],
+                 "max": [20.0, 25.0, 30.0], "mean": [20.0, 25.0, 30.0]},
+            ],
+        })
+        ws.show()
+        qapp.processEvents()
+
+        assert "unit_lanes" in ws._mode_buttons
+        before_calls = ws.canvas.view_call_count
+        ws.apply_mode("unit_lanes")
+        qapp.processEvents()
+        assert ws.canvas.mode == "unit_lanes"
+        assert ws.canvas.view_call_count == before_calls
+
+        groups = ws.canvas._unit_groups()
+        assert len(groups) == 2
+        assert groups[0][0] == "km/h" and len(groups[0][1]) == 2
+        assert groups[1][0] == "degC" and len(groups[1][1]) == 1
+
+        # 同单位曲线共享相同子图矩形与相同 Y 量程
+        k_a, k_b = groups[0][1]
+        assert ws.canvas._rect_for_key(k_a) == ws.canvas._rect_for_key(k_b)
+        assert ws.canvas.effective_y_range(k_a) == ws.canvas.effective_y_range(k_b)
+        # 渲染无异常
+        pm = ws.canvas.grab()
+        assert not pm.isNull()
+    finally:
+        ws.close()
+
+
+def test_v4_absolute_time_cross_day_axis_and_delta(qapp) -> None:
+    """CANalyzer 风格绝对时间 X 轴：跨天自动检测、带日期刻度与跨天 Δt 格式。"""
+    # 跨 2 天（2026-12-07 20:00:00 -> 2026-12-09 20:00:00，共 172800 秒）
+    assert plot_view._format_delta_time(172800.0 + 3661.5).startswith("+2d 01:01:01.5")
+    tick_with_date = plot_view.format_tick_time(
+        86400.0 + 3600.0, "absolute", "2026-12-07 20:00:00.000000",
+        decimals=0, include_date=True,
+    )
+    assert tick_with_date == "12-08 21:00:00"
+
+    canvas = plot_view.PlotCanvas(time_format="absolute")
+    try:
+        canvas.resize(900, 420)
+        canvas.set_static_data({
+            "t_min": 0.0, "t_max": 172800.0,
+            "t_min_str": "2026-12-07 20:00:00.000000",
+            "t_max_str": "2026-12-09 20:00:00.000000",
+            "series": [
+                {"channel": 1, "message": "M", "signal": "Volt", "unit": "V",
+                 "t": [0.0, 86400.0, 172800.0],
+                 "min": [12.0, 13.0, 12.5], "max": [12.0, 13.0, 12.5], "mean": [12.0, 13.0, 12.5]},
+            ],
+        }, time_format="absolute", max_initial=None)
+        canvas.set_view_window(0.0, 172800.0, coarse=False, push_undo=False)
+        assert canvas._view_is_cross_day() is True
+        pm = canvas.grab()
+        assert not pm.isNull()
+    finally:
+        canvas.close()
+
+
+def test_v4_pure_drag_single_and_ab_cursors_no_click_jump(qapp) -> None:
+    """单游尺 C 与 A/B 双游标均采用纯拖拽（空白点击不跳位），且实时刷新右侧图例 Y 值列。"""
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QMouseEvent
+
+    ws = plot_view.PreviewWorkspace()
+    try:
+        ws.resize(1100, 680)
+        ws.set_static_data({
+            "t_min": 0.0, "t_max": 10.0, "t_min_str": "", "t_max_str": "",
+            "series": [
+                {"channel": 1, "message": "M", "signal": "Sig1", "unit": "V",
+                 "t": [0.0, 2.5, 5.0, 7.5, 10.0],
+                 "min": [0.0, 25.0, 50.0, 75.0, 100.0],
+                 "max": [0.0, 25.0, 50.0, 75.0, 100.0],
+                 "mean": [0.0, 25.0, 50.0, 75.0, 100.0]},
+            ],
+        })
+        ws.selected_panel.set_items([
+            {"key": "ch1/M/Sig1", "signal": "Sig1", "unit": "V", "channel": 1,
+             "message": "M", "color": "#4FC3F7", "visible": True, "pending": False},
+        ], session_active=True)
+        ws.canvas.set_view_window(0.0, 10.0, coarse=False, push_undo=False)
+        ws.show()
+        qapp.processEvents()
+
+        # 1) 开启单游尺 C → 自动置于视口中点 5.0
+        ws.btn_single_cursor.setChecked(True)
+        qapp.processEvents()
+        assert ws.canvas._cursor_c is not None
+        assert abs(ws.canvas._cursor_c - 5.0) < 0.05
+        assert ws.selected_panel._cursor_bar.isVisible() is True
+        item = ws.selected_panel._items_by_key["ch1/M/Sig1"]
+        assert "50" in str(item.data(plot_view._SEL_VAL_ROLE))
+
+        # 2) 开启 A/B 游标 → 自动置于 25% 与 75%，不强弹底部抽屉
+        ws.btn_ab.setChecked(True)
+        qapp.processEvents()
+        assert ws.canvas._cursor_a is not None and abs(ws.canvas._cursor_a - 2.5) < 0.05
+        assert ws.canvas._cursor_b is not None and abs(ws.canvas._cursor_b - 7.5) < 0.05
+        assert ws.drawer.is_open() is False
+
+        # 3) 点击画布空白处（t≈1.0，远离 A/B/C）：绝不跳动 A / B / C 坐标！
+        rect = ws.canvas._time_rect()
+        blank_x = rect.left() + 0.08 * rect.width()
+        blank_pt = QPointF(blank_x, rect.center().y())
+        ev_down = QMouseEvent(
+            QEvent.Type.MouseButtonPress, blank_pt, blank_pt,
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        )
+        ev_up = QMouseEvent(
+            QEvent.Type.MouseButtonRelease, blank_pt, blank_pt,
+            Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+        )
+        ws.canvas.mousePressEvent(ev_down)
+        ws.canvas.mouseReleaseEvent(ev_up)
+        assert abs(ws.canvas._cursor_a - 2.5) < 0.05
+        assert abs(ws.canvas._cursor_b - 7.5) < 0.05
+        assert abs(ws.canvas._cursor_c - 5.0) < 0.05
+
+        # 4) 直接拖动游标 C 竖线到 t≈9.0 → C 平滑跟手移动并更新右侧 Y 值列
+        c_x = rect.left() + 0.5 * rect.width()
+        target_x = rect.left() + 0.9 * rect.width()
+        start_pt = QPointF(c_x, rect.center().y())
+        end_pt = QPointF(target_x, rect.center().y())
+        ws.canvas.mousePressEvent(QMouseEvent(
+            QEvent.Type.MouseButtonPress, start_pt, start_pt,
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        ))
+        ws.canvas.mouseMoveEvent(QMouseEvent(
+            QEvent.Type.MouseMove, end_pt, end_pt,
+            Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        ))
+        ws.canvas.mouseReleaseEvent(QMouseEvent(
+            QEvent.Type.MouseButtonRelease, end_pt, end_pt,
+            Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+        ))
+        assert abs(ws.canvas._cursor_c - 9.0) < 0.2
+    finally:
+        ws.close()
+
+
+def test_v4_right_legend_square_swatch_and_ondemand_style(qapp) -> None:
+    """右侧图例采用正方形色块，样式设置默认隐藏、点击 ⚙ 后按需展开。"""
+    from PySide6.QtCore import QRect
+
+    sample_rect = QRect(0, 0, 280, plot_view._SelectedSignalDelegate.ROW_H)
+    dot = plot_view._SelectedSignalDelegate.dot_rect(sample_rect)
+    assert dot.width() == dot.height() and dot.width() >= 10
+
+    ws = plot_view.PreviewWorkspace()
+    try:
+        ws.resize(1100, 680)
+        ws.set_static_data({
+            "t_min": 0.0, "t_max": 5.0, "t_min_str": "", "t_max_str": "",
+            "series": [
+                {"channel": 1, "message": "M", "signal": "RPM", "unit": "rpm",
+                 "t": [0.0, 5.0], "min": [800.0, 2400.0], "max": [800.0, 2400.0], "mean": [800.0, 2400.0]},
+            ],
+        })
+        ws.show()
+        qapp.processEvents()
+        # 默认不展开样式设置，保持右侧列表简洁
+        assert ws.drawer.is_open() is False
+        # 点击某行 ⚙ 按需展开样式抽屉并定位到该信号
+        ws.selected_panel.style_requested.emit("ch1/M/RPM")
+        qapp.processEvents()
+        assert ws.drawer.is_open() is True
+        assert ws.drawer.active_page() == "style"
+        # 再次点击收起
+        ws.selected_panel.style_toggle_requested.emit()
+        qapp.processEvents()
+        assert ws.drawer.is_open() is False
+    finally:
+        ws.close()
+
+
+def test_v4_streaming_partial_preview_and_core_hook(qapp, tmp_path: Path) -> None:
+    """流式预览：Rust open_plot_session 在建缓存阶段发出 preview_chunk，画布提前显示并平滑更新。"""
+    import fast_blf_core as core
+
+    blf = ROOT / "fixtures" / "timefmt.blf"
+    dbc = ROOT / "fixtures" / "timefmt.dbc"
+    if not (blf.exists() and dbc.exists()):
+        pytest.skip("缺少示例夹具")
+
+    # 1) 验证 Rust 侧带 preview_keys 打开会话正常，且发出 preview_chunk 流式预览数据
+    events: list[dict] = []
+    cfg = {
+        "blf_paths": [str(blf)],
+        "dbc_by_channel": {1: str(dbc)},
+        "selected": {},
+        "time_format": "relative_s",
+        "cache_dir": str(tmp_path / "cache"),
+        "cache_budget_mb": 128,
+        "preview_keys": [],
+    }
+    # 先快速拿一个有效 key
+    s0 = core.open_plot_session(cfg)
+    info0 = s0.info()
+    first_keys = [str(sig["key"]) for sig in (info0.get("signals") or []) if sig.get("key")][:3]
+    s0.close()
+
+    cfg2 = dict(cfg)
+    cfg2["cache_dir"] = str(tmp_path / "cache_stream")
+    cfg2["preview_keys"] = first_keys
+    s1 = core.open_plot_session(cfg2, lambda p: events.append(dict(p)))
+    s1.close()
+    chunks = [e for e in events if e.get("stage") == "preview_chunk" and isinstance(e.get("partial_preview"), dict)]
+    assert chunks, "未收到 Rust 流式 preview_chunk 回调"
+    partial = chunks[-1]["partial_preview"]
+    assert partial.get("series"), "partial_preview 应包含至少一条降采样曲线"
+
+    # 2) 验证 PreviewWorkspace.update_streaming_preview 能在最终 session 就绪前渲染画布
+    ws = plot_view.PreviewWorkspace()
+    try:
+        ws.resize(1000, 620)
+        ws.show()
+        ws.update_streaming_preview(partial, notice_text="后台加载中 50% · 曲线已提前显示")
+        qapp.processEvents()
+        assert ws._stage_stack.currentIndex() == 1
+        assert ws.canvas.visible_count() >= 1
+        assert ws._inline_notice.isVisible() is True
+    finally:
+        ws.close()
+
 
 
 

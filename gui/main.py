@@ -1598,11 +1598,11 @@ class MainWindow(QMainWindow):
         self._preview_sidebar_open: bool = True
         self._preview_sidebar_width: int = self._PREVIEW_SIDEBAR_WIDTH
         self._plot_maximized: bool = False
-        self._pre_max_state: tuple[bool, str | None] = (True, None)
+        self._pre_max_state: tuple[bool, bool, str | None] = (True, True, None)
         self._blf_accordion_open: bool = True
-        self._sidebar_collapsed: dict[str, bool] = {"blf": False, "dbc": False, "selected": False}
-        self._sidebar_saved_heights: dict[str, int] = {"blf": 138, "dbc": 330, "selected": 230}
-        self._sidebar_min_heights: dict[str, int] = {"blf": 92, "dbc": 140, "selected": 110}
+        self._sidebar_collapsed: dict[str, bool] = {"blf": False, "dbc": False}
+        self._sidebar_saved_heights: dict[str, int] = {"blf": 160, "dbc": 520}
+        self._sidebar_min_heights: dict[str, int] = {"blf": 92, "dbc": 160}
         self._selected_order: list[str] = []
         self._pre_load_visible: dict[str, bool] = {}
         self._rescan_pending: bool = False
@@ -2150,18 +2150,12 @@ class MainWindow(QMainWindow):
         dbc_v.addWidget(self.dbc_side_body, 1)
         self.preview_sidebar_splitter.addWidget(self.dbc_side_panel)
 
-        # ---- 栏 3：独立「已选信号」管理栏（支持折叠、全显、改色、双击独奏、拖入添加、拖拽排序） ----
-        self.selected_panel = SelectedSignalsPanel(self.preview_sidebar_splitter)
-        self.selected_panel.setMinimumHeight(self._sidebar_min_heights["selected"])
-        self.preview_sidebar_splitter.addWidget(self.selected_panel)
-
         self.preview_sidebar_splitter.setStretchFactor(0, 0)
-        self.preview_sidebar_splitter.setStretchFactor(1, 3)
-        self.preview_sidebar_splitter.setStretchFactor(2, 2)
-        self.preview_sidebar_splitter.setSizes([138, 330, 230])
+        self.preview_sidebar_splitter.setStretchFactor(1, 1)
+        self.preview_sidebar_splitter.setSizes([160, 520])
 
         side_outer.addWidget(self.preview_sidebar_splitter, 1)
-        # 底部弹性占位：仅在三栏全部折叠时显身，保证三栏标题栏紧贴顶部不整体下移。
+        # 底部弹性占位：两栏全部折叠时显身，保证两栏标题栏紧贴顶部不整体下移。
         self._preview_sidebar_bottom_fill = QWidget(self.preview_sidebar)
         self._preview_sidebar_bottom_fill.setObjectName("previewSidebarBottomFill")
         self._preview_sidebar_bottom_fill.setStyleSheet("background: transparent;")
@@ -2169,13 +2163,14 @@ class MainWindow(QMainWindow):
         side_outer.addWidget(self._preview_sidebar_bottom_fill, 0)
         self.preview_splitter.addWidget(self.preview_sidebar)
 
-        # 右侧嵌入波形工作区（直到底边，零底栏）
+        # 右侧嵌入波形工作区（含中央画布 + 右侧 CANalyzer 风格图例与按需样式面板）
         self.preview_workspace = PreviewWorkspace(
             time_format="relative_s",
             time_format_choices=TIME_FORMAT_CHOICES,
             cache_budget_mb=self.preview_cache_budget_mb,
             parent=self.preview_splitter,
         )
+        self.selected_panel = self.preview_workspace.selected_panel
         self.preview_splitter.addWidget(self.preview_workspace)
         self.preview_splitter.setStretchFactor(0, 0)
         self.preview_splitter.setStretchFactor(1, 1)
@@ -2932,7 +2927,7 @@ class MainWindow(QMainWindow):
         self._set_preview_sidebar_open(not self._preview_sidebar_open, animate=True)
 
     def _toggle_plot_maximize(self, maximize: bool | None = None) -> None:
-        """预览模式一键最大化 / 还原曲线画布（同步收起或恢复左信号栏与右侧抽屉）。"""
+        """预览模式一键最大化 / 还原曲线画布（同步收起或恢复左信号栏与右侧图例/样式抽屉）。"""
         target = (not self._plot_maximized) if maximize is None else bool(maximize)
         if target == self._plot_maximized:
             self.preview_workspace.set_maximized(self._plot_maximized)
@@ -2940,20 +2935,25 @@ class MainWindow(QMainWindow):
         if target:
             drawer = self.preview_workspace.drawer
             saved_page = drawer.active_page() if drawer.is_open() else None
-            self._pre_max_state = (self._preview_sidebar_open, saved_page)
+            saved_legend = self.preview_workspace.is_legend_visible()
+            self._pre_max_state = (self._preview_sidebar_open, saved_legend, saved_page)
             self._plot_maximized = True
             self.preview_workspace.set_maximized(True)
             if self._preview_sidebar_open:
                 self._set_preview_sidebar_open(False, animate=True)
             if drawer.is_open():
                 drawer.close_drawer(animate=True)
+            if saved_legend:
+                self.preview_workspace.set_legend_visible(False)
         else:
             self._plot_maximized = False
             self.preview_workspace.set_maximized(False)
-            prev_sidebar, prev_page = self._pre_max_state
-            if not prev_sidebar and prev_page is None:
+            prev_sidebar, prev_legend, prev_page = self._pre_max_state
+            if not prev_sidebar and not prev_legend and prev_page is None:
                 prev_sidebar = True
+                prev_legend = True
             self._set_preview_sidebar_open(prev_sidebar, animate=True)
+            self.preview_workspace.set_legend_visible(prev_legend or bool(prev_page))
             if prev_page:
                 self.preview_workspace.drawer.open_page(prev_page, animate=True)
 
@@ -2972,21 +2972,25 @@ class MainWindow(QMainWindow):
         return {
             "blf": (self.blf_panel, self._blf_side_stack, self.btn_blf_collapse),
             "dbc": (self.dbc_side_panel, self.dbc_side_body, self.btn_dbc_collapse),
-            "selected": (self.selected_panel, None, self.selected_panel.btn_collapse),
         }
 
     def is_sidebar_section_collapsed(self, section: str) -> bool:
+        if section == "selected":
+            return self.selected_panel.is_collapsed()
         return bool(self._sidebar_collapsed.get(section, False))
 
     def set_sidebar_section_collapsed(self, section: str, collapsed: bool) -> None:
-        """折叠或展开预览侧栏中的指定分区（blf / dbc / selected），智能重分配垂直分栏高度。"""
+        """折叠或展开预览左侧栏中的指定分区（blf / dbc），智能重分配垂直分栏高度。"""
+        if section == "selected":
+            self.selected_panel.set_collapsed(bool(collapsed), emit=False)
+            return
         if section not in self._sidebar_collapsed:
             return
         flag = bool(collapsed)
         widgets = self._sidebar_section_widgets()
-        order = ("blf", "dbc", "selected")
+        order = ("blf", "dbc")
         cur_sizes = list(self.preview_sidebar_splitter.sizes())
-        if len(cur_sizes) == 3:
+        if len(cur_sizes) == len(order):
             for idx, name in enumerate(order):
                 if not self._sidebar_collapsed[name] and cur_sizes[idx] > 48:
                     self._sidebar_saved_heights[name] = int(cur_sizes[idx])
@@ -2994,12 +2998,9 @@ class MainWindow(QMainWindow):
         self._sidebar_collapsed[section] = flag
         panel, body, btn = widgets[section]
         header_h = 34
-        if section == "selected":
-            self.selected_panel.set_collapsed(flag, emit=False)
-        else:
-            if body is not None:
-                body.setVisible(not flag)
-            btn.setIcon(ui_icons.icon("chevron-right" if flag else "chevron-down", size=12))
+        if body is not None:
+            body.setVisible(not flag)
+        btn.setIcon(ui_icons.icon("chevron-right" if flag else "chevron-down", size=12))
 
         if flag:
             panel.setMinimumHeight(header_h)
@@ -3012,10 +3013,10 @@ class MainWindow(QMainWindow):
         bottom_fill = getattr(self, "_preview_sidebar_bottom_fill", None)
         side_lay = getattr(self, "_preview_sidebar_layout", None)
         if not expanded:
-            # 三栏全部折叠：锁定分栏器高度并展开底部占位，避免 QSplitter 把三栏整体下移露出上方空白。
-            collapsed_h = header_h * 3 + self.preview_sidebar_splitter.handleWidth() * 2
+            # 两栏全部折叠：锁定分栏器高度并展开底部占位，保证两栏标题栏紧贴顶部不整体下移。
+            collapsed_h = header_h * len(order) + self.preview_sidebar_splitter.handleWidth() * (len(order) - 1)
             self.preview_sidebar_splitter.setMaximumHeight(collapsed_h)
-            self.preview_sidebar_splitter.setSizes([header_h, header_h, header_h])
+            self.preview_sidebar_splitter.setSizes([header_h, header_h])
             if bottom_fill is not None and side_lay is not None:
                 bottom_fill.setVisible(True)
                 side_lay.setStretchFactor(self.preview_sidebar_splitter, 0)
@@ -3031,8 +3032,8 @@ class MainWindow(QMainWindow):
         sidebar_h = self.preview_sidebar.height() if self.preview_sidebar.height() > 160 else 0
         total_h = (
             sum(cur_sizes)
-            if len(cur_sizes) == 3 and sum(cur_sizes) > 160
-            else max(420, sidebar_h or self.preview_sidebar_splitter.height() or 698)
+            if len(cur_sizes) == len(order) and sum(cur_sizes) > 160
+            else max(420, sidebar_h or self.preview_sidebar_splitter.height() or 680)
         )
         new_sizes = [header_h if self._sidebar_collapsed[name] else 0 for name in order]
         used = sum(new_sizes)
@@ -3295,12 +3296,9 @@ class MainWindow(QMainWindow):
         self.act_settings.triggered.connect(self.open_settings_dialog)
         self.act_open_logs.triggered.connect(self.open_log_dir)
 
-        # 预览侧栏（三栏可拖拽/可折叠分栏：BLF 文件 / DBC 信号 / 已选信号） + 嵌入 PreviewWorkspace
+        # 预览左侧栏（双栏可拖拽/可折叠分栏：BLF 文件 / DBC 信号） + 嵌入 PreviewWorkspace（含右侧图例）
         self.btn_blf_collapse.clicked.connect(lambda: self._toggle_sidebar_section("blf"))
         self.btn_dbc_collapse.clicked.connect(lambda: self._toggle_sidebar_section("dbc"))
-        self.selected_panel.collapse_toggled.connect(
-            lambda flag: self.set_sidebar_section_collapsed("selected", flag)
-        )
         self.btn_blf_accordion_add.clicked.connect(self.add_blf_dialog)
         self.btn_blf_empty_add.clicked.connect(self.add_blf_dialog)
         self.btn_blf_parse_toggle.clicked.connect(self._toggle_parse_blf)
@@ -3496,15 +3494,15 @@ class MainWindow(QMainWindow):
             self._preview_sidebar_width = int(p_sizes[0])
             self.preview_splitter.setSizes([int(p_sizes[0]), int(p_sizes[1])])
         ps_sizes = prefs.get("preview_sidebar_splitter")
-        if (isinstance(ps_sizes, list) and len(ps_sizes) == 3
+        if (isinstance(ps_sizes, list) and len(ps_sizes) == 2
                 and all(isinstance(v, (int, float)) and v >= 34 for v in ps_sizes)):
-            for name, val in zip(("blf", "dbc", "selected"), ps_sizes):
+            for name, val in zip(("blf", "dbc"), ps_sizes):
                 if int(val) >= 76:
                     self._sidebar_saved_heights[name] = int(val)
             self.preview_sidebar_splitter.setSizes([int(v) for v in ps_sizes])
         ps_collapsed = prefs.get("preview_sidebar_collapsed")
         if isinstance(ps_collapsed, dict):
-            for name in ("blf", "dbc", "selected"):
+            for name in ("blf", "dbc"):
                 if ps_collapsed.get(name) is True:
                     self.set_sidebar_section_collapsed(name, True)
 
@@ -3520,7 +3518,7 @@ class MainWindow(QMainWindow):
                 if len(p_sizes) == 2 and p_sizes[0] >= 220:
                     patch["preview_splitter"] = p_sizes
             ps_sizes = [int(v) for v in self.preview_sidebar_splitter.sizes()]
-            if len(ps_sizes) == 3 and all(v >= 34 for v in ps_sizes):
+            if len(ps_sizes) == 2 and all(v >= 34 for v in ps_sizes):
                 patch["preview_sidebar_splitter"] = ps_sizes
             self._ui_prefs.update(patch)
             theme_tokens.save_ui_prefs(patch)
@@ -6789,6 +6787,8 @@ class MainWindow(QMainWindow):
         else:
             pre_vis = [k for k in ordered_selected if self._pre_load_visible.get(k, False)]
             initial_keys = pre_vis if pre_vis else ordered_selected[:WORKSPACE_DEFAULT_MAX_VISIBLE]
+        # 流式提前预览：边建大容量磁盘缓存边向画布推送首屏信号的降采样曲线
+        config["preview_keys"] = list(initial_keys[:WORKSPACE_DEFAULT_MAX_VISIBLE])
         self._preview_saved_statuses = {
             e.path: (STATUS_PENDING if e.status == STATUS_PARSING else e.status)
             for e in self.entries
@@ -6936,6 +6936,14 @@ class MainWindow(QMainWindow):
         self._render_progress()
         if hasattr(self, "preview_workspace"):
             self.preview_workspace.set_preview_loading_progress(value / 100.0, btn_text)
+            partial = payload.get("partial_preview")
+            if stage == "preview_chunk" and isinstance(partial, dict):
+                live_msg = (
+                    f"后台加载中 {value}%（{human_size(bytes_done)}/{human_size(bytes_total)}）· 曲线已提前显示并实时更新"
+                    if bytes_total > 0
+                    else f"后台加载中 {value}% · 曲线已提前显示并实时更新"
+                )
+                self.preview_workspace.update_streaming_preview(partial, notice_text=live_msg)
         self._notify(status_text)
         if file_path and stage == "cache":
             entry = self.entry_by_path.get(str(file_path)) or next(

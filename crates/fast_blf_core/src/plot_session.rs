@@ -1087,15 +1087,17 @@ pub fn open_session(
     config: SessionConfig,
     progress: &dyn Fn(Progress),
 ) -> Result<PlotSession, CoreError> {
-    open_session_cancellable(config, progress, &|_| {}, &|| false)
+    open_session_cancellable(config, progress, &|_| {}, &|| false, &[], &|_| {})
 }
 
-/// 与 [`open_session`] 相同，支持字节进度上报与即时取消钩子。
+/// 与 [`open_session`] 相同，支持字节进度上报、即时取消钩子与边加载边出图渐进快照。
 pub fn open_session_cancellable(
     config: SessionConfig,
     progress: &dyn Fn(Progress),
-    on_bytes: &dyn Fn(u64),
-    abort: &dyn Fn() -> bool,
+    on_bytes: &(dyn Fn(u64) + Sync),
+    abort: &(dyn Fn() -> bool + Sync),
+    preview_keys: &[String],
+    on_preview: &dyn Fn(frame_cache::PartialPreviewSnapshot),
 ) -> Result<PlotSession, CoreError> {
     frame_cache::validate_budget(config.cache_budget_mb)?;
 
@@ -1154,14 +1156,35 @@ pub fn open_session_cancellable(
         catalog_by_key.insert(signal.key.clone(), index);
     }
 
+    let preview_specs: Vec<frame_cache::StreamingSignalSpec> = preview_keys
+        .iter()
+        .take(12)
+        .filter_map(|key| catalog_by_key.get(key).map(|&i| &catalog[i]))
+        .map(|sig| frame_cache::StreamingSignalSpec {
+            key: sig.key.clone(),
+            channel: sig.channel,
+            frame_id: sig.frame_id,
+            message: sig.message.clone(),
+            unit: sig.unit.clone().unwrap_or_default(),
+            signal: Arc::clone(&sig.signal),
+        })
+        .collect();
+
     let options = CacheOptions {
         blf_paths: &config.blf_paths,
         dbc_by_channel: &config.dbc_by_channel,
         cache_dir: &config.cache_dir,
         budget_mb: config.cache_budget_mb,
     };
-    let opened =
-        frame_cache::open_cache_with_hooks(&options, &initial, progress, on_bytes, abort)?;
+    let opened = frame_cache::open_cache_with_hooks(
+        &options,
+        &initial,
+        progress,
+        on_bytes,
+        abort,
+        &preview_specs,
+        on_preview,
+    )?;
     let key = opened
         .dir
         .file_name()

@@ -655,13 +655,13 @@ pub fn scan_file_cancellable(
     scan_file_cancellable_with_bytes(path, plan, cancel, progress, &|_| {}, true)
 }
 
-/// 高速流式扫描单个 BLF 文件（零每帧堆分配 + 可选容器级并行解压 + 字节进度上报）。
+/// 高速多核流水线扫描单个 BLF 文件（全核并行解压+并行聚合 + FxHashMap 单次查表 + 字节进度上报）。
 pub fn scan_file_cancellable_with_bytes(
     path: &Path,
     _plan: &DecodePlan,
     cancel: &AtomicBool,
     progress: &dyn Fn(Progress),
-    on_bytes: &dyn Fn(u64),
+    on_bytes: &(dyn Fn(u64) + Sync),
     parallel_decompress: bool,
 ) -> FileScan {
     let path_str = path.to_string_lossy().to_string();
@@ -670,8 +670,6 @@ pub fn scan_file_cancellable_with_bytes(
 
     let mut frame_counts: HashMap<(u32, u32), u64> = HashMap::new();
     let mut frame_is_fd: HashMap<(u32, u32), bool> = HashMap::new();
-    let mut last_ts: HashMap<(u32, u32), f64> = HashMap::new();
-    let mut intervals: HashMap<(u32, u32), Vec<f64>> = HashMap::new();
 
     progress(Progress {
         phase: 1,
@@ -695,6 +693,20 @@ pub fn scan_file_cancellable_with_bytes(
         };
     }
 
+    struct LocalIdAcc {
+        count: u64,
+        is_fd: bool,
+        first_ts: f64,
+        last_ts: f64,
+        intervals: Vec<f64>,
+    }
+    struct ChunkScanOut {
+        frames: u64,
+        by_id: fast_blf::FxHashMap<(u32, u32), LocalIdAcc>,
+    }
+
+    const LOCAL_CYCLE_CAP: usize = 64;
+    let mut merged: fast_blf::FxHashMap<(u32, u32), LocalIdAcc> = fast_blf::FxHashMap::default();
     let throttle = Duration::from_millis(50);
     let mut last_emit = Instant::now();
     let mut frames: u64 = 0;
@@ -707,55 +719,95 @@ pub fn scan_file_cancellable_with_bytes(
     };
 
     let abort_fn = || cancel.load(Ordering::Relaxed);
-    let stream_res = fast_blf::stream_blf_frames::<()>(
+    let parse_chunk = |buf: &[u8], start_ts: f64, tail: &mut Vec<u8>| -> Result<(ChunkScanOut, Option<String>), ()> {
+        let mut by_id: fast_blf::FxHashMap<(u32, u32), LocalIdAcc> = fast_blf::FxHashMap::default();
+        let mut local_frames: u64 = 0;
+        let perr = fast_blf::parse_buffer_frames::<()>(buf, start_ts, tail, &mut |msg| {
+            if msg.is_error_frame || msg.is_remote_frame || !msg.timestamp.is_finite() {
+                return Ok(());
+            }
+            let channel = msg.channel as u32 + 1;
+            let frame_id = msg.arbitration_id | if msg.is_extended_id { 1 << 31 } else { 0 };
+            let key = (channel, frame_id);
+            let ts = msg.timestamp;
+            match by_id.get_mut(&key) {
+                Some(acc) => {
+                    acc.count += 1;
+                    acc.is_fd |= msg.is_fd;
+                    if acc.intervals.len() < LOCAL_CYCLE_CAP {
+                        let dt = ts - acc.last_ts;
+                        if dt.is_finite() {
+                            acc.intervals.push(dt);
+                        }
+                    }
+                    acc.last_ts = ts;
+                }
+                None => {
+                    by_id.insert(
+                        key,
+                        LocalIdAcc {
+                            count: 1,
+                            is_fd: msg.is_fd,
+                            first_ts: ts,
+                            last_ts: ts,
+                            intervals: Vec::new(),
+                        },
+                    );
+                }
+            }
+            local_frames += 1;
+            Ok(())
+        })?;
+        Ok((ChunkScanOut { frames: local_frames, by_id }, perr))
+    };
+
+    let stream_res = fast_blf::stream_blf_parallel::<ChunkScanOut, ()>(
         path,
         parallel_decompress,
         &track_bytes,
         &abort_fn,
-        |msg| {
-            // 跳过错误帧、远程帧与非有限时间戳。
-            if msg.is_error_frame || msg.is_remote_frame || !msg.timestamp.is_finite() {
-                return Ok(());
-            }
-
-            let channel = msg.channel as u32 + 1;
-            let frame_id = msg.arbitration_id | if msg.is_extended_id { 1 << 31 } else { 0 };
-            let key = (channel, frame_id);
-
-            *frame_counts.entry(key).or_insert(0) += 1;
-            *frame_is_fd.entry(key).or_insert(false) |= msg.is_fd;
-
-            if let Some(&prev) = last_ts.get(&key) {
-                let dt = msg.timestamp - prev;
-                if dt.is_finite() {
-                    let bucket = intervals.entry(key).or_default();
-                    if bucket.len() < MAX_CYCLE_SAMPLES {
-                        bucket.push(dt);
+        &parse_chunk,
+        |chunk| {
+            frames += chunk.frames;
+            for (key, local) in chunk.by_id {
+                match merged.get_mut(&key) {
+                    Some(acc) => {
+                        acc.count += local.count;
+                        acc.is_fd |= local.is_fd;
+                        if acc.intervals.len() < MAX_CYCLE_SAMPLES {
+                            let bridge_dt = local.first_ts - acc.last_ts;
+                            if bridge_dt.is_finite() {
+                                acc.intervals.push(bridge_dt);
+                            }
+                            let room = MAX_CYCLE_SAMPLES.saturating_sub(acc.intervals.len());
+                            if room > 0 && !local.intervals.is_empty() {
+                                acc.intervals
+                                    .extend_from_slice(&local.intervals[..local.intervals.len().min(room)]);
+                            }
+                        }
+                        acc.last_ts = local.last_ts;
+                    }
+                    None => {
+                        merged.insert(key, local);
                     }
                 }
             }
-            last_ts.insert(key, msg.timestamp);
-
-            frames += 1;
-
-            if !emitted_first || (frames & HOT_LOOP_POLL_MASK) == 0 {
-                if cancel.load(Ordering::Relaxed) {
-                    cancelled = true;
-                    return Err(());
-                }
-                if !emitted_first || last_emit.elapsed() >= throttle {
-                    emitted_first = true;
-                    last_emit = Instant::now();
-                    progress(Progress {
-                        phase: 1,
-                        stage: "scan".to_string(),
-                        done: 0,
-                        total: 1,
-                        file: Some(path_str.clone()),
-                        frames_done: frames,
-                        message: format!("扫描中 {label}"),
-                    });
-                }
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                return Err(());
+            }
+            if !emitted_first || last_emit.elapsed() >= throttle {
+                emitted_first = true;
+                last_emit = Instant::now();
+                progress(Progress {
+                    phase: 1,
+                    stage: "scan".to_string(),
+                    done: 0,
+                    total: 1,
+                    file: Some(path_str.clone()),
+                    frames_done: frames,
+                    message: format!("扫描中 {label}"),
+                });
             }
             Ok(())
         },
@@ -765,6 +817,15 @@ pub fn scan_file_cancellable_with_bytes(
     let reported = reported_bytes.load(Ordering::Relaxed);
     if !cancelled && size > reported {
         on_bytes(size - reported);
+    }
+
+    let mut cycle_estimate: HashMap<(u32, u32), f64> = HashMap::with_capacity(merged.len());
+    for (key, mut acc) in merged {
+        frame_counts.insert(key, acc.count);
+        frame_is_fd.insert(key, acc.is_fd);
+        if let Some(med_s) = median(&mut acc.intervals) {
+            cycle_estimate.insert(key, med_s * 1000.0);
+        }
     }
 
     let error = match stream_res {
@@ -803,11 +864,6 @@ pub fn scan_file_cancellable_with_bytes(
             Some(CoreError::cancelled("扫描已取消").to_string())
         }
     };
-
-    let cycle_estimate = intervals
-        .into_iter()
-        .filter_map(|(key, mut diffs)| median(&mut diffs).map(|median_s| (key, median_s * 1000.0)))
-        .collect();
 
     progress(Progress {
         phase: 1,
