@@ -289,6 +289,8 @@ class ProgressButton(QPushButton):
         self._progress: float = 0.0
         self._display_progress: float = 0.0
         self._hovered: bool = False
+        self._running_hint_w: int = 0
+        self._saved_idle_tooltip: str | None = None
 
         self._prog_anim = QVariantAnimation(self)
         self._prog_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -302,10 +304,35 @@ class ProgressButton(QPushButton):
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setMinimumWidth(136)
         self.setFixedHeight(32)
-        self.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+
+    def _effective_font(self) -> QFont:
+        font = QFont(self.font())
+        font.setWeight(QFont.Weight.DemiBold)
+        if font.pixelSize() <= 0 and font.pointSizeF() <= 0:
+            font.setPixelSize(13)
+        return font
+
+    def _desired_width(self) -> int:
+        fm = QFontMetrics(self._effective_font())
+        text_w = int(fm.horizontalAdvance(self._display_text or ""))
+        if self._state == "running":
+            # 左右各留 14px 余量，并按 16px 阶梯向上取整，防止数字跳动导致按钮频繁抖动
+            raw = text_w + 28
+            stepped = ((raw + 15) // 16) * 16
+            self._running_hint_w = max(self._running_hint_w, stepped)
+            return max(self.minimumWidth(), self._running_hint_w)
+        # idle / done 含左侧 14px 图标 + 6px 间距 + 左右留白
+        icon_extra = 20 if self._display_text else 14
+        return max(self.minimumWidth(), text_w + icon_extra + 24)
 
     def sizeHint(self) -> QSize:  # noqa: N802
-        return QSize(max(136, self.minimumWidth()), 32)
+        h = self.height() if self.height() > 0 else 32
+        return QSize(self._desired_width(), h)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        h = self.height() if self.height() > 0 else 32
+        return QSize(max(92, self.minimumWidth()), h)
 
     def state(self) -> str:
         return self._state
@@ -321,17 +348,30 @@ class ProgressButton(QPushButton):
         self._display_text = text
         self._progress = 0.0
         self._display_progress = 0.0
+        self._running_hint_w = 0
+        if self._saved_idle_tooltip is not None:
+            self.setToolTip(self._saved_idle_tooltip)
+            self._saved_idle_tooltip = None
         self.setText(text)
+        self.updateGeometry()
         self.update()
 
     def set_progress(self, fraction: float, text: str = "") -> None:
         self._reset_timer.stop()
         frac = _clamp01(fraction)
         was_running = self._state == "running"
+        if not was_running:
+            self._running_hint_w = 0
+            if self._saved_idle_tooltip is None:
+                self._saved_idle_tooltip = self.toolTip()
         self._state = "running"
         self._progress = frac
         self._display_text = text if text else f"转换中 {int(round(frac * 100))}%"
+        prev_w = self._running_hint_w
         self.setText(self._display_text)
+        self.setToolTip(self._display_text)
+        if not was_running or self._desired_width() != prev_w:
+            self.updateGeometry()
 
         dur = theme_tokens.effective_duration(theme_tokens.MOTION.instant_ms)
         self._prog_anim.stop()
@@ -351,7 +391,9 @@ class ProgressButton(QPushButton):
         self._progress = 1.0
         self._display_progress = 1.0
         self._display_text = text
+        self._running_hint_w = 0
         self.setText(text)
+        self.updateGeometry()
         self.update()
         if auto_reset_ms > 0:
             self._reset_timer.start(int(auto_reset_ms))
@@ -390,10 +432,7 @@ class ProgressButton(QPushButton):
         hovered = self._hovered and enabled
         y_nudge = 1.0 if pressed else 0.0
 
-        font = QFont(self.font())
-        font.setWeight(QFont.Weight.DemiBold)
-        if font.pixelSize() <= 0 and font.pointSizeF() <= 0:
-            font.setPixelSize(13)
+        font = self._effective_font()
         painter.setFont(font)
 
         clip_path = QPainterPath()
@@ -418,7 +457,13 @@ class ProgressButton(QPushButton):
                 painter.setBrush(fill_color)
                 painter.drawRect(QRectF(r.left(), r.top(), fill_w, r.height()))
 
-            text_rect = r.translated(0.0, y_nudge)
+            text_rect = r.adjusted(8.0, y_nudge, -8.0, y_nudge)
+            fm = QFontMetrics(font)
+            draw_text = fm.elidedText(
+                self._display_text,
+                Qt.TextElideMode.ElideRight,
+                max(20, int(text_rect.width())),
+            )
 
             # 未填充区文字（accent_soft_text）
             if fill_w < r.width():
@@ -428,7 +473,7 @@ class ProgressButton(QPushButton):
                     Qt.ClipOperation.IntersectClip,
                 )
                 painter.setPen(QColor(pal.accent_soft_text))
-                painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, self._display_text)
+                painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, draw_text)
                 painter.restore()
 
             # 已填充区文字（纯白）
@@ -439,7 +484,7 @@ class ProgressButton(QPushButton):
                     Qt.ClipOperation.IntersectClip,
                 )
                 painter.setPen(QColor(pal.icon_on_primary))
-                painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, self._display_text)
+                painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, draw_text)
                 painter.restore()
 
             painter.restore()

@@ -43,6 +43,7 @@ pub const BAD_TIME_HEADER: &str = "BAD_TIME_HEADER";
 const MAX_CYCLE_SAMPLES: usize = 2048;
 
 /// 热路径检查时钟与取消标志的帧步长（2 的幂，位与零开销）。
+#[allow(dead_code)]
 const HOT_LOOP_POLL_MASK: u64 = 0x0FFF;
 
 /// 进程级 DBC 解析缓存条目上限。
@@ -902,6 +903,7 @@ pub fn scan_file_cancellable_with_bytes(
 
 /// 帧 ID 归一化：`id | if is_extended_id { 1<<31 }`（与 `can_dbc::MessageId::raw()` 对齐）。
 #[inline]
+#[allow(dead_code)]
 pub fn normalize_frame_id(msg: &blf_asc::Message) -> u32 {
     msg.arbitration_id.0 | if msg.is_extended_id { 1 << 31 } else { 0 }
 }
@@ -1533,6 +1535,28 @@ impl ColBuf {
     }
 
     #[inline]
+    fn extend_from(&mut self, other: ColBuf) {
+        match (self, other) {
+            (ColBuf::Dense(dst), ColBuf::Dense(src)) => dst.extend_from_slice(&src),
+            (ColBuf::Nullable(dst), ColBuf::Nullable(src)) => dst.extend_from_slice(&src),
+            (ColBuf::Nullable(dst), ColBuf::Dense(src)) => {
+                dst.reserve(src.len());
+                dst.extend(src.into_iter().map(Some));
+            }
+            (slot @ ColBuf::Dense(_), ColBuf::Nullable(src)) => {
+                let ColBuf::Dense(existing) = std::mem::replace(slot, ColBuf::Dense(Vec::new()))
+                else {
+                    unreachable!()
+                };
+                let mut nullable = Vec::with_capacity(existing.len() + src.len());
+                nullable.extend(existing.into_iter().map(Some));
+                nullable.extend_from_slice(&src);
+                *slot = ColBuf::Nullable(nullable);
+            }
+        }
+    }
+
+    #[inline]
     fn estimated_bytes(&self) -> usize {
         match self {
             ColBuf::Dense(vec) => vec.capacity().saturating_mul(std::mem::size_of::<f64>()),
@@ -1600,7 +1624,7 @@ pub fn process_file(
     process_file_cancellable(path, plan, sink, mem_budget, &never, progress)
 }
 
-/// 解码一个 BLF 文件（支持显式 `AtomicBool` 取消、多路复用/IEEE 浮点/短帧统一、总预算控制与零分配热路径）。
+/// 解码一个 BLF 文件（兼容接口，默认启用容器级多核并行）。
 pub fn process_file_cancellable(
     path: &Path,
     plan: &DecodePlan,
@@ -1608,6 +1632,21 @@ pub fn process_file_cancellable(
     mem_budget: usize,
     cancel: &AtomicBool,
     progress: &dyn Fn(Progress),
+) -> Result<FileStat, CoreError> {
+    process_file_cancellable_with_bytes(path, plan, sink, mem_budget, cancel, progress, &|_| {}, true)
+}
+
+/// 高速多核流水线解码单个 BLF 文件（支持字节进度、即时取消、多路复用/IEEE 浮点/短帧与内存预算）。
+#[allow(clippy::too_many_arguments)]
+pub fn process_file_cancellable_with_bytes(
+    path: &Path,
+    plan: &DecodePlan,
+    sink: &ShardSink,
+    mem_budget: usize,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(Progress),
+    on_bytes: &(dyn Fn(u64) + Sync),
+    parallel_containers: bool,
 ) -> Result<FileStat, CoreError> {
     let path_str = path.to_string_lossy().to_string();
     let label = file_label(path);
@@ -1626,104 +1665,156 @@ pub fn process_file_cancellable(
         return Err(CoreError::cancelled("转换已取消"));
     }
 
-    let mut reader = match BlfReader::open(path) {
-        Ok(reader) => reader,
-        Err(err) => {
-            progress(Progress {
-                phase: 1,
-                stage: "decode".to_string(),
-                done: 1,
-                total: 1,
-                file: Some(path_str.clone()),
-                frames_done: 0,
-                message: format!("解码失败 {label}"),
-            });
-            return Err(CoreError::blf_open(format!(
-                "无法打开 BLF 文件：{}（{err}）",
-                path.display()
-            )));
-        }
+    struct LocalMsgChunk {
+        key: (u32, u32),
+        timestamps: Vec<f64>,
+        columns: Vec<ColBuf>,
+    }
+
+    struct DecodedChunk {
+        local_min: f64,
+        decode_errors: u64,
+        rows: u64,
+        tables: Vec<LocalMsgChunk>,
+    }
+
+    let abort_fn = || cancel.load(Ordering::Relaxed);
+    let parse_chunk = |buf: &[u8],
+                       start_ts: f64,
+                       tail: &mut Vec<u8>|
+     -> Result<(DecodedChunk, Option<String>), CoreError> {
+        let mut local_min = f64::INFINITY;
+        let mut local_decode_errors: u64 = 0;
+        let mut local_rows: u64 = 0;
+        let mut tables: Vec<LocalMsgChunk> = Vec::new();
+        let mut slot_map: fast_blf::FxHashMap<(u32, u32), usize> = fast_blf::FxHashMap::default();
+        let mut decoded_scratch: Vec<Option<f64>> = Vec::with_capacity(32);
+
+        let perr = fast_blf::parse_buffer_frames::<CoreError>(buf, start_ts, tail, &mut |msg| {
+            if msg.is_error_frame || msg.is_remote_frame || !msg.timestamp.is_finite() {
+                return Ok(());
+            }
+            if msg.timestamp < local_min {
+                local_min = msg.timestamp;
+            }
+            let channel = msg.channel as u32 + 1;
+            let frame_id = msg.arbitration_id | if msg.is_extended_id { 1 << 31 } else { 0 };
+            let Some(message_plan) = plan.lookup(channel, frame_id) else {
+                return Ok(());
+            };
+            let payload_len = (msg.dlc as usize).min(msg.data.len());
+            let payload = &msg.data[..payload_len];
+
+            decoded_scratch.clear();
+            let mut any_decoded = false;
+            let mut any_error = false;
+            for signal in &message_plan.signals {
+                match signal.decode_opt(payload) {
+                    Ok(Some(value)) => {
+                        decoded_scratch.push(Some(value));
+                        any_decoded = true;
+                    }
+                    Ok(None) => {
+                        decoded_scratch.push(None);
+                    }
+                    Err(_) => {
+                        decoded_scratch.push(None);
+                        any_error = true;
+                    }
+                }
+            }
+            if any_error {
+                local_decode_errors += 1;
+                if !any_decoded {
+                    return Ok(());
+                }
+            }
+            let key = (channel, frame_id);
+            let slot = match slot_map.get(&key) {
+                Some(&s) => s,
+                None => {
+                    let s = tables.len();
+                    let ncols = message_plan.signals.len();
+                    tables.push(LocalMsgChunk {
+                        key,
+                        timestamps: Vec::with_capacity(64),
+                        columns: (0..ncols)
+                            .map(|_| ColBuf::Dense(Vec::with_capacity(64)))
+                            .collect(),
+                    });
+                    slot_map.insert(key, s);
+                    s
+                }
+            };
+            let tbl = &mut tables[slot];
+            tbl.timestamps.push(msg.timestamp);
+            for (idx, value) in decoded_scratch.iter().copied().enumerate() {
+                tbl.columns[idx].push(value);
+            }
+            local_rows += 1;
+            Ok(())
+        })?;
+        Ok((
+            DecodedChunk {
+                local_min,
+                decode_errors: local_decode_errors,
+                rows: local_rows,
+                tables,
+            },
+            perr,
+        ))
     };
 
     let mut buffers: HashMap<(u32, u32), TableBuffer> = HashMap::new();
-    let mut decoded_scratch: Vec<Option<f64>> = Vec::with_capacity(32);
     let throttle = Duration::from_millis(50);
     let mut last_emit = Instant::now();
     let mut rows: u64 = 0;
-    let mut seen_frames: u64 = 0;
     let mut decode_errors: u64 = 0;
     let mut emitted_first = false;
     let mut local_min = f64::INFINITY;
     let effective_budget = mem_budget.max(1);
+    let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let reported_bytes = AtomicU64::new(0);
+    let track_bytes = |delta: u64| {
+        reported_bytes.fetch_add(delta, Ordering::Relaxed);
+        on_bytes(delta);
+    };
 
-    for msg in reader.by_ref() {
-        seen_frames += 1;
-        if (seen_frames & HOT_LOOP_POLL_MASK) == 0 && cancel.load(Ordering::Relaxed) {
-            return Err(CoreError::cancelled("转换已取消"));
-        }
+    let stream_res = fast_blf::stream_blf_parallel::<DecodedChunk, CoreError>(
+        path,
+        parallel_containers,
+        &track_bytes,
+        &abort_fn,
+        &parse_chunk,
+        |chunk| {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CoreError::cancelled("转换已取消"));
+            }
+            if chunk.local_min < local_min {
+                local_min = chunk.local_min;
+            }
+            decode_errors = decode_errors.saturating_add(chunk.decode_errors);
+            rows = rows.saturating_add(chunk.rows);
 
-        // 跳过错误帧、远程帧与非有限时间戳。
-        if msg.is_error_frame || msg.is_remote_frame || !msg.timestamp.is_finite() {
-            continue;
-        }
-
-        if msg.timestamp < local_min {
-            local_min = msg.timestamp;
-        }
-
-        let channel = msg.channel as u32 + 1;
-        let frame_id = normalize_frame_id(&msg);
-
-        let Some(message_plan) = plan.lookup(channel, frame_id) else {
-            continue;
-        };
-
-        // 与预览层统一：只读取 min(dlc, data.len()) 有效字节，避免尾部残留字节被误解。
-        let payload_len = (msg.dlc as usize).min(msg.data.len());
-        let payload = &msg.data[..payload_len];
-
-        decoded_scratch.clear();
-        let mut any_decoded = false;
-        let mut any_error = false;
-        for signal in &message_plan.signals {
-            match signal.decode_opt(payload) {
-                Ok(Some(value)) => {
-                    decoded_scratch.push(Some(value));
-                    any_decoded = true;
+            for tbl in chunk.tables {
+                if tbl.timestamps.is_empty() {
+                    continue;
                 }
-                Ok(None) => {
-                    // 多路复用非激活分支：该列留空，不算解码错误。
-                    decoded_scratch.push(None);
+                let Some(message_plan) = plan.lookup(tbl.key.0, tbl.key.1) else {
+                    continue;
+                };
+                let buffer = buffers
+                    .entry(tbl.key)
+                    .or_insert_with(|| TableBuffer::new(message_plan));
+                buffer.timestamps.extend_from_slice(&tbl.timestamps);
+                for (idx, col) in tbl.columns.into_iter().enumerate() {
+                    buffer.columns[idx].extend_from(col);
                 }
-                Err(_) => {
-                    // 合法短包导致某高字节信号越界：单信号留空（与预览语义一致），记一次解码异常。
-                    decoded_scratch.push(None);
-                    any_error = true;
+                if buffer.timestamps.len() >= FLUSH_ROWS {
+                    sink.flush_buffer(path, buffer)?;
                 }
             }
-        }
-        if any_error {
-            decode_errors += 1;
-            if !any_decoded {
-                // 整帧没有任何一个有效信号可解出 → 丢弃本帧。
-                continue;
-            }
-        }
 
-        let map_key = (channel, frame_id);
-        let buffer = buffers
-            .entry(map_key)
-            .or_insert_with(|| TableBuffer::new(message_plan));
-        buffer.timestamps.push(msg.timestamp);
-        for (idx, value) in decoded_scratch.iter().copied().enumerate() {
-            buffer.columns[idx].push(value);
-        }
-        rows += 1;
-
-        if buffer.timestamps.len() >= FLUSH_ROWS {
-            sink.flush_buffer(path, buffer)?;
-        } else if (rows & 0x3FF) == 0 {
-            // 每 1024 命中帧检查一次本文件全部活跃缓冲总字节数，超限时优先刷出最大缓冲。
             let total_bytes: usize = buffers.values().map(TableBuffer::estimated_bytes).sum();
             if total_bytes >= effective_budget {
                 if let Some((&largest_key, _)) = buffers
@@ -1736,9 +1827,7 @@ pub fn process_file_cancellable(
                     }
                 }
             }
-        }
 
-        if !emitted_first || (rows & HOT_LOOP_POLL_MASK) == 0 {
             if !emitted_first || last_emit.elapsed() >= throttle {
                 emitted_first = true;
                 last_emit = Instant::now();
@@ -1752,8 +1841,36 @@ pub fn process_file_cancellable(
                     message: format!("解码中 {label}"),
                 });
             }
+            Ok(())
+        },
+    );
+
+    let parse_error = match stream_res {
+        Ok(summary) => {
+            if summary.aborted || cancel.load(Ordering::Relaxed) {
+                return Err(CoreError::cancelled("转换已取消"));
+            }
+            summary
+                .parse_error
+                .map(|err| CoreError::blf_parse(format_blf_parse_error(err)).to_string())
         }
-    }
+        Err(Ok(open_err)) => {
+            progress(Progress {
+                phase: 1,
+                stage: "decode".to_string(),
+                done: 1,
+                total: 1,
+                file: Some(path_str.clone()),
+                frames_done: 0,
+                message: format!("解码失败 {label}"),
+            });
+            return Err(CoreError::blf_open(format!(
+                "无法打开 BLF 文件：{}（{open_err}）",
+                path.display()
+            )));
+        }
+        Err(Err(core_err)) => return Err(core_err),
+    };
 
     if local_min.is_finite() {
         sink.observe_timestamp(local_min);
@@ -1766,9 +1883,12 @@ pub fn process_file_cancellable(
         sink.flush_buffer(path, buffer)?;
     }
 
-    let error = reader
-        .take_error()
-        .map(|err| CoreError::blf_parse(format_blf_parse_error(err)).to_string());
+    let reported = reported_bytes.load(Ordering::Relaxed);
+    if file_size > reported {
+        on_bytes(file_size - reported);
+    }
+
+    let error = parse_error;
 
     progress(Progress {
         phase: 1,

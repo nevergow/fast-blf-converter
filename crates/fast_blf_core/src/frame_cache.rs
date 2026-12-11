@@ -832,7 +832,7 @@ impl SegmentWriter {
                 )
             })?;
             self.created = true;
-            self.writer = Some(BufWriter::with_capacity(256 * 1024, handle));
+            self.writer = Some(BufWriter::with_capacity(512 * 1024, handle));
         }
         Ok(self.writer.as_mut().unwrap())
     }
@@ -967,29 +967,40 @@ impl StreamSignalAcc {
         }
     }
 
+    #[allow(dead_code)]
     #[inline]
     fn push(&mut self, t: f64, val: f64) {
         if !val.is_finite() {
             return;
         }
-        if let Some(last) = self.buckets.last_mut() {
-            let last_t = last.t_sum / last.count as f64;
-            if self.min_dt > 0.0 && (t - last_t).abs() <= self.min_dt {
-                last.t_sum += t;
-                last.min = last.min.min(val);
-                last.max = last.max.max(val);
-                last.sum += val;
-                last.count += 1;
-                return;
-            }
-        }
-        self.buckets.push(StreamBucket {
+        self.push_bucket(StreamBucket {
             t_sum: t,
             min: val,
             max: val,
             sum: val,
             count: 1,
         });
+    }
+
+    /// O(1) 合并由 Rayon 工作线程并行聚合好的单容器桶，避免主线程逐帧解码。
+    #[inline]
+    fn push_bucket(&mut self, incoming: StreamBucket) {
+        if incoming.count == 0 {
+            return;
+        }
+        let inc_t = incoming.t_sum / incoming.count as f64;
+        if let Some(last) = self.buckets.last_mut() {
+            let last_t = last.t_sum / last.count as f64;
+            if self.min_dt > 0.0 && (inc_t - last_t).abs() <= self.min_dt {
+                last.t_sum += incoming.t_sum;
+                last.min = last.min.min(incoming.min);
+                last.max = last.max.max(incoming.max);
+                last.sum += incoming.sum;
+                last.count += incoming.count;
+                return;
+            }
+        }
+        self.buckets.push(incoming);
         if self.buckets.len() >= Self::MAX_BUCKETS {
             self.fold_half();
         }
@@ -1063,21 +1074,164 @@ impl StreamSignalAcc {
     }
 }
 
-/// Rayon 工作线程并行过滤出的单条目标报文记录（无堆分配）。
-struct FilteredRec {
+/// Rayon 工作线程按目标报文预打包好的连续落盘字节块（17B 经典 CAN 或 73B CAN FD）。
+///
+/// 相比逐帧传回 80B `FilteredRec`，内存流量缩小至 ~1/4.7，主线程只需每段一次 `write_all` 批量写盘。
+struct SegPacked {
     seg_idx: u16,
-    is_fd: bool,
-    dlc: u8,
-    data_len: u8,
-    timestamp: f64,
-    payload: [u8; PAYLOAD_FD],
+    stride: u8,
+    frames: u64,
+    first_ts: f64,
+    last_ts: f64,
+    unsorted: bool,
+    first_is_fd: bool,
+    saw_mismatch: bool,
+    short_payload_frames: u64,
+    bytes: Vec<u8>,
+}
+
+impl SegPacked {
+    fn upgrade_to_fd(&mut self) {
+        if self.stride as usize == FD_STRIDE {
+            return;
+        }
+        let n = self.frames as usize;
+        let mut out = vec![0u8; n * FD_STRIDE];
+        for i in 0..n {
+            let src = &self.bytes[i * CLASSIC_STRIDE..(i + 1) * CLASSIC_STRIDE];
+            out[i * FD_STRIDE..i * FD_STRIDE + CLASSIC_STRIDE].copy_from_slice(src);
+        }
+        self.bytes = out;
+        self.stride = FD_STRIDE as u8;
+    }
+
+    #[inline]
+    fn push_frame(&mut self, ts: f64, dlc: u8, data: &[u8], is_fd: bool) {
+        let need_fd = is_fd || data.len() > PAYLOAD_CLASSIC;
+        if self.frames == 0 {
+            self.first_ts = ts;
+            self.first_is_fd = is_fd;
+        } else {
+            if ts < self.last_ts {
+                self.unsorted = true;
+            }
+            if is_fd != self.first_is_fd {
+                self.saw_mismatch = true;
+            }
+        }
+        if need_fd && self.stride as usize == CLASSIC_STRIDE {
+            self.upgrade_to_fd();
+        }
+        let fd_seg = self.stride as usize == FD_STRIDE;
+        if is_fd != fd_seg {
+            self.saw_mismatch = true;
+        }
+        let payload_len = if fd_seg { PAYLOAD_FD } else { PAYLOAD_CLASSIC };
+        let eff_len = (dlc as usize).min(data.len()).min(payload_len);
+        let mut rec = [0u8; FD_STRIDE];
+        rec[0..8].copy_from_slice(&ts.to_le_bytes());
+        rec[8] = eff_len as u8;
+        rec[9..9 + eff_len].copy_from_slice(&data[..eff_len]);
+        let stride = self.stride as usize;
+        self.bytes.extend_from_slice(&rec[..stride]);
+        if data.len() < dlc as usize {
+            self.short_payload_frames = self.short_payload_frames.saturating_add(1);
+        }
+        self.last_ts = ts;
+        self.frames = self.frames.saturating_add(1);
+    }
+}
+
+/// Rayon 工作线程本地轻量级抽稀桶（单容器最多保留 32 个桶）。
+///
+/// 避免把整个容器折叠成单个点（导致单容器小文件点数不足 2 无法触发流式预览），
+/// 同时将大文件跨线程传回的数据量限制在 O(1) 常数级别。
+struct LocalStreamAcc {
+    buckets: Vec<StreamBucket>,
+    min_dt: f64,
+}
+
+impl LocalStreamAcc {
+    const MAX_BUCKETS: usize = 32;
+
+    fn new() -> Self {
+        Self {
+            buckets: Vec::new(),
+            min_dt: 0.0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, t: f64, val: f64) {
+        if let Some(last) = self.buckets.last_mut() {
+            let last_t = last.t_sum / last.count as f64;
+            if self.min_dt > 0.0 && (t - last_t).abs() <= self.min_dt {
+                last.t_sum += t;
+                last.min = last.min.min(val);
+                last.max = last.max.max(val);
+                last.sum += val;
+                last.count += 1;
+                return;
+            }
+        }
+        self.buckets.push(StreamBucket {
+            t_sum: t,
+            min: val,
+            max: val,
+            sum: val,
+            count: 1,
+        });
+        if self.buckets.len() >= Self::MAX_BUCKETS {
+            self.fold_half();
+        }
+    }
+
+    fn fold_half(&mut self) {
+        let n = self.buckets.len();
+        if n < 4 {
+            return;
+        }
+        let mut out = Vec::with_capacity(Self::MAX_BUCKETS);
+        let mut i = 0;
+        while i + 1 < n {
+            let a = &self.buckets[i];
+            let b = &self.buckets[i + 1];
+            out.push(StreamBucket {
+                t_sum: a.t_sum + b.t_sum,
+                min: a.min.min(b.min),
+                max: a.max.max(b.max),
+                sum: a.sum + b.sum,
+                count: a.count + b.count,
+            });
+            i += 2;
+        }
+        if i < n {
+            let a = &self.buckets[i];
+            out.push(StreamBucket {
+                t_sum: a.t_sum,
+                min: a.min,
+                max: a.max,
+                sum: a.sum,
+                count: a.count,
+            });
+        }
+        if let (Some(first), Some(last)) = (out.first(), out.last()) {
+            let t0 = first.t_sum / first.count as f64;
+            let t1 = last.t_sum / last.count as f64;
+            if t1 > t0 {
+                self.min_dt = (t1 - t0) / (out.len().max(1) as f64);
+            }
+        }
+        self.buckets = out;
+    }
 }
 
 struct ChunkFiltered {
     frames_total: u64,
     raw_min: f64,
     raw_max: f64,
-    records: Vec<FilteredRec>,
+    segments: Vec<SegPacked>,
+    preview_buckets: Vec<(usize, Vec<StreamBucket>)>,
 }
 
 fn build_segments_single_pass(
@@ -1200,6 +1354,9 @@ fn build_segments_single_pass(
         }
     }
     let has_streaming_preview = !stream_accs.is_empty();
+    let preview_specs_ro: Vec<StreamingSignalSpec> =
+        stream_accs.iter().map(|acc| acc.spec.clone()).collect();
+    let initial_strides: Vec<u8> = writers.iter().map(|w| w.meta.stride as u8).collect();
     let preview_interval = Duration::from_millis(450);
     let mut last_preview_emit = Instant::now();
 
@@ -1401,7 +1558,7 @@ fn build_segments_single_pass(
             continue;
         }
 
-        // Rayon 工作线程：全核并行解压 + FxHashMap O(1) 过滤，只保留选中报文记录！
+        // Rayon 工作线程：全核并行解压 + FxHashMap O(1) 过滤 + 按段预打包落盘字节 + 并行流式预览解码！
         let parse_chunk = |buf: &[u8],
                            start_ts: f64,
                            tail: &mut Vec<u8>|
@@ -1409,7 +1566,16 @@ fn build_segments_single_pass(
             let mut local_frames = 0u64;
             let mut local_min = f64::INFINITY;
             let mut local_max = f64::NEG_INFINITY;
-            let mut records = Vec::new();
+            let mut segments: Vec<SegPacked> = Vec::new();
+            let mut seg_slot: fast_blf::FxHashMap<u16, usize> = fast_blf::FxHashMap::default();
+            let mut local_prev: Vec<LocalStreamAcc> = if has_streaming_preview {
+                (0..preview_specs_ro.len())
+                    .map(|_| LocalStreamAcc::new())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
             let perr = fast_blf::parse_buffer_frames::<CoreError>(buf, start_ts, tail, &mut |msg| {
                 if msg.is_error_frame || msg.is_remote_frame || !msg.timestamp.is_finite() {
                     return Ok(());
@@ -1426,26 +1592,77 @@ fn build_segments_single_pass(
                 let channel = msg.channel as u32 + 1;
                 let frame_id = msg.arbitration_id | if msg.is_extended_id { 1 << 31 } else { 0 };
                 if let Some(&seg_idx) = key_to_idx.get(&(channel, frame_id)) {
-                    let data_len = msg.data.len().min(PAYLOAD_FD);
-                    let mut payload = [0u8; PAYLOAD_FD];
-                    payload[..data_len].copy_from_slice(&msg.data[..data_len]);
-                    records.push(FilteredRec {
-                        seg_idx,
-                        is_fd: msg.is_fd,
-                        dlc: msg.dlc,
-                        data_len: data_len as u8,
-                        timestamp: ts,
-                        payload,
-                    });
+                    let slot = match seg_slot.get(&seg_idx) {
+                        Some(&s) => s,
+                        None => {
+                            let s = segments.len();
+                            let init_stride = initial_strides
+                                .get(seg_idx as usize)
+                                .copied()
+                                .unwrap_or(CLASSIC_STRIDE as u8);
+                            segments.push(SegPacked {
+                                seg_idx,
+                                stride: init_stride,
+                                frames: 0,
+                                first_ts: ts,
+                                last_ts: f64::NEG_INFINITY,
+                                unsorted: false,
+                                first_is_fd: msg.is_fd,
+                                saw_mismatch: false,
+                                short_payload_frames: 0,
+                                bytes: Vec::with_capacity(init_stride as usize * 32),
+                            });
+                            seg_slot.insert(seg_idx, s);
+                            s
+                        }
+                    };
+                    let sp = &mut segments[slot];
+                    sp.push_frame(ts, msg.dlc, msg.data, msg.is_fd);
+
+                    if has_streaming_preview {
+                        let preview_list = &seg_to_preview[seg_idx as usize];
+                        if !preview_list.is_empty() {
+                            let max_pl = if sp.stride as usize == FD_STRIDE {
+                                PAYLOAD_FD
+                            } else {
+                                PAYLOAD_CLASSIC
+                            };
+                            let eff_len = (msg.dlc as usize).min(msg.data.len()).min(max_pl);
+                            let eff_data = &msg.data[..eff_len];
+                            for &acc_idx in preview_list {
+                                if let Ok(Some(val)) = decode_signal_bytes_opt(
+                                    &preview_specs_ro[acc_idx].signal,
+                                    eff_len as u8,
+                                    eff_data,
+                                ) {
+                                    if val.is_finite() {
+                                        local_prev[acc_idx].push(ts, val);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 Ok(())
             })?;
+            let preview_buckets: Vec<(usize, Vec<StreamBucket>)> = local_prev
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, acc)| {
+                    if acc.buckets.is_empty() {
+                        None
+                    } else {
+                        Some((i, acc.buckets))
+                    }
+                })
+                .collect();
             Ok((
                 ChunkFiltered {
                     frames_total: local_frames,
                     raw_min: local_min,
                     raw_max: local_max,
-                    records,
+                    segments,
+                    preview_buckets,
                 },
                 perr,
             ))
@@ -1476,18 +1693,20 @@ fn build_segments_single_pass(
                     };
                 }
 
-                for rec in chunk.records {
-                    let seg_idx = rec.seg_idx as usize;
-                    let data_slice = &rec.payload[..rec.data_len as usize];
+                for mut sp in chunk.segments {
+                    if sp.frames == 0 {
+                        continue;
+                    }
+                    let seg_idx = sp.seg_idx as usize;
 
                     // 检查是否需要从经典 CAN (17B) 升级到 FD (73B)
                     let needs_upgrade = {
                         let seg = &mut writers[seg_idx];
                         if seg.first_is_fd.is_none() {
-                            seg.first_is_fd = Some(rec.is_fd);
+                            seg.first_is_fd = Some(sp.first_is_fd);
                         }
                         seg.meta.stride == CLASSIC_STRIDE as u32
-                            && (rec.is_fd || data_slice.len() > PAYLOAD_CLASSIC)
+                            && sp.stride as usize == FD_STRIDE
                     };
                     if needs_upgrade {
                         let extra_bytes = writers[seg_idx]
@@ -1512,10 +1731,14 @@ fn build_segments_single_pass(
                                 seg.meta.channel, seg.meta.message
                             ));
                         }
+                    } else if writers[seg_idx].meta.stride == FD_STRIDE as u32
+                        && sp.stride as usize == CLASSIC_STRIDE
+                    {
+                        sp.upgrade_to_fd();
                     }
 
-                    let stride_u64 = writers[seg_idx].meta.stride as u64;
-                    let next_used = budget_used.saturating_add(stride_u64);
+                    let write_len = sp.bytes.len() as u64;
+                    let next_used = budget_used.saturating_add(write_len);
                     if next_used > budget_limit {
                         return Err(budget_error(next_used, budget_mb));
                     }
@@ -1527,41 +1750,33 @@ fn build_segments_single_pass(
                         &mut use_seq,
                     )?;
                     let fd_segment = seg.meta.stride == FD_STRIDE as u32;
-                    if rec.is_fd != fd_segment && !seg.warned_mismatch {
+                    if (sp.saw_mismatch || sp.first_is_fd != fd_segment) && !seg.warned_mismatch {
                         seg.warned_mismatch = true;
                         warnings.push(format!(
                             "报文 Ch{}/{} 首帧与后续帧的 FD 标志不一致；按 {} 字节 stride 截断写入",
                             seg.meta.channel, seg.meta.message, seg.meta.stride
                         ));
                     }
-                    if rec.timestamp < seg.last_timestamp {
+                    if sp.unsorted || sp.first_ts < seg.last_timestamp {
                         seg.unsorted = true;
                     }
-                    seg.last_timestamp = rec.timestamp;
+                    seg.last_timestamp = sp.last_ts;
                     let writer = seg.writer.as_mut().unwrap();
-                    let short_payload =
-                        write_record(writer, rec.timestamp, rec.dlc, data_slice, fd_segment)?;
-                    if short_payload {
-                        seg.short_payload_frames = seg.short_payload_frames.saturating_add(1);
-                    }
-                    seg.meta.frames = seg.meta.frames.saturating_add(1);
+                    writer
+                        .write_all(&sp.bytes)
+                        .map_err(|err| CoreError::new(DISK_FULL, format!("写入帧缓存失败：{err}")))?;
+                    seg.short_payload_frames = seg
+                        .short_payload_frames
+                        .saturating_add(sp.short_payload_frames);
+                    seg.meta.frames = seg.meta.frames.saturating_add(sp.frames);
                     budget_used = next_used;
+                }
 
-                    // 渐进式流式预览：仅对首屏可见信号顺路解码进 O(1) 抽稀桶
-                    if has_streaming_preview {
-                        let preview_list = &seg_to_preview[seg_idx];
-                        if !preview_list.is_empty() {
-                            let payload_len = if fd_segment { PAYLOAD_FD } else { PAYLOAD_CLASSIC };
-                            let eff_len = (rec.dlc as usize).min(data_slice.len()).min(payload_len);
-                            let eff_data = &data_slice[..eff_len];
-                            for &acc_idx in preview_list {
-                                let acc = &mut stream_accs[acc_idx];
-                                if let Ok(Some(val)) =
-                                    decode_signal_bytes_opt(&acc.spec.signal, eff_len as u8, eff_data)
-                                {
-                                    acc.push(rec.timestamp, val);
-                                }
-                            }
+                if has_streaming_preview {
+                    for (acc_idx, buckets) in chunk.preview_buckets {
+                        let acc = &mut stream_accs[acc_idx];
+                        for bucket in buckets {
+                            acc.push_bucket(bucket);
                         }
                     }
                 }
@@ -1750,6 +1965,7 @@ fn build_segments_single_pass(
     })
 }
 
+#[allow(dead_code)]
 fn write_record(
     writer: &mut BufWriter<File>,
     timestamp: f64,

@@ -305,7 +305,7 @@ def _abs_datetime(t: float, t_min_str: str | None) -> datetime | None:
 
 
 def _format_delta_time(dt_s: float) -> str:
-    """格式化游标时间差 Δt（自动支持 ms / s / 跨天 Nd HH:MM:SS.mmm）。"""
+    """格式化游标时间差 Δt（自动支持 ms / s / m s / h m s / 天 h m s）。"""
     try:
         val = float(dt_s)
     except (TypeError, ValueError):
@@ -315,16 +315,23 @@ def _format_delta_time(dt_s: float) -> str:
     abs_dt = abs(val)
     if abs_dt < 1.0:
         return f"{val * 1000.0:+.3f} ms"
-    if abs_dt < 86400.0:
+    if abs_dt < 59.99995:
         return f"{val:+.4f} s"
     sign = "+" if val >= 0 else "-"
-    days = int(abs_dt // 86400)
-    rem = abs_dt - days * 86400
-    hours = int(rem // 3600)
-    rem -= hours * 3600
-    mins = int(rem // 60)
-    secs = rem - mins * 60
-    return f"{sign}{days}d {hours:02d}:{mins:02d}:{secs:06.3f}"
+    total_cs = int(round(abs_dt * 100.0))
+    days, rem = divmod(total_cs, 86400 * 100)
+    hours, rem = divmod(rem, 3600 * 100)
+    mins, cs = divmod(rem, 60 * 100)
+    parts: list[str] = []
+    if days > 0:
+        parts.append(f"{days}天")
+    if hours > 0:
+        parts.append(f"{hours}h")
+    if mins > 0:
+        parts.append(f"{mins}m")
+    if cs > 0 or not parts:
+        parts.append(f"{cs / 100.0:.2f}s")
+    return f"{sign}{' '.join(parts)}"
 
 
 def format_axis_time(t: float, time_format: str, t_min_str: str | None,
@@ -1019,6 +1026,9 @@ class PlotCanvas(QWidget):
         self._select_pos: QPointF | None = None
         # A / D：Y 轴覆盖范围（key = series key）。只影响布局，不触发取数。
         self._y_override: dict[str, tuple[float, float]] = {}
+        # 按信号异常值剔除配置（key -> {mode, min, max, threshold, removed, kept, lo, hi}）
+        self._outlier_filters: dict[str, dict] = {}
+        self._static_data_raw: dict | None = None
         # v0.9.1：平行判定参考线 & Common Axis 共轴分组（方案 A：无冲突融入 4 种模式）
         self._ref_lines: list[ReferenceLine] = []
         self._ref_lines_version: int = 0
@@ -1226,6 +1236,8 @@ class PlotCanvas(QWidget):
         """注入 ``PlotSession`` 并完成首次取数（只在打开会话时调用）。"""
         self._session = session
         self._static_data = None
+        self._static_data_raw = None
+        self._outlier_filters.clear()
         self._streaming_active = False
         self._info = dict(info or {})
         self._signal_meta = {str(item.get("key")): dict(item)
@@ -1267,6 +1279,11 @@ class PlotCanvas(QWidget):
         """静态回退通道（"不建缓存继续"）：一份一次性抽稀数据，不持有会话。"""
         self._session = None
         self._static_data = dict(data or {})
+        self._static_data_raw = {
+            **self._static_data,
+            "series": [dict(s) for s in (self._static_data.get("series") or [])],
+        }
+        self._outlier_filters.clear()
         if time_format:
             self._time_format = str(time_format)
         self._info = {}
@@ -2261,6 +2278,192 @@ class PlotCanvas(QWidget):
 
     def set_active_keys(self, keys: list[str]) -> None:
         self._active_keys = {str(key) for key in keys}
+
+    # ------------------------------------------------- 按信号异常值剔除 ----
+    def outlier_filter(self, key: str) -> dict | None:
+        flt = self._outlier_filters.get(str(key))
+        return dict(flt) if flt else None
+
+    def outlier_filters(self) -> dict[str, dict]:
+        return {k: dict(v) for k, v in self._outlier_filters.items()}
+
+    def set_signal_outlier_filter(self, key: str, spec: dict | None) -> dict:
+        """为指定信号设置或关闭异常值剔除（优先走 Rust 内核全量重算，静态模式本地回退）。"""
+        key = str(key or "")
+        if not key:
+            return {"ok": False, "error": "empty key"}
+        mode = str((spec or {}).get("mode") or "off").strip().lower()
+        payload: dict | None = None
+        if mode in ("range", "spike", "mad"):
+            payload = {"mode": mode}
+            if mode == "range":
+                if (spec or {}).get("min") is not None:
+                    payload["min"] = float(spec["min"])
+                if (spec or {}).get("max") is not None:
+                    payload["max"] = float(spec["max"])
+                if "min" not in payload and "max" not in payload:
+                    mode = "off"
+                    payload = None
+            else:
+                thr = (spec or {}).get("threshold")
+                if thr is None or not _finite(thr) or float(thr) <= 0.0:
+                    return {"ok": False, "error": "阈值必须为正数"}
+                payload["threshold"] = float(thr)
+        else:
+            mode = "off"
+
+        if self._session is not None and hasattr(self._session, "set_signal_filter"):
+            try:
+                res = dict(self._session.set_signal_filter(key, payload))
+            except Exception as exc:  # noqa: BLE001 - 非法配置返回给 UI，不崩主线程
+                return {"ok": False, "error": str(exc)}
+            st = res.get("stats")
+            if isinstance(st, dict) and st.get("key"):
+                self._stats[key] = dict(st)
+            if payload is None or res.get("mode") == "off":
+                self._outlier_filters.pop(key, None)
+            else:
+                saved = dict(payload)
+                saved["removed"] = int(res.get("removed") or 0)
+                saved["kept"] = int(res.get("kept") or 0)
+                saved["lo"] = res.get("lo")
+                saved["hi"] = res.get("hi")
+                self._outlier_filters[key] = saved
+            self._invalidate_layout()
+            self._request_view(self._actual_width(), force=True)
+            return res
+
+        if self._static_data_raw is not None:
+            res = self._apply_static_outlier_filter(key, payload)
+            self._invalidate_layout()
+            self._request_view(self._actual_width(), force=True)
+            return res
+
+        if payload is None:
+            self._outlier_filters.pop(key, None)
+        else:
+            self._outlier_filters[key] = dict(payload)
+        return {"ok": True, "key": key, "mode": mode, "removed": 0, "kept": 0}
+
+    def _apply_static_outlier_filter(self, key: str, payload: dict | None) -> dict:
+        """静态数据通道（不建缓存继续 / 单元测试）的本地异常值过滤回退。"""
+        raw_series = list((self._static_data_raw or {}).get("series") or [])
+        cur_series = list((self._static_data or {}).get("series") or [])
+        if len(cur_series) != len(raw_series):
+            cur_series = [dict(s) for s in raw_series]
+        target_idx = -1
+        for idx, item in enumerate(raw_series):
+            if _series_key(item) == key:
+                target_idx = idx
+                break
+        if target_idx < 0:
+            return {"ok": False, "error": f"未找到信号 {key}"}
+        raw_item = raw_series[target_idx]
+        ts = list(raw_item.get("t") or [])
+        mins = list(raw_item.get("min") or [])
+        maxs = list(raw_item.get("max") or [])
+        means = list(raw_item.get("mean") or [])
+        n = len(ts)
+
+        def _val_at(i: int) -> float | None:
+            for arr in (means, maxs, mins):
+                if i < len(arr) and _finite(arr[i]):
+                    return float(arr[i])
+            return None
+
+        vals = [_val_at(i) for i in range(n)]
+        lo_bound: float | None = None
+        hi_bound: float | None = None
+        keep_mask = [True] * n
+        removed = 0
+
+        if payload is not None:
+            mode = str(payload.get("mode") or "off")
+            if mode == "range":
+                lo_bound = payload.get("min")
+                hi_bound = payload.get("max")
+                for i, v in enumerate(vals):
+                    if v is None:
+                        continue
+                    if (lo_bound is not None and v < lo_bound) or (hi_bound is not None and v > hi_bound):
+                        keep_mask[i] = False
+                        removed += 1
+            elif mode == "mad":
+                k = float(payload.get("threshold") or 3.5)
+                finite_vals = sorted(v for v in vals if v is not None)
+                if len(finite_vals) >= 3:
+                    mid = len(finite_vals) // 2
+                    med = finite_vals[mid] if len(finite_vals) % 2 == 1 else 0.5 * (finite_vals[mid - 1] + finite_vals[mid])
+                    devs = sorted(abs(x - med) for x in finite_vals)
+                    mad = devs[mid] if len(devs) % 2 == 1 else 0.5 * (devs[mid - 1] + devs[mid])
+                    sigma = 1.4826 * mad
+                    if sigma <= 1e-12:
+                        q25 = finite_vals[len(finite_vals) // 4]
+                        q75 = finite_vals[(3 * len(finite_vals)) // 4]
+                        sigma = abs(q75 - q25) / 1.3489795 if abs(q75 - q25) > 1e-12 else max(abs(med) * 1e-6, 1e-9)
+                    lo_bound = med - k * sigma
+                    hi_bound = med + k * sigma
+                    for i, v in enumerate(vals):
+                        if v is not None and (v < lo_bound or v > hi_bound):
+                            keep_mask[i] = False
+                            removed += 1
+            elif mode == "spike":
+                thr = float(payload.get("threshold") or 0.0)
+                for i, v in enumerate(vals):
+                    if v is None:
+                        continue
+                    win = [vals[j] for j in range(max(0, i - 2), min(n, i + 3)) if vals[j] is not None]
+                    if len(win) >= 3:
+                        win.sort()
+                        m = len(win) // 2
+                        med = win[m] if len(win) % 2 == 1 else 0.5 * (win[m - 1] + win[m])
+                        if abs(v - med) > thr:
+                            keep_mask[i] = False
+                            removed += 1
+
+        new_item = dict(raw_item)
+        new_item["t"] = [ts[i] for i in range(n) if keep_mask[i]]
+        new_item["min"] = [mins[i] for i in range(n) if i < len(mins) and keep_mask[i]]
+        new_item["max"] = [maxs[i] for i in range(n) if i < len(maxs) and keep_mask[i]]
+        new_item["mean"] = [means[i] for i in range(n) if i < len(means) and keep_mask[i]]
+        kept_vals = [vals[i] for i in range(n) if keep_mask[i] and vals[i] is not None]
+        st = {
+            "key": key,
+            "count": len(kept_vals),
+            "vmin": min(kept_vals) if kept_vals else 0.0,
+            "vmax": max(kept_vals) if kept_vals else 0.0,
+            "mean": (sum(kept_vals) / len(kept_vals)) if kept_vals else 0.0,
+            "first": kept_vals[0] if kept_vals else 0.0,
+            "last": kept_vals[-1] if kept_vals else 0.0,
+            "pending": False,
+            "filtered_count": removed,
+        }
+        new_item["count"] = st["count"]
+        new_item["vmin"] = st["vmin"]
+        new_item["vmax"] = st["vmax"]
+        new_item["mean_all"] = st["mean"]
+        cur_series[target_idx] = new_item
+        self._static_data = {**(self._static_data or {}), "series": cur_series}
+        self._stats[key] = st
+        if payload is None:
+            self._outlier_filters.pop(key, None)
+        else:
+            saved = dict(payload)
+            saved["removed"] = removed
+            saved["kept"] = len(kept_vals)
+            saved["lo"] = lo_bound
+            saved["hi"] = hi_bound
+            self._outlier_filters[key] = saved
+        return {
+            "ok": True,
+            "key": key,
+            "mode": str(payload["mode"]) if payload else "off",
+            "removed": removed,
+            "kept": len(kept_vals),
+            "lo": lo_bound,
+            "hi": hi_bound,
+            "stats": st,
+        }
 
     def refresh_view(self) -> None:
         self._request_view(self._actual_width(), force=True)
@@ -3390,6 +3593,11 @@ class PlotCanvas(QWidget):
         style = self._styles.get(key) or SeriesStyle(series_color(0))
         name = str(meta.get("signal") or key)
         unit = (meta.get("unit") or "").strip()
+        flt = self._outlier_filters.get(key)
+        flt_tag = ""
+        if flt:
+            rm = int(flt.get("removed") or 0)
+            flt_tag = f"滤-{rm}" if rm > 0 else "已过滤"
 
         name_font = _scaled_font(self.font(), -1.5, weight=QFont.Weight.DemiBold)
         unit_font = _scaled_font(self.font(), -2.0)
@@ -3398,8 +3606,9 @@ class PlotCanvas(QWidget):
 
         max_pill_w = max(60.0, rect.width() - 16.0)
         unit_w = (unit_metrics.horizontalAdvance(unit) + 6) if unit else 0
-        # 左内边距 7 + 色条 4 + 间距 6 + 名称 + 单位 + 右内边距 8
-        chrome_w = 25.0 + unit_w
+        flt_w = (unit_metrics.horizontalAdvance(flt_tag) + 8) if flt_tag else 0
+        # 左内边距 7 + 色条 4 + 间距 6 + 名称 + 单位 + 过滤标记 + 右内边距 8
+        chrome_w = 25.0 + unit_w + flt_w
         avail_name_w = max(24, int(max_pill_w - chrome_w))
         elided_name = name_metrics.elidedText(name, Qt.TextElideMode.ElideRight, avail_name_w)
         name_w = name_metrics.horizontalAdvance(elided_name)
@@ -3433,12 +3642,20 @@ class PlotCanvas(QWidget):
                          elided_name)
 
         # 淡色单位
+        cur_x = text_x + name_w + 5.0
         if unit:
             painter.setFont(unit_font)
             painter.setPen(QColor(pal.text_muted))
-            painter.drawText(QRectF(text_x + name_w + 5.0, pill_y, unit_w, pill_h),
+            painter.drawText(QRectF(cur_x, pill_y, unit_w, pill_h),
                              int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                              unit)
+            cur_x += unit_w
+        if flt_tag:
+            painter.setFont(unit_font)
+            painter.setPen(QColor(pal.accent))
+            painter.drawText(QRectF(cur_x, pill_y, flt_w, pill_h),
+                             int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                             flt_tag)
         painter.restore()
 
     def _draw_center_message(self, painter: QPainter, text: str) -> None:
@@ -4559,10 +4776,11 @@ class ExportProgressDialog(QDialog):
         lay.addWidget(self._lbl_status)
 
         self._bar = QProgressBar(self)
+        self._bar.setObjectName("exportProgressBar")
         self._bar.setRange(0, 100)
         self._bar.setValue(0)
         self._bar.setTextVisible(True)
-        self._bar.setFixedHeight(18)
+        self._bar.setFixedHeight(22)
         lay.addWidget(self._bar)
 
         self._lbl_detail = QLabel("", self)
@@ -4668,6 +4886,11 @@ class ExportProgressDialog(QDialog):
             f"QDialog#exportProgressDialog {{ background: {pal.surface}; }}"
             f"QLabel#exportDlgStatus {{ color: {pal.text_primary}; font-size: 13px; font-weight: 600; }}"
             f"QLabel#exportDlgDetail {{ color: {pal.text_muted}; font-size: 11px; }}"
+            f"QProgressBar#exportProgressBar {{ background: {pal.surface_header}; "
+            f"border: 1px solid {pal.border}; border-radius: 5px; "
+            f"min-height: 22px; max-height: 22px; text-align: center; "
+            f"color: {pal.text_primary}; font-size: 11px; font-weight: 600; }}"
+            f"QProgressBar#exportProgressBar::chunk {{ background: {pal.accent}; border-radius: 4px; }}"
         )
 
 
@@ -6609,9 +6832,7 @@ class CursorReadoutDrawer(QWidget):
         has_a = ca is not None and _finite(ca)
         has_b = cb is not None and _finite(cb)
         if has_a and has_b and dt is not None and _finite(dt):
-            abs_dt = abs(float(dt))
-            dt_text = (f"{float(dt) * 1000.0:.3f} ms" if abs_dt < 1.0
-                       else f"{float(dt):.3f} s")
+            dt_text = _format_delta_time(float(dt))
             self._lbl_dt.setText(f"Δt  {dt_text}")
             if freq is not None and _finite(freq):
                 f_val = float(freq)
@@ -6732,6 +6953,7 @@ class ChartStyleDrawer(QWidget):
     line_width_changed = Signal(str, float)
     mean_toggled = Signal(bool)
     y_range_changed = Signal(str, object, object)
+    outlier_filter_changed = Signal(str, object)
     time_format_changed = Signal(str)
     minimap_toggled = Signal(bool)
     target_changed = Signal(str)
@@ -6914,6 +7136,177 @@ class ChartStyleDrawer(QWidget):
         self._y_manual_wrap.setVisible(False)
         lay.addWidget(self._y_manual_wrap)
 
+        lay.addWidget(self._make_divider(body))
+
+        # ---- Section 3: 按信号异常值剔除（可手动调阈值） ----
+        sec_out = QLabel("异常值剔除", body)
+        sec_out.setObjectName("drawerSectionTitle")
+        lay.addWidget(sec_out)
+
+        out_seg = QFrame(body)
+        out_seg.setObjectName("styleSegGroup")
+        out_row = QHBoxLayout(out_seg)
+        out_row.setContentsMargins(2, 2, 2, 2)
+        out_row.setSpacing(2)
+        self._outlier_mode_btns: dict[str, QToolButton] = {}
+        for short_lbl, mode_val, tip in (
+            ("关闭", "off", "不过滤，保留全部原始采样"),
+            ("区间", "range", "设定有效数值上下限，剔除超界错误码/失效值"),
+            ("尖峰", "spike", "按 5 点局部中值偏离 Δy 剔除单/双帧突变毛刺（保留真实阶跃）"),
+            ("离群", "mad", "按鲁棒中位数 ± k×MAD 自动剔除统计离群点"),
+        ):
+            b = QToolButton(out_seg)
+            b.setObjectName("styleSegBtn")
+            b.setText(short_lbl)
+            b.setToolTip(tip)
+            b.setCheckable(True)
+            b.setChecked(mode_val == "off")
+            b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            b.setFixedHeight(25)
+            b.clicked.connect(lambda _c=False, m=mode_val: self._on_outlier_mode_clicked(m))
+            out_row.addWidget(b, 1)
+            self._outlier_mode_btns[mode_val] = b
+        lay.addWidget(out_seg)
+
+        # (a) 有效区间上下限
+        self._out_range_wrap = QWidget(body)
+        self._out_range_wrap.setMinimumWidth(0)
+        or_grid = QGridLayout(self._out_range_wrap)
+        or_grid.setContentsMargins(0, 2, 0, 0)
+        or_grid.setHorizontalSpacing(6)
+        or_grid.setVerticalSpacing(4)
+        lbl_omin = QLabel("下限 (≥)", self._out_range_wrap)
+        lbl_omin.setObjectName("styleFieldLabel")
+        lbl_omax = QLabel("上限 (≤)", self._out_range_wrap)
+        lbl_omax.setObjectName("styleFieldLabel")
+        self.edit_out_min = QLineEdit(self._out_range_wrap)
+        self.edit_out_min.setObjectName("styleNumInput")
+        self.edit_out_min.setPlaceholderText("不限")
+        self.edit_out_min.setMinimumWidth(0)
+        self.edit_out_max = QLineEdit(self._out_range_wrap)
+        self.edit_out_max.setObjectName("styleNumInput")
+        self.edit_out_max.setPlaceholderText("不限")
+        self.edit_out_max.setMinimumWidth(0)
+        for edit in (self.edit_out_min, self.edit_out_max):
+            val = QDoubleValidator(edit)
+            val.setNotation(QDoubleValidator.Notation.StandardNotation)
+            edit.setValidator(val)
+            edit.returnPressed.connect(self._apply_outlier_range)
+        self.btn_out_range_apply = QToolButton(self._out_range_wrap)
+        self.btn_out_range_apply.setObjectName("styleCustomColorBtn")
+        self.btn_out_range_apply.setText("应用")
+        self.btn_out_range_apply.setFixedHeight(24)
+        self.btn_out_range_apply.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_out_range_apply.clicked.connect(self._apply_outlier_range)
+        or_grid.addWidget(lbl_omin, 0, 0)
+        or_grid.addWidget(lbl_omax, 0, 1)
+        or_grid.addWidget(self.edit_out_min, 1, 0)
+        or_grid.addWidget(self.edit_out_max, 1, 1)
+        or_grid.addWidget(self.btn_out_range_apply, 1, 2)
+        or_grid.setColumnStretch(0, 1)
+        or_grid.setColumnStretch(1, 1)
+        self._out_range_wrap.setVisible(False)
+        lay.addWidget(self._out_range_wrap)
+
+        # (b) 尖峰突变阈值 Δy
+        self._out_spike_wrap = QWidget(body)
+        self._out_spike_wrap.setMinimumWidth(0)
+        os_lay = QVBoxLayout(self._out_spike_wrap)
+        os_lay.setContentsMargins(0, 2, 0, 0)
+        os_lay.setSpacing(4)
+        os_row = QHBoxLayout()
+        os_row.setContentsMargins(0, 0, 0, 0)
+        os_row.setSpacing(6)
+        lbl_spk = QLabel("跳变阈值 Δy", self._out_spike_wrap)
+        lbl_spk.setObjectName("styleFieldLabel")
+        self.edit_out_spike = QLineEdit(self._out_spike_wrap)
+        self.edit_out_spike.setObjectName("styleNumInput")
+        self.edit_out_spike.setPlaceholderText("例如 20")
+        self.edit_out_spike.setMinimumWidth(0)
+        spk_val = QDoubleValidator(1e-9, 1e18, 6, self.edit_out_spike)
+        spk_val.setNotation(QDoubleValidator.Notation.StandardNotation)
+        self.edit_out_spike.setValidator(spk_val)
+        self.edit_out_spike.returnPressed.connect(self._apply_outlier_spike)
+        self.btn_out_spike_apply = QToolButton(self._out_spike_wrap)
+        self.btn_out_spike_apply.setObjectName("styleCustomColorBtn")
+        self.btn_out_spike_apply.setText("应用")
+        self.btn_out_spike_apply.setFixedHeight(24)
+        self.btn_out_spike_apply.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_out_spike_apply.clicked.connect(self._apply_outlier_spike)
+        os_row.addWidget(lbl_spk, 0)
+        os_row.addWidget(self.edit_out_spike, 1)
+        os_row.addWidget(self.btn_out_spike_apply, 0)
+        os_lay.addLayout(os_row)
+        lbl_spk_hint = QLabel("偏离 5 点局部中值超过 Δy 视为尖峰，保留真实阶跃", self._out_spike_wrap)
+        lbl_spk_hint.setObjectName("styleOutlierHint")
+        lbl_spk_hint.setWordWrap(True)
+        os_lay.addWidget(lbl_spk_hint)
+        self._out_spike_wrap.setVisible(False)
+        lay.addWidget(self._out_spike_wrap)
+
+        # (c) 统计离群 MAD 倍数 k（滑条 + 手动精确输入）
+        self._out_mad_wrap = QWidget(body)
+        self._out_mad_wrap.setMinimumWidth(0)
+        om_lay = QVBoxLayout(self._out_mad_wrap)
+        om_lay.setContentsMargins(0, 2, 0, 0)
+        om_lay.setSpacing(4)
+        om_hdr = QHBoxLayout()
+        om_hdr.setContentsMargins(0, 0, 0, 0)
+        om_hdr.setSpacing(6)
+        lbl_mad = QLabel("阈值倍数 k", self._out_mad_wrap)
+        lbl_mad.setObjectName("styleFieldLabel")
+        om_hdr.addWidget(lbl_mad, 0)
+        om_hdr.addStretch(1)
+        self._lbl_mad_val = QLabel("3.5 × MAD", self._out_mad_wrap)
+        self._lbl_mad_val.setObjectName("styleMonoVal")
+        om_hdr.addWidget(self._lbl_mad_val, 0)
+        om_lay.addLayout(om_hdr)
+
+        self.slider_out_mad = QSlider(Qt.Orientation.Horizontal, self._out_mad_wrap)
+        self.slider_out_mad.setObjectName("styleWidthSlider")
+        self.slider_out_mad.setMinimumWidth(0)
+        self.slider_out_mad.setFixedHeight(22)
+        self.slider_out_mad.setRange(5, 150)  # 0.5 .. 15.0
+        self.slider_out_mad.setSingleStep(5)
+        self.slider_out_mad.setPageStep(10)
+        self.slider_out_mad.setValue(35)
+        self.slider_out_mad.valueChanged.connect(self._on_mad_slider_changed)
+        om_lay.addWidget(self.slider_out_mad)
+
+        om_in = QHBoxLayout()
+        om_in.setContentsMargins(0, 0, 0, 0)
+        om_in.setSpacing(6)
+        self.edit_out_mad = QLineEdit(self._out_mad_wrap)
+        self.edit_out_mad.setObjectName("styleNumInput")
+        self.edit_out_mad.setText("3.5")
+        self.edit_out_mad.setMinimumWidth(0)
+        mad_val = QDoubleValidator(0.1, 1000.0, 3, self.edit_out_mad)
+        mad_val.setNotation(QDoubleValidator.Notation.StandardNotation)
+        self.edit_out_mad.setValidator(mad_val)
+        self.edit_out_mad.returnPressed.connect(self._apply_outlier_mad_from_edit)
+        self.btn_out_mad_apply = QToolButton(self._out_mad_wrap)
+        self.btn_out_mad_apply.setObjectName("styleCustomColorBtn")
+        self.btn_out_mad_apply.setText("应用")
+        self.btn_out_mad_apply.setFixedHeight(24)
+        self.btn_out_mad_apply.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_out_mad_apply.clicked.connect(self._apply_outlier_mad_from_edit)
+        om_in.addWidget(self.edit_out_mad, 1)
+        om_in.addWidget(self.btn_out_mad_apply, 0)
+        om_lay.addLayout(om_in)
+        self._out_mad_wrap.setVisible(False)
+        lay.addWidget(self._out_mad_wrap)
+
+        self._mad_debounce = QTimer(self)
+        self._mad_debounce.setSingleShot(True)
+        self._mad_debounce.setInterval(140)
+        self._mad_debounce.timeout.connect(self._emit_outlier_mad_slider)
+
+        self._lbl_outlier_status = QLabel("", body)
+        self._lbl_outlier_status.setObjectName("styleOutlierStatus")
+        self._lbl_outlier_status.setWordWrap(True)
+        self._lbl_outlier_status.setVisible(False)
+        lay.addWidget(self._lbl_outlier_status)
+
         # ---- 可选全局控件（已迁移至右侧平级「坐标轴与视图」栏，仅在 include_global=True 时展示） ----
         self._global_wrap = QWidget(body)
         g_lay = QVBoxLayout(self._global_wrap)
@@ -7030,7 +7423,9 @@ class ChartStyleDrawer(QWidget):
                           line_width: float | None = None,
                           y_override: tuple[float, float] | None = None,
                           y_auto: tuple[float, float] | None = None,
-                          update_override: bool = False) -> None:
+                          update_override: bool = False,
+                          outlier_filter: dict | None = None,
+                          update_outlier: bool = False) -> None:
         item = self._series_by_key.get(key)
         if item is None:
             return
@@ -7048,6 +7443,8 @@ class ChartStyleDrawer(QWidget):
             item["y_auto"] = y_auto
         if update_override:
             item["y_override"] = y_override
+        if update_outlier:
+            item["outlier_filter"] = dict(outlier_filter) if outlier_filter else None
         if key == self._selected_key:
             self._load_selected_into_controls()
 
@@ -7079,6 +7476,11 @@ class ChartStyleDrawer(QWidget):
         self.slider_width.setEnabled(has_target)
         self.chk_y_auto.setEnabled(has_target)
         self._y_manual_wrap.setEnabled(has_target)
+        for btn in self._outlier_mode_btns.values():
+            btn.setEnabled(has_target)
+        self._out_range_wrap.setEnabled(has_target)
+        self._out_spike_wrap.setEnabled(has_target)
+        self._out_mad_wrap.setEnabled(has_target)
 
     def _load_selected_into_controls(self) -> None:
         item = self._series_by_key.get(self._selected_key or "")
@@ -7092,6 +7494,8 @@ class ChartStyleDrawer(QWidget):
                 self._lbl_lw_val.setText("1.5 px")
                 self.chk_y_auto.setChecked(True)
                 self._y_manual_wrap.setVisible(False)
+                self._set_outlier_ui_mode("off")
+                self._lbl_outlier_status.setVisible(False)
                 return
             color = str(item.get("color") or "")
             self._refresh_swatch_styles(color)
@@ -7112,6 +7516,25 @@ class ChartStyleDrawer(QWidget):
             else:
                 self.edit_y_min.setText("")
                 self.edit_y_max.setText("")
+            flt = item.get("outlier_filter") if isinstance(item.get("outlier_filter"), dict) else None
+            mode = str(flt.get("mode") or "off") if flt else "off"
+            if mode not in ("off", "range", "spike", "mad"):
+                mode = "off"
+            self._set_outlier_ui_mode(mode)
+            if flt and mode == "range":
+                lo_v = flt.get("min")
+                hi_v = flt.get("max")
+                self.edit_out_min.setText(_fmt_num(lo_v, 6) if _finite(lo_v) else "")
+                self.edit_out_max.setText(_fmt_num(hi_v, 6) if _finite(hi_v) else "")
+            elif flt and mode == "spike":
+                thr = flt.get("threshold")
+                self.edit_out_spike.setText(_fmt_num(thr, 6) if _finite(thr) else "")
+            elif flt and mode == "mad":
+                k = float(flt.get("threshold") or 3.5)
+                self.slider_out_mad.setValue(max(5, min(150, int(round(k * 10.0)))))
+                self._lbl_mad_val.setText(f"{k:.1f} × MAD")
+                self.edit_out_mad.setText(_fmt_num(k, 3))
+            self._update_outlier_status_label(flt)
         finally:
             self._guard = False
 
@@ -7230,6 +7653,159 @@ class ChartStyleDrawer(QWidget):
         if not self._guard:
             self.minimap_toggled.emit(bool(checked))
 
+    def _set_outlier_ui_mode(self, mode: str) -> None:
+        for k, btn in self._outlier_mode_btns.items():
+            btn.setChecked(k == mode)
+        self._out_range_wrap.setVisible(mode == "range")
+        self._out_spike_wrap.setVisible(mode == "spike")
+        self._out_mad_wrap.setVisible(mode == "mad")
+
+    def _update_outlier_status_label(self, flt: dict | None) -> None:
+        if not isinstance(flt, dict) or str(flt.get("mode") or "off") == "off":
+            self._lbl_outlier_status.setVisible(False)
+            self._lbl_outlier_status.setText("")
+            return
+        removed = int(flt.get("removed") or 0)
+        kept = int(flt.get("kept") or 0)
+        mode = str(flt.get("mode") or "")
+        lo = flt.get("lo")
+        hi = flt.get("hi")
+        parts = [f"已剔除 {removed:,} 点"]
+        if kept > 0:
+            parts.append(f"保留 {kept:,} 点")
+        if mode == "mad" and _finite(lo) and _finite(hi):
+            parts.append(f"有效 [{_fmt_num(lo, 4)}, {_fmt_num(hi, 4)}]")
+        self._lbl_outlier_status.setText(" · ".join(parts))
+        self._lbl_outlier_status.setVisible(True)
+
+    def _on_outlier_mode_clicked(self, mode: str) -> None:
+        if self._guard or not self._selected_key:
+            return
+        self._mad_debounce.stop()
+        self._guard = True
+        try:
+            self._set_outlier_ui_mode(mode)
+            item = self._series_by_key.get(self._selected_key) or {}
+            lo_hi = item.get("y_auto")
+            if mode == "range":
+                if not self.edit_out_min.text().strip() and not self.edit_out_max.text().strip():
+                    if lo_hi and len(lo_hi) == 2 and _finite(lo_hi[0]) and _finite(lo_hi[1]):
+                        self.edit_out_min.setText(_fmt_num(lo_hi[0], 6))
+                        self.edit_out_max.setText(_fmt_num(lo_hi[1], 6))
+            elif mode == "spike":
+                if not self.edit_out_spike.text().strip():
+                    span = 10.0
+                    if lo_hi and len(lo_hi) == 2 and _finite(lo_hi[0]) and _finite(lo_hi[1]):
+                        raw_span = abs(float(lo_hi[1]) - float(lo_hi[0]))
+                        if raw_span > 1e-6:
+                            span = round(max(1e-3, raw_span * 0.15), 4)
+                    self.edit_out_spike.setText(_fmt_num(span, 4))
+            elif mode == "mad":
+                if not self.edit_out_mad.text().strip():
+                    self.edit_out_mad.setText("3.5")
+                    self.slider_out_mad.setValue(35)
+                    self._lbl_mad_val.setText("3.5 × MAD")
+        finally:
+            self._guard = False
+
+        if mode == "off":
+            self._lbl_outlier_status.setVisible(False)
+            self.outlier_filter_changed.emit(self._selected_key, None)
+        elif mode == "range":
+            self._apply_outlier_range()
+        elif mode == "spike":
+            self._apply_outlier_spike()
+        elif mode == "mad":
+            self._apply_outlier_mad_from_edit()
+
+    def _apply_outlier_range(self) -> None:
+        if self._guard or not self._selected_key:
+            return
+        lo_txt = self.edit_out_min.text().strip()
+        hi_txt = self.edit_out_max.text().strip()
+        lo = None
+        hi = None
+        try:
+            if lo_txt:
+                lo = float(lo_txt)
+            if hi_txt:
+                hi = float(hi_txt)
+        except ValueError:
+            return
+        if lo is not None and hi is not None and lo > hi:
+            self._lbl_outlier_status.setText("下限不能大于上限")
+            self._lbl_outlier_status.setVisible(True)
+            return
+        if lo is None and hi is None:
+            self.outlier_filter_changed.emit(self._selected_key, None)
+            return
+        self.outlier_filter_changed.emit(
+            self._selected_key,
+            {"mode": "range", "min": lo, "max": hi},
+        )
+
+    def _apply_outlier_spike(self) -> None:
+        if self._guard or not self._selected_key:
+            return
+        try:
+            thr = float(self.edit_out_spike.text().strip())
+        except ValueError:
+            return
+        if not math.isfinite(thr) or thr <= 0.0:
+            self._lbl_outlier_status.setText("跳变阈值 Δy 必须大于 0")
+            self._lbl_outlier_status.setVisible(True)
+            return
+        self.outlier_filter_changed.emit(
+            self._selected_key,
+            {"mode": "spike", "threshold": thr},
+        )
+
+    def _on_mad_slider_changed(self, raw_value: int) -> None:
+        k = round(float(raw_value) / 10.0, 1)
+        self._lbl_mad_val.setText(f"{k:.1f} × MAD")
+        if self._guard or not self._selected_key:
+            return
+        self._guard = True
+        try:
+            self.edit_out_mad.setText(f"{k:.1f}")
+        finally:
+            self._guard = False
+        self._mad_debounce.start()
+
+    def _emit_outlier_mad_slider(self) -> None:
+        if self._guard or not self._selected_key:
+            return
+        if not self._outlier_mode_btns["mad"].isChecked():
+            return
+        k = round(float(self.slider_out_mad.value()) / 10.0, 1)
+        self.outlier_filter_changed.emit(
+            self._selected_key,
+            {"mode": "mad", "threshold": k},
+        )
+
+    def _apply_outlier_mad_from_edit(self) -> None:
+        if self._guard or not self._selected_key:
+            return
+        self._mad_debounce.stop()
+        try:
+            k = float(self.edit_out_mad.text().strip())
+        except ValueError:
+            return
+        if not math.isfinite(k) or k <= 0.0:
+            self._lbl_outlier_status.setText("离群系数 k 必须大于 0")
+            self._lbl_outlier_status.setVisible(True)
+            return
+        self._guard = True
+        try:
+            self.slider_out_mad.setValue(max(5, min(150, int(round(k * 10.0)))))
+            self._lbl_mad_val.setText(f"{k:.1f} × MAD")
+        finally:
+            self._guard = False
+        self.outlier_filter_changed.emit(
+            self._selected_key,
+            {"mode": "mad", "threshold": k},
+        )
+
     def apply_theme(self) -> None:
         pal = theme_tokens.current()
         mono = '"JetBrains Mono", "SF Mono", "Menlo", "Consolas", monospace'
@@ -7257,6 +7833,8 @@ class ChartStyleDrawer(QWidget):
             f"border: 1px solid {pal.border}; border-radius: 5px; padding: 4px 6px; "
             f"font-family: {mono}; font-size: 11px; }}"
             f"QLineEdit#styleNumInput:focus {{ border-color: {pal.accent}; }}"
+            f"QLabel#styleOutlierHint {{ color: {pal.text_muted}; font-size: 10.5px; }}"
+            f"QLabel#styleOutlierStatus {{ color: {pal.accent}; font-size: 11px; font-family: {mono}; }}"
         )
         # 先将各曲线缓存颜色映射到新主题色板，再刷新色板按钮（含选中环）与下拉项色点
         for s_item in self._series_by_key.values():
@@ -7283,7 +7861,7 @@ class CurveStylePopover(QFrame):
         super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
         self.setObjectName("curveStylePopover")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setFixedWidth(284)
+        self.setFixedWidth(296)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -7316,8 +7894,8 @@ class CurveStylePopover(QFrame):
     def show_near(self, global_pos: QPoint) -> None:
         """在目标行齿轮左侧弹出并自动避让屏幕边缘。"""
         self.adjustSize()
-        w = max(284, self.width())
-        h = max(320, min(420, self.sizeHint().height() + 4))
+        w = max(296, self.width())
+        h = max(380, min(560, self.sizeHint().height() + 4))
         self.resize(w, h)
         x = global_pos.x() - w - 10
         y = global_pos.y() - 28
@@ -8782,7 +9360,7 @@ class SelectedSignalsPanel(QFrame):
             act_rename_grp = None
             if self._session_active:
                 act_solo = menu.addAction(ui_icons.icon("waveform", size=14), "仅看此曲线（独奏）")
-                act_style = menu.addAction(ui_icons.icon("gear", size=14), "调整曲线样式与 Y 轴…")
+                act_style = menu.addAction(ui_icons.icon("gear", size=14), "曲线样式 / Y 轴 / 异常值剔除…")
                 act_color = menu.addAction(ui_icons.icon("sliders-h", size=14), "快速修改颜色…")
             if len(sel_keys) >= 2:
                 act_group = menu.addAction(
@@ -9953,6 +10531,7 @@ class PreviewWorkspace(QWidget):
             sp.line_width_changed.connect(self._on_style_line_width_changed)
             sp.mean_toggled.connect(self._on_style_mean_toggled)
             sp.y_range_changed.connect(self._on_style_y_range_changed)
+            sp.outlier_filter_changed.connect(self._on_style_outlier_filter_changed)
             sp.time_format_changed.connect(self._on_style_time_format_changed)
             sp.minimap_toggled.connect(self._on_style_minimap_toggled)
             sp.target_changed.connect(self.canvas.set_selected_key)
@@ -10229,6 +10808,7 @@ class PreviewWorkspace(QWidget):
                 "line_width": float(style.line_width),
                 "y_override": self.canvas.y_override(key),
                 "y_auto": self.canvas._series_range(key),  # noqa: SLF001
+                "outlier_filter": self.canvas.outlier_filter(key),
             })
         sel = self.canvas.selected_key()
         if sel not in {i["key"] for i in items}:
@@ -10628,6 +11208,24 @@ class PreviewWorkspace(QWidget):
         ov = None if (lo is None or hi is None) else (float(lo), float(hi))
         self.style_drawer.sync_series_state(key, y_override=ov, update_override=True)
         self.curve_popover.style_panel.sync_series_state(key, y_override=ov, update_override=True)
+
+    def _on_style_outlier_filter_changed(self, key: str, spec) -> None:
+        res = self.canvas.set_signal_outlier_filter(key, spec if isinstance(spec, dict) else None)
+        if not res.get("ok"):
+            return
+        flt = self.canvas.outlier_filter(key)
+        y_auto = self.canvas._series_range(key)  # noqa: SLF001
+        self.style_drawer.sync_series_state(
+            key, y_auto=y_auto, outlier_filter=flt, update_outlier=True,
+        )
+        self.curve_popover.style_panel.sync_series_state(
+            key, y_auto=y_auto, outlier_filter=flt, update_outlier=True,
+        )
+        if self._overview_populated and self.canvas.is_full_view():
+            self.minimap.set_overview(self.canvas.overview_series(3))
+        if self._x_mode == "xy":
+            self._refresh_xy_view(reset_view=False)
+        self._emit_settings()
 
     def _on_style_time_format_changed(self, fmt: str) -> None:
         self.apply_time_format(fmt, emit=True)
@@ -11605,6 +12203,12 @@ class PreviewWorkspace(QWidget):
         axis_groups = self.canvas.axis_groups()
         if axis_groups:
             result["axis_groups"] = axis_groups
+        outlier_filters = {
+            k: {fk: fv for fk, fv in flt.items() if fk in ("mode", "min", "max", "threshold")}
+            for k, flt in self.canvas.outlier_filters().items()
+        }
+        if outlier_filters:
+            result["outlier_filters"] = outlier_filters
         return result
 
     def apply_plot_settings(self, settings: dict | None) -> None:
@@ -11622,6 +12226,10 @@ class PreviewWorkspace(QWidget):
             self.canvas.set_reference_lines([ln for ln in parsed if ln is not None])
         if "axis_groups" in settings and isinstance(settings.get("axis_groups"), dict):
             self.canvas.set_axis_groups(settings["axis_groups"])
+        if "outlier_filters" in settings and isinstance(settings.get("outlier_filters"), dict):
+            for k, spec in settings["outlier_filters"].items():
+                if k in self.canvas._signal_meta and isinstance(spec, dict):  # noqa: SLF001
+                    self.canvas.set_signal_outlier_filter(str(k), spec)
         self.canvas._apply_settings_to_style(settings)  # noqa: SLF001
         self._sync_mode_buttons()
         self._sync_style_drawer()

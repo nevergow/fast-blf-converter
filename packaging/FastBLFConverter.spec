@@ -84,7 +84,7 @@ def _read_workspace_version(root: Path) -> str:
         m = _re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo.read_text(encoding="utf-8"))
         if m:
             return m.group(1)
-    return "0.10.0"
+    return "0.10.1"
 
 _APP_VERSION = _read_workspace_version(ROOT)
 _ICON_ICO = ROOT / "packaging" / "icon.ico"

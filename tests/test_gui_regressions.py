@@ -1190,7 +1190,7 @@ def test_v4_unit_lanes_mode_groups_same_units(qapp) -> None:
 def test_v4_absolute_time_cross_day_axis_and_delta(qapp) -> None:
     """CANalyzer 风格绝对时间 X 轴：跨天自动检测、带日期刻度与跨天 Δt 格式。"""
     # 跨 2 天（2026-12-07 20:00:00 -> 2026-12-09 20:00:00，共 172800 秒）
-    assert plot_view._format_delta_time(172800.0 + 3661.5).startswith("+2d 01:01:01.5")
+    assert plot_view._format_delta_time(172800.0 + 3661.5) == "+2天 1h 1m 1.50s"
     tick_with_date = plot_view.format_tick_time(
         86400.0 + 3600.0, "absolute", "2026-12-07 20:00:00.000000",
         decimals=0, include_date=True,
@@ -1798,6 +1798,214 @@ def test_v010_inca_dat_end_to_end_scan_plot_convert_and_gui(qapp, tmp_path: Path
         assert win.build_selection() == {"100": {"10ms": ["Eng_RPM", "Coolant_Temp"]}}
     finally:
         win.close()
+
+
+def test_v0101_progress_button_expands_for_long_cache_text(qapp) -> None:
+    """Bug 1：预览构建进度按钮根据文本动态扩容，不再截断「缓存 45% (2.3 GB/5.1 GB)」。"""
+    from PySide6.QtGui import QFontMetrics
+    from gui import ui_kit
+
+    btn = ui_kit.ProgressButton("开始预览")
+    btn.setMinimumWidth(92)
+    btn.setFixedHeight(28)
+    idle_w = btn.sizeHint().width()
+
+    long_text = "缓存 45% (2.3 GB/5.1 GB)"
+    btn.set_progress(0.45, long_text)
+    run_w = btn.sizeHint().width()
+    text_px = QFontMetrics(btn._effective_font()).horizontalAdvance(long_text)
+    assert run_w >= text_px + 20, f"进度按钮宽度 {run_w}px 小于文本所需 {text_px + 20}px"
+    assert run_w > idle_w
+    assert btn.toolTip() == long_text
+
+    # 恢复空闲后宽度收窄回正常按钮尺寸
+    btn.set_idle("刷新预览")
+    assert btn.sizeHint().width() < run_w
+
+    # 导出对话框进度条高度不小于 22px，避免百分比文字纵向裁切
+    dlg = plot_view.ExportProgressDialog("测试导出")
+    try:
+        assert dlg._bar.height() >= 22 or dlg._bar.minimumHeight() >= 22
+    finally:
+        dlg.close()
+
+
+def test_v0101_ab_cursor_delta_formats_hours_and_days(qapp) -> None:
+    """Bug 2：AB 游尺 Δt 超过分钟/小时/天时自动换算为 m/h/天，并同步应用到读数抽屉。"""
+    assert plot_view._format_delta_time(0.25) == "+250.000 ms"
+    assert plot_view._format_delta_time(12.5) == "+12.5000 s"
+    assert plot_view._format_delta_time(125.25) == "+2m 5.25s"
+    assert plot_view._format_delta_time(3605.25) == "+1h 5.25s"
+    assert plot_view._format_delta_time(7325.5) == "+2h 2m 5.50s"
+    assert plot_view._format_delta_time(86400.0 + 7205.5) == "+1天 2h 5.50s"
+    assert plot_view._format_delta_time(-(86400.0 * 2 + 3661.5)) == "-2天 1h 1m 1.50s"
+
+    drawer = plot_view.CursorReadoutDrawer()
+    try:
+        drawer.update_data({
+            "cursor_a": 0.0,
+            "cursor_b": 86400.0 + 7205.5,
+            "dt": 86400.0 + 7205.5,
+            "freq_hz": None,
+            "time_format": "relative_s",
+            "rows": [],
+        })
+        assert "1天 2h 5.50s" in drawer._lbl_dt.text()
+    finally:
+        drawer.close()
+
+
+def test_v0101_per_signal_outlier_filter_rust_and_gui(qapp, tmp_path: Path) -> None:
+    """新功能：按信号剔除异常值（区间 / 尖峰 / 离群 MAD），支持手动调阈值并实时联动 Y 轴与统计。"""
+    import struct
+    import fast_blf_core as core
+
+    # 1) 构造含 2 个极端异常值（65535）与 1 个正常阶跃（25 -> 80）的合成 .dat 文件，端到端走 Rust PlotSession
+    dat = tmp_path / "outlier_test.dat"
+    buf = bytearray()
+    buf.extend(b"MDF     ")
+    buf.extend(b"3.30    ")
+    buf.extend(b"INCA    ")
+    buf.extend(struct.pack("<HHHH", 0, 0, 330, 0))
+    buf.extend(b"\x00" * 32)
+    buf.extend(b"HD")
+    buf.extend(struct.pack("<H", 164))
+    hd_first_dg_pos = len(buf)
+    buf.extend(struct.pack("<IIIH", 0, 0, 0, 1))
+    buf.extend(b"11:12:2026")
+    buf.extend(b"10:00:00")
+    buf.extend(b"\x00" * 128)
+
+    def write_tx(text: str) -> int:
+        raw = text.encode("utf-8") + b"\x00"
+        off = len(buf)
+        buf.extend(b"TX")
+        buf.extend(struct.pack("<H", 4 + len(raw)))
+        buf.extend(raw)
+        return off
+
+    def write_cc(unit: str) -> int:
+        off = len(buf)
+        buf.extend(b"CC")
+        buf.extend(struct.pack("<HHdd", 46, 0, 0.0, 0.0))
+        buf.extend(unit.encode("utf-8").ljust(20, b"\x00")[:20])
+        buf.extend(struct.pack("<HH", 65535, 0))
+        return off
+
+    dg_off = len(buf)
+    struct.pack_into("<I", buf, hd_first_dg_pos, dg_off)
+    buf.extend(b"DG")
+    buf.extend(struct.pack("<H", 28))
+    buf.extend(struct.pack("<I", 0))
+    dg_first_cg_pos = len(buf)
+    buf.extend(struct.pack("<II", 0, 0))
+    dg_data_pos = len(buf)
+    buf.extend(struct.pack("<I", 0))
+    buf.extend(struct.pack("<HHI", 1, 0, 0))
+
+    cg_comment_off = write_tx("10ms")
+    cg_off = len(buf)
+    struct.pack_into("<I", buf, dg_first_cg_pos, cg_off)
+    buf.extend(b"CG")
+    buf.extend(struct.pack("<HII", 26, 0, 0))
+    cg_first_cn_pos = cg_off + 8
+    n_samples = 60
+    buf.extend(struct.pack("<IHHHI", cg_comment_off, 1, 2, 16, n_samples))
+
+    prev_cn_next: list[int | None] = [None]
+
+    def append_cn(ch_type: int, name: str, byte_off: int, cc_off: int) -> None:
+        ln_off = write_tx(name)
+        cn_off = len(buf)
+        if prev_cn_next[0] is None:
+            struct.pack_into("<I", buf, cg_first_cn_pos, cn_off)
+        else:
+            struct.pack_into("<I", buf, prev_cn_next[0], cn_off)
+        buf.extend(b"CN")
+        buf.extend(struct.pack("<H", 228))
+        next_pos = len(buf)
+        buf.extend(struct.pack("<IIIIIH", 0, cc_off, 0, 0, 0, ch_type))
+        buf.extend(name.encode("utf-8").ljust(32, b"\x00")[:32])
+        buf.extend(b"\x00" * 128)
+        buf.extend(struct.pack("<HHHHdddIIH", byte_off * 8, 64, 3, 0, 0.0, 0.0, 0.01, ln_off, 0, 0))
+        prev_cn_next[0] = next_pos
+
+    append_cn(1, "time", 0, write_cc("s"))
+    append_cn(0, "Temp_Sensor", 8, write_cc("°C"))
+
+    data_off = len(buf)
+    struct.pack_into("<I", buf, dg_data_pos, data_off)
+    for i in range(n_samples):
+        if i in (10, 45):
+            val = 65535.0
+        elif i == 20:
+            val = -999.0
+        elif i < 30:
+            val = 25.0
+        else:
+            val = 80.0
+        buf.extend(struct.pack("<dd", i * 0.01, val))
+    dat.write_bytes(bytes(buf))
+
+    session = core.open_plot_session({
+        "blf_paths": [str(dat)],
+        "dbc_by_channel": {},
+        "selected": {"100": {"10ms": ["Temp_Sensor"]}},
+        "time_format": "relative_s",
+        "cache_dir": str(tmp_path / "cache"),
+        "cache_budget_mb": 64,
+    })
+    ws = plot_view.PreviewWorkspace()
+    try:
+        info = session.info()
+        key = str(info["signals"][0]["key"])
+        session.add_signals([key])
+        stats = session.stats([key])
+        ws.resize(1100, 700)
+        ws.set_session(session, info, stats, initial_keys=[key])
+        qapp.processEvents()
+
+        # 未过滤时包含 65535 极端值
+        assert ws.canvas._stats[key]["vmax"] > 60000.0
+
+        # 通过右侧曲线设置面板（与 ⚙ 浮层共用 ChartStyleDrawer）手动配置区间阈值 [-10, 150]
+        sp = ws.curve_popover.style_panel
+        sp.select_series(key)
+        sp.edit_out_min.setText("-10")
+        sp.edit_out_max.setText("150")
+        sp._on_outlier_mode_clicked("range")
+        qapp.processEvents()
+        assert ws.canvas._stats[key]["filtered_count"] == 3
+        assert ws.canvas._stats[key]["count"] == 57
+        assert ws.canvas._stats[key]["vmin"] == pytest.approx(25.0)
+        assert ws.canvas._stats[key]["vmax"] == pytest.approx(80.0)
+        assert "已剔除 3 点" in sp._lbl_outlier_status.text()
+
+        # 切到尖峰模式 Δy = 20：剔除 3 个孤立尖峰但完整保留 25 -> 80 真实阶跃
+        sp.edit_out_spike.setText("20")
+        sp._on_outlier_mode_clicked("spike")
+        qapp.processEvents()
+        assert ws.canvas._stats[key]["filtered_count"] == 3
+        assert ws.canvas._stats[key]["vmin"] == pytest.approx(25.0)
+        assert ws.canvas._stats[key]["vmax"] == pytest.approx(80.0)
+
+        # 切到 MAD 离群模式 k = 3.5：手动调阈值后极端离群点自动消失
+        sp.edit_out_mad.setText("3.5")
+        sp._on_outlier_mode_clicked("mad")
+        qapp.processEvents()
+        assert ws.canvas._stats[key]["filtered_count"] >= 3
+        assert ws.canvas._stats[key]["vmax"] <= 100.0
+
+        # 关闭异常值剔除：完全恢复原始 60 点与 65535 峰值
+        sp._on_outlier_mode_clicked("off")
+        qapp.processEvents()
+        assert ws.canvas._stats[key]["filtered_count"] == 0
+        assert ws.canvas._stats[key]["count"] == 60
+        assert ws.canvas._stats[key]["vmax"] == pytest.approx(65535.0)
+    finally:
+        ws.close()
+        session.close()
+
 
 
 

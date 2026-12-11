@@ -1343,19 +1343,32 @@ pub fn convert<'py>(
     let outcome: Result<ConvertOutcome, CoreError> = py.detach(|| {
         let sink = ShardSink::new(temp.clone())?;
 
-        // 进度回调节流器：解码/导出期间由工作线程直接调用（GIL 串行化 + 50ms 节流）。
-        let throttle = Arc::new(ProgressThrottle::new(progress_cb, total_files));
+        // 进度回调节流器：解码/导出期间由工作线程直接调用（GIL 串行化 + 50ms 节流），携带字节级进度。
+        let total_bytes: u64 = paths
+            .iter()
+            .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            .sum();
+        let throttle = Arc::new(ProgressThrottle::with_total_bytes(
+            progress_cb,
+            total_files,
+            total_bytes,
+        ));
         let cancel_flag = throttle.cancel_flag();
         let warnings: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let parallel_containers = paths.len() < rayon::current_num_threads().max(2);
 
-        // Phase 1：rayon 并行解码（支持 AtomicBool 即时取消 + 逐文件 catch_unwind）。
+        // Phase 1：rayon 并行解码（支持 AtomicBool 即时取消 + 逐文件 catch_unwind + 多核容器流水线）。
         let results: Vec<Result<FileStat, CoreError>> = paths
             .par_iter()
             .map(|path| {
                 let throttle = Arc::clone(&throttle);
+                let throttle_bytes = Arc::clone(&throttle);
                 let cancel_flag = Arc::clone(&cancel_flag);
                 let emit = move |payload: Progress| {
                     throttle.emit_decode(payload);
+                };
+                let on_bytes = move |delta: u64| {
+                    throttle_bytes.add_bytes(delta);
                 };
                 match catch_unwind(AssertUnwindSafe(|| {
                     if mdf3::is_mdf3_path(path) {
@@ -1368,13 +1381,15 @@ pub fn convert<'py>(
                             &emit,
                         )
                     } else {
-                        decoder::process_file_cancellable(
+                        decoder::process_file_cancellable_with_bytes(
                             path,
                             &plan,
                             &sink,
                             mem_budget,
                             &cancel_flag,
                             &emit,
+                            &on_bytes,
+                            parallel_containers,
                         )
                     }
                 })) {

@@ -8,7 +8,7 @@
 //!   已可用信号照常绘制；
 //! * `set_time_format` 只改一个枚举，零解码、零 I/O。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -72,6 +72,292 @@ struct SignalStats {
     mean: f64,
     first: f64,
     last: f64,
+    /// 当前异常值过滤器剔除的有限样本数（未开启过滤时为 0）。
+    filtered_count: u64,
+}
+
+/// 单信号异常值剔除规则（持久化在 `SessionState.signal_filters`，重建金字塔 / `view()` / `stats()` / X-Y 全部生效）。
+#[derive(Debug, Clone, PartialEq)]
+enum OutlierFilter {
+    /// 有效数值区间 `[min, max]`（任意一侧可为 `None`），超出即剔除。
+    Range { min: Option<f64>, max: Option<f64> },
+    /// 统计离群（MAD / Modified Z-Score）：按全量中位数与 MAD 预计算 `[lo, hi]`。
+    Mad { k: f64, lo: f64, hi: f64 },
+    /// 突变毛刺（5 点局部滑动中值偏离 `|y - median_5| > threshold`）：精准剔除单/双帧毛刺，不伤真实阶跃。
+    Spike { threshold: f64 },
+}
+
+impl OutlierFilter {
+    #[inline]
+    fn accept_point(&self, value: f64) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        match *self {
+            Self::Range { min, max } => {
+                min.map_or(true, |lo| value >= lo) && max.map_or(true, |hi| value <= hi)
+            }
+            Self::Mad { lo, hi, .. } => value >= lo && value <= hi,
+            Self::Spike { .. } => true,
+        }
+    }
+
+    #[inline]
+    fn is_spike(&self) -> bool {
+        matches!(self, Self::Spike { .. })
+    }
+
+    fn bounds_hint(&self) -> (Option<f64>, Option<f64>) {
+        match *self {
+            Self::Range { min, max } => (min, max),
+            Self::Mad { lo, hi, .. } => (Some(lo), Some(hi)),
+            Self::Spike { .. } => (None, None),
+        }
+    }
+
+    fn mode_str(&self) -> &'static str {
+        match self {
+            Self::Range { .. } => "range",
+            Self::Mad { .. } => "mad",
+            Self::Spike { .. } => "spike",
+        }
+    }
+}
+
+/// 计算 1..=5 个有限浮点数的精确中位数（零堆分配）。
+#[inline]
+fn median_small(vals: &mut [f64]) -> f64 {
+    let n = vals.len();
+    for i in 1..n {
+        let key = vals[i];
+        let mut j = i;
+        while j > 0 && vals[j - 1] > key {
+            vals[j] = vals[j - 1];
+            j -= 1;
+        }
+        vals[j] = key;
+    }
+    if n == 0 {
+        0.0
+    } else if n % 2 == 1 {
+        vals[n / 2]
+    } else {
+        0.5 * (vals[n / 2 - 1] + vals[n / 2])
+    }
+}
+
+/// O(1) 内存的 5 点滑动中值毛刺检测器（左 2 + 自身 + 右 2），
+/// 精确识别首/中/尾单帧与双帧尖峰，同时完整保留真实阶跃跳变。
+struct SpikeRing {
+    threshold: f64,
+    buf: VecDeque<(u64, f64)>,
+    emit_pos: usize,
+}
+
+impl SpikeRing {
+    fn new(threshold: f64) -> Self {
+        Self {
+            threshold: threshold.abs(),
+            buf: VecDeque::with_capacity(6),
+            emit_pos: 0,
+        }
+    }
+
+    #[inline]
+    fn decide_at(&self, pos: usize) -> (u64, f64, bool) {
+        let (idx, val) = self.buf[pos];
+        let len = self.buf.len();
+        if len < 3 {
+            return (idx, val, true);
+        }
+        let mut tmp = [0.0f64; 5];
+        let count = len.min(5);
+        for (slot, &(_, v)) in self.buf.iter().take(count).enumerate() {
+            tmp[slot] = v;
+        }
+        let med = median_small(&mut tmp[..count]);
+        (idx, val, (val - med).abs() <= self.threshold)
+    }
+
+    #[inline]
+    fn push<F: FnMut(u64, f64, bool)>(&mut self, frame_idx: u64, val: f64, mut on_decide: F) {
+        self.buf.push_back((frame_idx, val));
+        while self.buf.len() >= 3 && self.buf.len().saturating_sub(1 + self.emit_pos) >= 2 {
+            let (idx, v, keep) = self.decide_at(self.emit_pos);
+            on_decide(idx, v, keep);
+            if self.emit_pos < 2 {
+                self.emit_pos += 1;
+            } else {
+                self.buf.pop_front();
+            }
+        }
+    }
+
+    fn finish<F: FnMut(u64, f64, bool)>(&mut self, mut on_decide: F) {
+        while self.emit_pos < self.buf.len() {
+            let (idx, v, keep) = self.decide_at(self.emit_pos);
+            on_decide(idx, v, keep);
+            self.emit_pos += 1;
+            if self.emit_pos > 2 {
+                self.buf.pop_front();
+                self.emit_pos -= 1;
+            }
+        }
+        self.buf.clear();
+        self.emit_pos = 0;
+    }
+}
+
+/// 对 `(t, v)` 时间序列就地应用异常值过滤器（用于 X-Y 视图）。
+fn filter_time_value_stream(samples: &mut Vec<(f64, f64)>, filter: Option<&OutlierFilter>) {
+    let Some(flt) = filter else {
+        return;
+    };
+    match *flt {
+        OutlierFilter::Range { .. } | OutlierFilter::Mad { .. } => {
+            samples.retain(|&(_, v)| flt.accept_point(v));
+        }
+        OutlierFilter::Spike { threshold } => {
+            if samples.len() < 3 {
+                return;
+            }
+            let mut ring = SpikeRing::new(threshold);
+            let mut kept: Vec<(f64, f64)> = Vec::with_capacity(samples.len());
+            for (i, &(_, v)) in samples.iter().enumerate() {
+                ring.push(i as u64, v, |idx, val, keep| {
+                    if keep {
+                        kept.push((samples[idx as usize].0, val));
+                    }
+                });
+            }
+            ring.finish(|idx, val, keep| {
+                if keep {
+                    kept.push((samples[idx as usize].0, val));
+                }
+            });
+            *samples = kept;
+        }
+    }
+}
+
+/// 均匀采样估算单个信号的鲁棒统计边界 `[median - k*sigma, median + k*sigma]`（O(1) 内存，≤65536 样本）。
+fn compute_mad_bounds(
+    dir: &Path,
+    message: &CachedMessageMeta,
+    signal: &SignalPlan,
+    k: f64,
+) -> Result<(f64, f64), CoreError> {
+    const MAX_SAMPLES: u64 = 65_536;
+    if message.frames == 0 {
+        return Ok((f64::NEG_INFINITY, f64::INFINITY));
+    }
+    let path = message.path(dir);
+    let file = File::open(&path).map_err(|err| {
+        CoreError::blf_parse(format!("打开帧缓存失败：{}（{err}）", path.display()))
+    })?;
+    let step = message.frames.div_ceil(MAX_SAMPLES).max(1);
+    let est_cap = (message.frames / step).min(MAX_SAMPLES) as usize;
+    let mut samples: Vec<f64> = Vec::with_capacity(est_cap);
+
+    if step == 1 {
+        use std::io::Read;
+        let mut reader = std::io::BufReader::with_capacity(256 * 1024, file);
+        let stride = message.stride as usize;
+        let mut buf = [0u8; frame_cache::FD_STRIDE];
+        let payload_cap = if stride == frame_cache::FD_STRIDE { 64 } else { 8 };
+        for _ in 0..message.frames {
+            let Some(rec) = buf.get_mut(..stride) else {
+                break;
+            };
+            if reader.read_exact(rec).is_err() {
+                break;
+            }
+            if stride == frame_cache::SCALAR_F64_STRIDE {
+                let v = f64::from_le_bytes(rec[8..16].try_into().unwrap());
+                if v.is_finite() {
+                    samples.push(v);
+                }
+            } else {
+                let dlc = rec.get(8).copied().unwrap_or(0);
+                let payload = &rec[9..(9 + payload_cap).min(rec.len())];
+                if let Ok(Some(v)) = decode_signal_bytes_opt(signal, dlc, payload) {
+                    if v.is_finite() {
+                        samples.push(v);
+                    }
+                }
+            }
+        }
+    } else {
+        let mut idx = 0u64;
+        let path_ref = Path::new(&message.file);
+        while idx < message.frames {
+            if let Ok(rec) = frame_cache::read_record_at_file(&file, message, idx, path_ref) {
+                if message.stride as usize == frame_cache::SCALAR_F64_STRIDE {
+                    if let Some(v) = frame_cache::decode_cached_record(message, signal, &rec) {
+                        if v.is_finite() {
+                            samples.push(v);
+                        }
+                    }
+                } else {
+                    let data_len = rec.data_len.min(rec.dlc as usize);
+                    if let Ok(Some(v)) =
+                        decode_signal_bytes_opt(signal, rec.dlc, &rec.payload[..data_len])
+                    {
+                        if v.is_finite() {
+                            samples.push(v);
+                        }
+                    }
+                }
+            }
+            idx = idx.saturating_add(step);
+        }
+    }
+
+    let n = samples.len();
+    if n < 3 {
+        return Ok((f64::NEG_INFINITY, f64::INFINITY));
+    }
+    samples.sort_unstable_by(f64::total_cmp);
+    let median = if n % 2 == 1 {
+        samples[n / 2]
+    } else {
+        0.5 * (samples[n / 2 - 1] + samples[n / 2])
+    };
+    let mut devs: Vec<f64> = samples.iter().map(|&x| (x - median).abs()).collect();
+    devs.sort_unstable_by(f64::total_cmp);
+    let mad = if n % 2 == 1 {
+        devs[n / 2]
+    } else {
+        0.5 * (devs[n / 2 - 1] + devs[n / 2])
+    };
+    let mut sigma = 1.4826 * mad;
+    if sigma <= 1e-12 {
+        // MAD == 0（如大部分为常值平台，其余有渐变或尖峰）：退回 IQR / 1.349
+        let q25 = samples[n / 4];
+        let q75 = samples[(3 * n) / 4];
+        let iqr = (q75 - q25).abs();
+        if iqr > 1e-12 {
+            sigma = iqr / 1.3489795;
+        } else {
+            // 进一步退回 [P1, P99] 截尾标准差
+            let trim = n / 100;
+            let core = if n > 20 && trim * 2 < n {
+                &samples[trim..n - trim]
+            } else {
+                &samples[..]
+            };
+            let mean = core.iter().sum::<f64>() / core.len() as f64;
+            let var = core.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / core.len() as f64;
+            sigma = var.sqrt();
+        }
+    }
+    if sigma <= 1e-12 {
+        // 信号几乎恒定：允许极小浮点容差，仅剔除偏离常值的异常跳变
+        let tol = (median.abs() * 1e-6).max(1e-9);
+        return Ok((median - tol, median + tol));
+    }
+    let half = k.abs() * sigma;
+    Ok((median - half, median + half))
 }
 
 /// 金字塔的一层：四个并行数组，合计 20 字节/桶（4+4+8+4）。
@@ -256,6 +542,8 @@ struct SessionState {
     view_errors: u64,
     /// 首次读盘/解码错误的描述（含段文件名）。
     view_error_first: Option<String>,
+    /// 按信号配置的异常值剔除规则（`key -> OutlierFilter`）。
+    signal_filters: HashMap<String, OutlierFilter>,
     closed: bool,
 }
 
@@ -540,8 +828,13 @@ impl SessionInner {
         wanted: &[String],
     ) -> Result<(Vec<(String, PyramidEntry)>, Option<CoarseTimeIndex>), CoreError> {
         if message_key.0 == crate::mdf3::MDF_VIRTUAL_CHANNEL {
-            let mut per_sig_jobs: Vec<(CachedMessageMeta, PathBuf, String, Arc<SignalPlan>)> =
-                Vec::new();
+            let mut per_sig_jobs: Vec<(
+                CachedMessageMeta,
+                PathBuf,
+                String,
+                Arc<SignalPlan>,
+                Option<OutlierFilter>,
+            )> = Vec::new();
             {
                 let state = self.lock_state();
                 let dir = state.dir.clone();
@@ -553,14 +846,16 @@ impl SessionInner {
                             .segment_for_signal(message_key.0, message_key.1, &sig.name)
                             .cloned()
                         {
-                            per_sig_jobs.push((seg, dir.clone(), key.clone(), sig));
+                            let flt = state.signal_filters.get(key).cloned();
+                            per_sig_jobs.push((seg, dir.clone(), key.clone(), sig, flt));
                         }
                     }
                 }
             }
             let mut all_built = Vec::with_capacity(per_sig_jobs.len());
-            for (seg_meta, dir, key, sig) in per_sig_jobs {
-                let (built, _) = build_pyramids(&dir, &seg_meta, &[(key, sig)], false)?;
+            for (seg_meta, dir, key, sig, flt) in per_sig_jobs {
+                let (built, _) =
+                    build_pyramids_filtered(&dir, &seg_meta, &[(key, sig)], &[flt], false)?;
                 all_built.extend(built);
             }
             return Ok((all_built, None));
@@ -572,15 +867,17 @@ impl SessionInner {
         };
         let dir = state.dir.clone();
         let need_time_index = !state.time_indices.contains_key(&message_key);
-        drop(state);
-
         let mut signals: Vec<(String, Arc<SignalPlan>)> = Vec::with_capacity(wanted.len());
+        let mut filters: Vec<Option<OutlierFilter>> = Vec::with_capacity(wanted.len());
         for key in wanted {
             if let Some(&index) = self.catalog_by_key.get(key) {
                 signals.push((key.clone(), Arc::clone(&self.catalog[index].signal)));
+                filters.push(state.signal_filters.get(key).cloned());
             }
         }
-        build_pyramids(&dir, &message_meta, &signals, need_time_index)
+        drop(state);
+
+        build_pyramids_filtered(&dir, &message_meta, &signals, &filters, need_time_index)
     }
 
     /// 计算一个窗口的抽稀包络。
@@ -677,12 +974,17 @@ impl SessionInner {
                     .iter()
                     .map(|(_, _, signal)| Arc::clone(signal))
                     .collect();
+                let filters: Vec<Option<OutlierFilter>> = entries
+                    .iter()
+                    .map(|(key, _, _)| snapshot.signal_filters.get(key).cloned())
+                    .collect();
 
                 let left_anchors = if first > 0 {
                     decode_neighbor_anchors(
                         &file,
                         message_meta,
                         &signals,
+                        &filters,
                         first - 1,
                         -1,
                         raw_min,
@@ -697,6 +999,7 @@ impl SessionInner {
                         &file,
                         message_meta,
                         &signals,
+                        &filters,
                         last_exclusive,
                         1,
                         raw_min,
@@ -750,11 +1053,12 @@ impl SessionInner {
                         continue;
                     }
                     let end = next - 1;
-                    let aggs = exact_range_multi(
+                    let aggs = exact_range_multi_filtered(
                         &signal_levels,
                         &file,
                         message_meta,
                         &signals,
+                        &filters,
                         start,
                         end,
                         local_diag,
@@ -940,6 +1244,7 @@ impl SessionInner {
             meta: Arc::clone(&state.meta),
             by_message,
             time_indices,
+            signal_filters: state.signal_filters.clone(),
             pending,
         }
     }
@@ -1014,6 +1319,128 @@ impl SessionInner {
             start_prefetch(Arc::clone(&self));
         }
         Ok((added, pending))
+    }
+
+    /// 配置或清除单个信号的异常值剔除规则，并立即基于磁盘缓存段重建该信号金字塔与全量统计。
+    fn set_signal_filter_impl(
+        &self,
+        key: &str,
+        mode: &str,
+        min_val: Option<f64>,
+        max_val: Option<f64>,
+        threshold: Option<f64>,
+    ) -> Result<(Option<OutlierFilter>, SignalStats, bool), CoreError> {
+        let Some(&cat_idx) = self.catalog_by_key.get(key) else {
+            return Err(CoreError::bad_config(format!(
+                "未知信号 key：{key}（无法设置异常值过滤）"
+            )));
+        };
+        let cat = &self.catalog[cat_idx];
+        let msg_key = (cat.channel, cat.frame_id);
+
+        let mode_norm = mode.trim().to_ascii_lowercase();
+        let new_filter: Option<OutlierFilter> = match mode_norm.as_str() {
+            "" | "off" | "none" => None,
+            "range" => {
+                let lo = min_val.filter(|v| v.is_finite());
+                let hi = max_val.filter(|v| v.is_finite());
+                if let (Some(a), Some(b)) = (lo, hi) {
+                    if a > b {
+                        return Err(CoreError::bad_config(format!(
+                            "异常值有效区间非法：下限 {a} 大于上限 {b}"
+                        )));
+                    }
+                }
+                if lo.is_none() && hi.is_none() {
+                    None
+                } else {
+                    Some(OutlierFilter::Range { min: lo, max: hi })
+                }
+            }
+            "spike" => {
+                let thr = threshold.unwrap_or(0.0);
+                if !thr.is_finite() || thr <= 0.0 {
+                    return Err(CoreError::bad_config(
+                        "尖峰突变阈值必须为正数（例如 10.0）",
+                    ));
+                }
+                Some(OutlierFilter::Spike { threshold: thr })
+            }
+            "mad" => {
+                let k = threshold.unwrap_or(3.5);
+                if !k.is_finite() || k <= 0.0 {
+                    return Err(CoreError::bad_config(
+                        "离群统计倍数 k 必须为正数（例如 3.5）",
+                    ));
+                }
+                let (dir, seg_opt) = {
+                    let state = self.lock_state();
+                    (
+                        state.dir.clone(),
+                        state
+                            .meta
+                            .segment_for_signal(cat.channel, cat.frame_id, &cat.signal.name)
+                            .cloned(),
+                    )
+                };
+                if let Some(seg_meta) = seg_opt {
+                    let (lo, hi) = compute_mad_bounds(&dir, &seg_meta, &cat.signal, k)?;
+                    Some(OutlierFilter::Mad { k, lo, hi })
+                } else {
+                    Some(OutlierFilter::Mad {
+                        k,
+                        lo: f64::NEG_INFINITY,
+                        hi: f64::INFINITY,
+                    })
+                }
+            }
+            other => {
+                return Err(CoreError::bad_config(format!(
+                    "不支持的异常值剔除模式：`{other}`（合法值：off / range / spike / mad）"
+                )));
+            }
+        };
+
+        let is_cached = {
+            let mut state = self.lock_state();
+            if state.closed {
+                return Ok((None, SignalStats::default(), true));
+            }
+            match &new_filter {
+                Some(flt) => {
+                    state.signal_filters.insert(key.to_string(), flt.clone());
+                }
+                None => {
+                    state.signal_filters.remove(key);
+                }
+            }
+            state
+                .meta
+                .has_signal(cat.channel, cat.frame_id, &cat.signal.name)
+        };
+
+        if !is_cached {
+            return Ok((new_filter, SignalStats::default(), true));
+        }
+
+        let wanted = vec![key.to_string()];
+        let (built, time_index) = self.build_for_message(msg_key, &wanted)?;
+        let mut out_stats = SignalStats::default();
+        let protect: BTreeSet<String> = wanted.into_iter().collect();
+        let mut state = self.lock_state();
+        if state.closed {
+            return Ok((new_filter, out_stats, true));
+        }
+        if let Some(idx) = time_index {
+            state.time_indices.insert(msg_key, Arc::new(idx));
+        }
+        for (built_key, entry) in built {
+            if built_key == key {
+                out_stats = entry.stats;
+            }
+            state.insert_pyramid(built_key, entry, &protect);
+        }
+        Ok((new_filter, out_stats, false))
     }
 
     /// 全量统计（缺失金字塔按 `(channel, frame_id)` 批量构建，避免同报文多信号重读 N 遍缓存）。
@@ -1130,7 +1557,7 @@ impl SessionInner {
         grid_w: usize,
         grid_h: usize,
     ) -> Result<XyData, CoreError> {
-        let (closed, dir, format, meta, time_indices) = {
+        let (closed, dir, format, meta, time_indices, signal_filters) = {
             let state = self.lock_state();
             (
                 state.closed,
@@ -1138,6 +1565,7 @@ impl SessionInner {
                 state.time_format,
                 Arc::clone(&state.meta),
                 state.time_indices.clone(),
+                state.signal_filters.clone(),
             )
         };
         let empty = |truncated: bool| XyData {
@@ -1179,7 +1607,7 @@ impl SessionInner {
         let x_coarse = time_indices
             .get(&(x_cat.channel, x_cat.frame_id))
             .map(|a| a.as_ref());
-        let x_samples = read_signal_window_samples(
+        let mut x_samples = read_signal_window_samples(
             &dir,
             x_meta,
             &x_cat.signal,
@@ -1189,6 +1617,7 @@ impl SessionInner {
             true,
             x_coarse,
         )?;
+        filter_time_value_stream(&mut x_samples, signal_filters.get(x_key));
         if x_samples.is_empty() {
             return Ok(empty(false));
         }
@@ -1238,7 +1667,7 @@ impl SessionInner {
                     if y_meta.frames == 0 {
                         continue;
                     }
-                    let y_stream = read_signal_window_samples(
+                    let mut y_stream = read_signal_window_samples(
                         &dir,
                         y_meta,
                         sig,
@@ -1248,6 +1677,7 @@ impl SessionInner {
                         false,
                         None,
                     )?;
+                    filter_time_value_stream(&mut y_stream, signal_filters.get(yk));
                     let (item, xlo, xhi) = align_and_decimate_xy(
                         yk,
                         &x_samples,
@@ -1271,7 +1701,7 @@ impl SessionInner {
             }
             let y_coarse = time_indices.get(&(*ch, *fid)).map(|a| a.as_ref());
             let sigs: Vec<Arc<SignalPlan>> = entries.iter().map(|(_, _, s)| Arc::clone(s)).collect();
-            let streams = read_multi_signal_window_samples(
+            let mut streams = read_multi_signal_window_samples(
                 &dir,
                 y_meta,
                 &sigs,
@@ -1280,6 +1710,7 @@ impl SessionInner {
                 y_coarse,
             )?;
             for (slot, (ord, key, _)) in entries.iter().enumerate() {
+                filter_time_value_stream(&mut streams[slot], signal_filters.get(key));
                 let y_samples = &streams[slot];
                 let (item, xmin, xmax) = align_and_decimate_xy(
                     key,
@@ -1598,6 +2029,7 @@ struct ViewSnapshot {
     meta: Arc<CacheMeta>,
     by_message: BTreeMap<(u32, u32), Vec<(String, Arc<PyramidEntry>, Arc<SignalPlan>)>>,
     time_indices: HashMap<(u32, u32), Arc<CoarseTimeIndex>>,
+    signal_filters: HashMap<String, OutlierFilter>,
     /// `active` 中尚无金字塔的信号数（未就绪 = 真缺数据）。
     pending: u64,
 }
@@ -1831,6 +2263,7 @@ pub fn open_session_cancellable(
         warnings,
         view_errors: 0,
         view_error_first: None,
+        signal_filters: HashMap::new(),
         closed: false,
     };
 
@@ -2222,7 +2655,106 @@ impl PlotSession {
             dict.set_item("last", row.stats.last)?;
             // A8：未缓存/未就绪时是占位行（count=0, pending=true），不会少返回。
             dict.set_item("pending", row.pending)?;
+            dict.set_item("filtered_count", row.stats.filtered_count)?;
             out.append(dict)?;
+        }
+        Ok(out)
+    }
+
+    /// 配置或关闭单信号异常值剔除（`config=None` 或 `mode="off"` 关闭），返回更新后的统计与有效边界。
+    #[pyo3(signature = (key, config=None))]
+    pub fn set_signal_filter<'py>(
+        &self,
+        py: Python<'py>,
+        key: &str,
+        config: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let mut mode = String::from("off");
+        let mut min_val: Option<f64> = None;
+        let mut max_val: Option<f64> = None;
+        let mut threshold: Option<f64> = None;
+        if let Some(cfg) = config {
+            if let Ok(Some(m)) = cfg.get_item("mode") {
+                if !m.is_none() {
+                    mode = m.extract::<String>()?;
+                }
+            }
+            if let Ok(Some(v)) = cfg.get_item("min") {
+                if !v.is_none() {
+                    min_val = Some(v.extract::<f64>()?);
+                }
+            }
+            if let Ok(Some(v)) = cfg.get_item("max") {
+                if !v.is_none() {
+                    max_val = Some(v.extract::<f64>()?);
+                }
+            }
+            if let Ok(Some(v)) = cfg.get_item("threshold") {
+                if !v.is_none() {
+                    threshold = Some(v.extract::<f64>()?);
+                }
+            }
+        }
+        let key_owned = key.to_string();
+        let inner = Arc::clone(&self.inner);
+        let (flt, st, pending) = py.detach(move || {
+            catch_session_panic("set_signal_filter", || {
+                inner.set_signal_filter_impl(&key_owned, &mode, min_val, max_val, threshold)
+            })
+        })?;
+        let out = PyDict::new(py);
+        out.set_item("ok", true)?;
+        out.set_item("key", key)?;
+        out.set_item("pending", pending)?;
+        out.set_item(
+            "mode",
+            flt.as_ref().map(OutlierFilter::mode_str).unwrap_or("off"),
+        )?;
+        let (lo_opt, hi_opt) = flt
+            .as_ref()
+            .map(OutlierFilter::bounds_hint)
+            .unwrap_or((None, None));
+        out.set_item("lo", lo_opt.filter(|v| v.is_finite()))?;
+        out.set_item("hi", hi_opt.filter(|v| v.is_finite()))?;
+        out.set_item("removed", st.filtered_count)?;
+        out.set_item("kept", st.count)?;
+        let st_dict = PyDict::new(py);
+        st_dict.set_item("key", key)?;
+        st_dict.set_item("count", st.count)?;
+        st_dict.set_item("vmin", st.vmin)?;
+        st_dict.set_item("vmax", st.vmax)?;
+        st_dict.set_item("mean", st.mean)?;
+        st_dict.set_item("first", st.first)?;
+        st_dict.set_item("last", st.last)?;
+        st_dict.set_item("pending", pending)?;
+        st_dict.set_item("filtered_count", st.filtered_count)?;
+        out.set_item("stats", st_dict)?;
+        Ok(out)
+    }
+
+    /// 返回当前会话已激活的按信号异常值过滤配置。
+    pub fn get_signal_filters<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let inner = Arc::clone(&self.inner);
+        let snapshot = py.detach(move || inner.lock_state().signal_filters.clone());
+        let out = PyDict::new(py);
+        for (key, flt) in snapshot {
+            let d = PyDict::new(py);
+            d.set_item("mode", flt.mode_str())?;
+            match flt {
+                OutlierFilter::Range { min, max } => {
+                    d.set_item("min", min)?;
+                    d.set_item("max", max)?;
+                }
+                OutlierFilter::Mad { k, lo, hi } => {
+                    d.set_item("threshold", k)?;
+                    d.set_item("lo", if lo.is_finite() { Some(lo) } else { None })?;
+                    d.set_item("hi", if hi.is_finite() { Some(hi) } else { None })?;
+                }
+                OutlierFilter::Spike { threshold } => {
+                    d.set_item("threshold", threshold)?;
+                }
+            }
+            out.set_item(key, d)?;
         }
         Ok(out)
     }
@@ -2284,6 +2816,7 @@ fn decode_neighbor_anchors(
     file: &File,
     message: &CachedMessageMeta,
     signals: &[Arc<SignalPlan>],
+    filters: &[Option<OutlierFilter>],
     start_index: u64,
     step: i64,
     raw_min: f64,
@@ -2325,25 +2858,69 @@ fn decode_neighbor_anchors(
             if anchors[sig_idx].is_some() {
                 continue;
             }
-            if message.stride as usize == frame_cache::SCALAR_F64_STRIDE {
-                if let Some(value) = frame_cache::decode_cached_record(message, signal, &record) {
-                    anchors[sig_idx] = Some((display_t, value));
-                    remaining -= 1;
-                }
+            let flt = filters.get(sig_idx).and_then(|f| f.as_ref());
+            let decoded = if message.stride as usize == frame_cache::SCALAR_F64_STRIDE {
+                frame_cache::decode_cached_record(message, signal, &record)
             } else {
                 let data_len = record.data_len.min(record.dlc as usize);
                 match decode_signal_bytes_opt(signal, record.dlc, &record.payload[..data_len]) {
-                    Ok(Some(value)) if value.is_finite() => {
-                        anchors[sig_idx] = Some((display_t, value));
-                        remaining -= 1;
+                    Ok(Some(value)) if value.is_finite() => Some(value),
+                    Ok(_) => None,
+                    Err(err) => {
+                        diag.record(format!(
+                            "解码 Ch{}/{} 失败：{}（{}）",
+                            message.channel, signal.name, err.message, message.file
+                        ));
+                        None
                     }
-                    Ok(_) => {}
-                    Err(err) => diag.record(format!(
-                        "解码 Ch{}/{} 失败：{}（{}）",
-                        message.channel, signal.name, err.message, message.file
-                    )),
+                }
+            };
+            let Some(value) = decoded else {
+                continue;
+            };
+            if let Some(f) = flt {
+                if !f.accept_point(value) {
+                    continue;
+                }
+                if let OutlierFilter::Spike { threshold } = *f {
+                    // 校验局部 ±2 邻域中值，避免边界锚点吸附到异常毛刺上
+                    let ctx_lo = index.saturating_sub(2);
+                    let ctx_hi = (index + 3).min(message.frames);
+                    let ctx_cnt = ctx_hi.saturating_sub(ctx_lo) as usize;
+                    if let Ok(ctx_recs) =
+                        frame_cache::read_records_range_file(file, message, ctx_lo, ctx_cnt, path)
+                    {
+                        let mut nb = [0.0f64; 5];
+                        let mut nb_len = 0usize;
+                        for r in &ctx_recs {
+                            let v_opt = if message.stride as usize == frame_cache::SCALAR_F64_STRIDE
+                            {
+                                frame_cache::decode_cached_record(message, signal, r)
+                            } else {
+                                let dl = r.data_len.min(r.dlc as usize);
+                                decode_signal_bytes_opt(signal, r.dlc, &r.payload[..dl])
+                                    .ok()
+                                    .flatten()
+                                    .filter(|v| v.is_finite())
+                            };
+                            if let Some(v) = v_opt {
+                                if nb_len < 5 {
+                                    nb[nb_len] = v;
+                                    nb_len += 1;
+                                }
+                            }
+                        }
+                        if nb_len >= 3 {
+                            let med = median_small(&mut nb[..nb_len]);
+                            if (value - med).abs() > threshold {
+                                continue;
+                            }
+                        }
+                    }
                 }
             }
+            anchors[sig_idx] = Some((display_t, value));
+            remaining -= 1;
         }
         if remaining == 0 {
             break;
@@ -2595,6 +3172,7 @@ fn choose_level(
 ///
 /// 贪心用最粗的“对齐且完整”的桶；两个边界最多各剩 <10 帧才逐帧解码。
 /// 读盘/解码错误写入 `diag`（A6：**不许** `Err(_) => {}` 静默吞掉）。
+#[allow(dead_code)]
 fn exact_range_multi(
     signal_levels: &[&[Level]],
     file: &File,
@@ -2604,10 +3182,28 @@ fn exact_range_multi(
     end: u64,
     diag: &mut ViewDiag,
 ) -> Vec<BucketAgg> {
+    exact_range_multi_filtered(signal_levels, file, message, signals, &[], start, end, diag)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exact_range_multi_filtered(
+    signal_levels: &[&[Level]],
+    file: &File,
+    message: &CachedMessageMeta,
+    signals: &[Arc<SignalPlan>],
+    filters: &[Option<OutlierFilter>],
+    start: u64,
+    end: u64,
+    diag: &mut ViewDiag,
+) -> Vec<BucketAgg> {
     let mut aggs = vec![BucketAgg::empty(); signals.len()];
     let mut index = start;
     // 取所有信号共享的最短层数作为对齐尝试基准（同报文所有信号层数相同，防御性取最小）。
     let shared_levels = signal_levels.iter().map(|lv| lv.len()).min().unwrap_or(0);
+    let any_spike = filters
+        .iter()
+        .any(|f| f.as_ref().is_some_and(OutlierFilter::is_spike));
+
     while index <= end {
         let mut consumed = false;
         if shared_levels > 0 && signal_levels.len() == signals.len() {
@@ -2666,29 +3262,76 @@ fn exact_range_multi(
             end.saturating_add(1)
         };
         let span_end_excl = end.saturating_add(1).min(next_aligned);
-        let count = (span_end_excl.saturating_sub(index)) as usize;
+        let pad: u64 = if any_spike { 2 } else { 0 };
+        let read_start = index.saturating_sub(pad);
+        let read_end_excl = span_end_excl.saturating_add(pad).min(message.frames);
+        let read_count = (read_end_excl.saturating_sub(read_start)) as usize;
         let path = Path::new(&message.file);
-        match frame_cache::read_records_range_file(file, message, index, count, path) {
+        match frame_cache::read_records_range_file(file, message, read_start, read_count, path) {
             Ok(records) => {
-                for record in records {
-                    for (signal_index, signal) in signals.iter().enumerate() {
-                        if message.stride as usize == frame_cache::SCALAR_F64_STRIDE {
-                            if let Some(value) =
-                                frame_cache::decode_cached_record(message, signal, &record)
-                            {
-                                if let Some(agg) = aggs.get_mut(signal_index) {
-                                    agg.merge(f32_min_cover(value), f32_max_cover(value), value, 1);
-                                }
+                if any_spike {
+                    let mut spike_rings: Vec<Option<SpikeRing>> = signals
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| match filters.get(i).and_then(|f| f.as_ref()) {
+                            Some(OutlierFilter::Spike { threshold }) => {
+                                Some(SpikeRing::new(*threshold))
                             }
-                        } else {
-                            let data_len = record.data_len.min(record.dlc as usize);
-                            match decode_signal_bytes_opt(
-                                signal,
-                                record.dlc,
-                                &record.payload[..data_len],
-                            ) {
-                                // A5：与金字塔构建同一个谓词过滤非有限值；多路复用未激活分支返回 Ok(None) 静默跳过。
-                                Ok(Some(value)) if value.is_finite() => {
+                            _ => None,
+                        })
+                        .collect();
+                    for (offset, record) in records.iter().enumerate() {
+                        let rec_idx = read_start + offset as u64;
+                        let in_target = rec_idx >= index && rec_idx < span_end_excl;
+                        for (signal_index, signal) in signals.iter().enumerate() {
+                            let decoded = if message.stride as usize == frame_cache::SCALAR_F64_STRIDE
+                            {
+                                frame_cache::decode_cached_record(message, signal, record)
+                            } else {
+                                let data_len = record.data_len.min(record.dlc as usize);
+                                match decode_signal_bytes_opt(
+                                    signal,
+                                    record.dlc,
+                                    &record.payload[..data_len],
+                                ) {
+                                    Ok(Some(value)) if value.is_finite() => Some(value),
+                                    Ok(_) => None,
+                                    Err(err) => {
+                                        if in_target {
+                                            diag.record(format!(
+                                                "解码 Ch{}/{} 失败：{}（{}）",
+                                                message.channel,
+                                                signal.name,
+                                                err.message,
+                                                message.file
+                                            ));
+                                        }
+                                        None
+                                    }
+                                }
+                            };
+                            let Some(value) = decoded else {
+                                continue;
+                            };
+                            if let Some(ring) = spike_rings[signal_index].as_mut() {
+                                ring.push(rec_idx, value, |fidx, v, keep| {
+                                    if keep && fidx >= index && fidx < span_end_excl {
+                                        if let Some(agg) = aggs.get_mut(signal_index) {
+                                            agg.merge(
+                                                f32_min_cover(v),
+                                                f32_max_cover(v),
+                                                v,
+                                                1,
+                                            );
+                                        }
+                                    }
+                                });
+                            } else if in_target {
+                                let keep = filters
+                                    .get(signal_index)
+                                    .and_then(|f| f.as_ref())
+                                    .map_or(true, |f| f.accept_point(value));
+                                if keep {
                                     if let Some(agg) = aggs.get_mut(signal_index) {
                                         agg.merge(
                                             f32_min_cover(value),
@@ -2698,11 +3341,65 @@ fn exact_range_multi(
                                         );
                                     }
                                 }
-                                Ok(_) => {}
-                                Err(err) => diag.record(format!(
-                                    "解码 Ch{}/{} 失败：{}（{}）",
-                                    message.channel, signal.name, err.message, message.file
-                                )),
+                            }
+                        }
+                    }
+                    for (signal_index, ring_opt) in spike_rings.iter_mut().enumerate() {
+                        if let Some(ring) = ring_opt.as_mut() {
+                            ring.finish(|fidx, v, keep| {
+                                if keep && fidx >= index && fidx < span_end_excl {
+                                    if let Some(agg) = aggs.get_mut(signal_index) {
+                                        agg.merge(f32_min_cover(v), f32_max_cover(v), v, 1);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                } else {
+                    for record in records {
+                        for (signal_index, signal) in signals.iter().enumerate() {
+                            let flt = filters.get(signal_index).and_then(|f| f.as_ref());
+                            if message.stride as usize == frame_cache::SCALAR_F64_STRIDE {
+                                if let Some(value) =
+                                    frame_cache::decode_cached_record(message, signal, &record)
+                                {
+                                    if flt.map_or(true, |f| f.accept_point(value)) {
+                                        if let Some(agg) = aggs.get_mut(signal_index) {
+                                            agg.merge(
+                                                f32_min_cover(value),
+                                                f32_max_cover(value),
+                                                value,
+                                                1,
+                                            );
+                                        }
+                                    }
+                                }
+                            } else {
+                                let data_len = record.data_len.min(record.dlc as usize);
+                                match decode_signal_bytes_opt(
+                                    signal,
+                                    record.dlc,
+                                    &record.payload[..data_len],
+                                ) {
+                                    // A5：与金字塔构建同一个谓词过滤非有限值；多路复用未激活分支返回 Ok(None) 静默跳过。
+                                    Ok(Some(value)) if value.is_finite() => {
+                                        if flt.map_or(true, |f| f.accept_point(value)) {
+                                            if let Some(agg) = aggs.get_mut(signal_index) {
+                                                agg.merge(
+                                                    f32_min_cover(value),
+                                                    f32_max_cover(value),
+                                                    value,
+                                                    1,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) => diag.record(format!(
+                                        "解码 Ch{}/{} 失败：{}（{}）",
+                                        message.channel, signal.name, err.message, message.file
+                                    )),
+                                }
                             }
                         }
                     }
@@ -2914,10 +3611,43 @@ fn reduce_level(previous: &Level) -> Level {
     }
 }
 
+#[allow(dead_code)]
 fn build_pyramids(
     dir: &Path,
     message: &CachedMessageMeta,
     signals: &[(String, Arc<SignalPlan>)],
+    build_time_index: bool,
+) -> Result<(Vec<(String, PyramidEntry)>, Option<CoarseTimeIndex>), CoreError> {
+    build_pyramids_filtered(dir, message, signals, &[], build_time_index)
+}
+
+fn push_accepted_sample(
+    entry: &mut SignalStats,
+    builder: Option<&mut LevelBuilder>,
+    frame_idx: u64,
+    value: f64,
+) {
+    if entry.count == 0 {
+        entry.first = value;
+        entry.vmin = value;
+        entry.vmax = value;
+    } else {
+        entry.vmin = entry.vmin.min(value);
+        entry.vmax = entry.vmax.max(value);
+    }
+    entry.last = value;
+    entry.count = entry.count.saturating_add(1);
+    entry.mean += value;
+    if let Some(b) = builder {
+        b.push(frame_idx, value);
+    }
+}
+
+fn build_pyramids_filtered(
+    dir: &Path,
+    message: &CachedMessageMeta,
+    signals: &[(String, Arc<SignalPlan>)],
+    filters: &[Option<OutlierFilter>],
     build_time_index: bool,
 ) -> Result<(Vec<(String, PyramidEntry)>, Option<CoarseTimeIndex>), CoreError> {
     use std::io::Read;
@@ -2944,6 +3674,14 @@ fn build_pyramids(
         .map(|_| LevelBuilder::new(base_bucket_size, base_buckets))
         .collect();
     let mut stats: Vec<SignalStats> = vec![SignalStats::default(); signals.len()];
+    let mut spike_rings: Vec<Option<SpikeRing>> = signals
+        .iter()
+        .enumerate()
+        .map(|(i, _)| match filters.get(i).and_then(|f| f.as_ref()) {
+            Some(OutlierFilter::Spike { threshold }) => Some(SpikeRing::new(*threshold)),
+            _ => None,
+        })
+        .collect();
 
     let coarse_step = if build_time_index && message.frames > 0 {
         message.frames.div_ceil(COARSE_TIME_SAMPLES).max(1)
@@ -2976,20 +3714,37 @@ fn build_pyramids(
             let value = f64::from_le_bytes(val_bytes);
             if value.is_finite() {
                 for signal_index in 0..signals.len() {
-                    let entry = &mut stats[signal_index];
-                    if entry.count == 0 {
-                        entry.first = value;
-                        entry.vmin = value;
-                        entry.vmax = value;
+                    if let Some(ring) = spike_rings[signal_index].as_mut() {
+                        let entry = &mut stats[signal_index];
+                        let mut builder = builders.get_mut(signal_index);
+                        ring.push(index, value, |fidx, v, keep| {
+                            if keep {
+                                push_accepted_sample(
+                                    entry,
+                                    builder.as_deref_mut(),
+                                    fidx,
+                                    v,
+                                );
+                            } else {
+                                entry.filtered_count = entry.filtered_count.saturating_add(1);
+                            }
+                        });
                     } else {
-                        entry.vmin = entry.vmin.min(value);
-                        entry.vmax = entry.vmax.max(value);
-                    }
-                    entry.last = value;
-                    entry.count = entry.count.saturating_add(1);
-                    entry.mean += value;
-                    if let Some(builder) = builders.get_mut(signal_index) {
-                        builder.push(index, value);
+                        let keep = filters
+                            .get(signal_index)
+                            .and_then(|f| f.as_ref())
+                            .map_or(true, |f| f.accept_point(value));
+                        if keep {
+                            push_accepted_sample(
+                                &mut stats[signal_index],
+                                builders.get_mut(signal_index),
+                                index,
+                                value,
+                            );
+                        } else {
+                            stats[signal_index].filtered_count =
+                                stats[signal_index].filtered_count.saturating_add(1);
+                        }
                     }
                 }
             }
@@ -3011,21 +3766,48 @@ fn build_pyramids(
             if !value.is_finite() {
                 continue;
             }
-            let entry = &mut stats[signal_index];
-            if entry.count == 0 {
-                entry.first = value;
-                entry.vmin = value;
-                entry.vmax = value;
+            if let Some(ring) = spike_rings[signal_index].as_mut() {
+                let entry = &mut stats[signal_index];
+                let mut builder = builders.get_mut(signal_index);
+                ring.push(index, value, |fidx, v, keep| {
+                    if keep {
+                        push_accepted_sample(entry, builder.as_deref_mut(), fidx, v);
+                    } else {
+                        entry.filtered_count = entry.filtered_count.saturating_add(1);
+                    }
+                });
             } else {
-                entry.vmin = entry.vmin.min(value);
-                entry.vmax = entry.vmax.max(value);
+                let keep = filters
+                    .get(signal_index)
+                    .and_then(|f| f.as_ref())
+                    .map_or(true, |f| f.accept_point(value));
+                if keep {
+                    push_accepted_sample(
+                        &mut stats[signal_index],
+                        builders.get_mut(signal_index),
+                        index,
+                        value,
+                    );
+                } else {
+                    stats[signal_index].filtered_count =
+                        stats[signal_index].filtered_count.saturating_add(1);
+                }
             }
-            entry.last = value;
-            entry.count = entry.count.saturating_add(1);
-            entry.mean += value;
-            if let Some(builder) = builders.get_mut(signal_index) {
-                builder.push(index, value);
-            }
+        }
+    }
+
+    // 刷出所有 SpikeRing 尾部缓冲（≤4 帧）
+    for (signal_index, ring_opt) in spike_rings.iter_mut().enumerate() {
+        if let Some(ring) = ring_opt.as_mut() {
+            let entry = &mut stats[signal_index];
+            let mut builder = builders.get_mut(signal_index);
+            ring.finish(|fidx, v, keep| {
+                if keep {
+                    push_accepted_sample(entry, builder.as_deref_mut(), fidx, v);
+                } else {
+                    entry.filtered_count = entry.filtered_count.saturating_add(1);
+                }
+            });
         }
     }
 
@@ -4113,6 +4895,7 @@ mod tests {
             warnings: Vec::new(),
             view_errors: 0,
             view_error_first: None,
+            signal_filters: HashMap::new(),
             closed: false,
         };
         Arc::new(SessionInner {
@@ -4349,5 +5132,89 @@ mod tests {
             .expect("linear xy_series 不应失败");
         assert_eq!(lin.series.len(), 1);
         assert!(lin.series[0].raw_count > 300 && lin.series[0].raw_count <= 405);
+    }
+
+    /// 按信号异常值剔除测试：验证区间（range）、尖峰（spike，保留真实阶跃）、离群（mad）在统计、金字塔与原始帧兜底中的一致性。
+    #[test]
+    fn outlier_filter_range_spike_and_mad_in_session() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        // 构造 60 帧：0..29 正常值 25.0（第 10 帧插 65535 尖峰，第 20 帧插 0 跌落），30..59 真实阶跃至 80.0（第 45 帧插 65535 尖峰）
+        let n_frames = 60u64;
+        let path = dir.path().join("ch1_id256.bin");
+        let mut bytes = Vec::with_capacity(n_frames as usize * frame_cache::CLASSIC_STRIDE);
+        for idx in 0..n_frames {
+            let mut rec = [0u8; frame_cache::CLASSIC_STRIDE];
+            rec[0..8].copy_from_slice(&(idx as f64 * 0.01).to_le_bytes());
+            rec[8] = 8;
+            let raw: u16 = match idx {
+                10 | 45 => 65535,
+                20 => 0,
+                0..=29 => 25,
+                _ => 80,
+            };
+            rec[9..11].copy_from_slice(&raw.to_le_bytes());
+            bytes.extend_from_slice(&rec);
+        }
+        std::fs::write(&path, &bytes).expect("写段文件");
+        let meta_seg = CachedMessageMeta {
+            channel: 1,
+            frame_id: 0x100,
+            message: "Msg0".to_string(),
+            file: "ch1_id256.bin".to_string(),
+            stride: frame_cache::CLASSIC_STRIDE as u32,
+            frames: n_frames,
+            is_fd: false,
+            signal: None,
+        };
+        let key = "ch1/Msg0/Sig".to_string();
+        let inner = b2_session(dir.path(), vec![meta_seg], std::slice::from_ref(&key));
+        {
+            let mut st = inner.lock_state();
+            st.active.insert(key.clone());
+        }
+
+        // 1) Range [10, 100]：剔除 3 个异常点（65535×2 + 0×1），保留 57 点，范围 [25, 80]
+        let (flt, st_range, pending) = inner
+            .set_signal_filter_impl(&key, "range", Some(10.0), Some(100.0), None)
+            .expect("range 过滤不应失败");
+        assert!(!pending);
+        assert!(matches!(flt, Some(OutlierFilter::Range { .. })));
+        assert_eq!(st_range.filtered_count, 3);
+        assert_eq!(st_range.count, 57);
+        assert!((st_range.vmin - 25.0).abs() < 1e-9);
+        assert!((st_range.vmax - 80.0).abs() < 1e-9);
+        let view_r = inner.compute_view(0.0, 0.6, 40).expect("range view");
+        assert!(view_r.series[0].max.iter().all(|v| !v.is_finite() || *v <= 80.5));
+        assert!(view_r.series[0].min.iter().all(|v| !v.is_finite() || *v >= 24.5));
+
+        // 2) Spike (Δy = 20)：剔除 3 个孤立尖峰/跌落，但必须 100% 保留第 30 帧 25→80 真实阶跃！
+        let (flt_s, st_spike, _) = inner
+            .set_signal_filter_impl(&key, "spike", None, None, Some(20.0))
+            .expect("spike 过滤不应失败");
+        assert!(matches!(flt_s, Some(OutlierFilter::Spike { .. })));
+        assert_eq!(st_spike.filtered_count, 3);
+        assert_eq!(st_spike.count, 57);
+        assert!((st_spike.vmin - 25.0).abs() < 1e-9);
+        assert!((st_spike.vmax - 80.0).abs() < 1e-9);
+        // 深度缩放进第 10 帧附近（走原始帧兜底 exact_range_multi_filtered），依然不得出现 65535
+        let view_zoom = inner.compute_view(0.08, 0.13, 200).expect("spike zoom view");
+        assert!(view_zoom.series[0].max.iter().all(|v| !v.is_finite() || *v <= 30.0));
+
+        // 3) MAD (k = 3.5)：自动识别并剔除 65535 极端离群点
+        let (flt_m, st_mad, _) = inner
+            .set_signal_filter_impl(&key, "mad", None, None, Some(3.5))
+            .expect("mad 过滤不应失败");
+        assert!(matches!(flt_m, Some(OutlierFilter::Mad { .. })));
+        assert!(st_mad.filtered_count >= 2, "应剔除至少两个 65535 离群点");
+        assert!(st_mad.vmax <= 100.0, "离群剔除后 vmax 应回落至正常范围，实际 {}", st_mad.vmax);
+
+        // 4) 关闭过滤：100% 恢复原始 60 帧与 vmax = 65535
+        let (flt_off, st_off, _) = inner
+            .set_signal_filter_impl(&key, "off", None, None, None)
+            .expect("关闭过滤不应失败");
+        assert!(flt_off.is_none());
+        assert_eq!(st_off.filtered_count, 0);
+        assert_eq!(st_off.count, 60);
+        assert!((st_off.vmax - 65535.0).abs() < 1e-9);
     }
 }
