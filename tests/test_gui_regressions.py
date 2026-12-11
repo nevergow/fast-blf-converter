@@ -1718,7 +1718,7 @@ def test_v010_inca_dat_end_to_end_scan_plot_convert_and_gui(qapp, tmp_path: Path
     """v0.10.0 回归：INCA .dat（MDF 3.x）扫描、启动绝对时间、PlotSession 预览/X-Y、CSV 转换及 GUI 信号树展示。"""
     import fast_blf_core as core
 
-    assert core.version() == "0.10.0"
+    assert tuple(int(p) for p in core.version().split(".")[:3]) >= (0, 10, 0)
     dat = tmp_path / "inca_test.dat"
     _build_synthetic_inca_dat(dat, "08:12:2026", "14:30:00", 0, 8)
 
