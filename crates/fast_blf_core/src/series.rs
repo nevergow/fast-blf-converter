@@ -15,10 +15,9 @@
 //! 固定错误码 `BAD_CONFIG`：`buckets` 越界（`docs/INTERFACE.md` §1.3）。
 //! `error.rs` 的稳定错误码表暂未收录它，而本步不允许改 `error.rs`，故在本模块集中定义一次。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use blf_asc::BlfReader;
 use chrono::DateTime;
 
 use crate::decoder::{
@@ -26,6 +25,7 @@ use crate::decoder::{
 };
 use crate::error::{CoreError, BLF_OPEN, BLF_PARSE};
 use crate::exporter::TimeFormat;
+use crate::fast_blf;
 
 /// `buckets` 缺省值（`docs/INTERFACE.md` §1.3）。
 pub const DEFAULT_BUCKETS: usize = 2000;
@@ -290,14 +290,6 @@ pub(crate) fn to_plot_seconds(raw: f64, raw_min: f64, format: TimeFormat) -> f64
     }
 }
 
-/// 帧 ID 归一化：`id | if is_extended_id { 1<<31 }`（与 `can_dbc::MessageId::raw()` 对齐）。
-///
-/// `decoder.rs` 里同名函数是私有的（本步只读，不改），故按同口径复制一份。
-#[inline]
-fn normalize_frame_id(msg: &blf_asc::Message) -> u32 {
-    msg.arbitration_id.0 | if msg.is_extended_id { 1 << 31 } else { 0 }
-}
-
 /// 把 epoch 微秒整数格式化为 `%Y-%m-%d %H:%M:%S.%6f`（UTC，原样墙钟，不做时区换算）。
 ///
 /// 与 `exporter::format_wall_clock_micros` **逐字一致**：该函数在 `exporter` 内是私有的，
@@ -357,35 +349,71 @@ fn scan_time_range(
     let mut failed = Vec::new();
 
     for (idx, path) in paths.iter().enumerate() {
-        let mut reader = match BlfReader::open(path) {
-            Ok(reader) => reader,
-            Err(err) => {
+        let mut file_min = f64::INFINITY;
+        let mut file_max = f64::NEG_INFINITY;
+        let parse_chunk = |buf: &[u8],
+                           start_ts: f64,
+                           tail: &mut Vec<u8>|
+         -> Result<((f64, f64), Option<String>), ()> {
+            let mut lmin = f64::INFINITY;
+            let mut lmax = f64::NEG_INFINITY;
+            let perr = fast_blf::parse_buffer_frames::<()>(buf, start_ts, tail, &mut |msg| {
+                let ts = msg.timestamp;
+                if ts.is_finite() {
+                    if ts < lmin {
+                        lmin = ts;
+                    }
+                    if ts > lmax {
+                        lmax = ts;
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(((lmin, lmax), perr))
+        };
+        match fast_blf::stream_blf_parallel::<(f64, f64), ()>(
+            path,
+            true,
+            &|_| {},
+            &|| false,
+            &parse_chunk,
+            |(lmin, lmax)| {
+                if lmin < file_min {
+                    file_min = lmin;
+                }
+                if lmax > file_max {
+                    file_max = lmax;
+                }
+                Ok(())
+            },
+        ) {
+            Ok(_) => {
+                if file_min < raw_min {
+                    raw_min = file_min;
+                    if format == TimeFormat::Absolute {
+                        abs_min = timings
+                            .get(idx)
+                            .and_then(|timing| absolute_micros(timing, file_min));
+                    }
+                }
+                if file_max > raw_max {
+                    raw_max = file_max;
+                    if format == TimeFormat::Absolute {
+                        abs_max = timings
+                            .get(idx)
+                            .and_then(|timing| absolute_micros(timing, file_max));
+                    }
+                }
+            }
+            Err(Ok(open_err)) => {
                 errors.push(SeriesFileError {
                     file: path.to_string_lossy().to_string(),
                     code: BLF_OPEN.to_string(),
-                    message: format!("无法打开 BLF 文件：{err}"),
+                    message: format!("无法打开 BLF 文件：{open_err}"),
                 });
                 failed.push(idx);
-                continue;
             }
-        };
-        for msg in reader.by_ref() {
-            let ts = msg.timestamp;
-            if !ts.is_finite() {
-                continue;
-            }
-            if ts < raw_min {
-                raw_min = ts;
-                if format == TimeFormat::Absolute {
-                    abs_min = timings.get(idx).and_then(|timing| absolute_micros(timing, ts));
-                }
-            }
-            if ts > raw_max {
-                raw_max = ts;
-                if format == TimeFormat::Absolute {
-                    abs_max = timings.get(idx).and_then(|timing| absolute_micros(timing, ts));
-                }
-            }
+            Err(Err(())) => {}
         }
     }
 
@@ -432,7 +460,7 @@ fn decode_and_bucket(
 
     let mut slots: Vec<SignalSlot> = Vec::new();
     // (channel, frame_id) → 该报文各信号在 `slots` / `accs` 里的下标（与计划信号顺序一致）。
-    let mut by_key: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    let mut by_key: fast_blf::FxHashMap<(u32, u32), Vec<usize>> = fast_blf::FxHashMap::default();
     for message in &messages {
         let key = (message.channel, message.frame_id);
         let mut indices = Vec::with_capacity(message.signals.len());
@@ -458,75 +486,108 @@ fn decode_and_bucket(
         .map(|_| SignalAccumulator::new(buckets, grid_min, grid_span))
         .collect();
 
+    struct LocalDecodeChunk {
+        samples: Vec<(usize, f64, f64)>,
+        decode_errors: u64,
+    }
+
     for (file_idx, path) in paths.iter().enumerate() {
         if failed.contains(&file_idx) {
             continue;
         }
-        let mut reader = match BlfReader::open(path) {
-            Ok(reader) => reader,
-            Err(err) => {
+        let mut file_decode_errors: u64 = 0;
+        let parse_chunk = |buf: &[u8],
+                           start_ts: f64,
+                           tail: &mut Vec<u8>|
+         -> Result<(LocalDecodeChunk, Option<String>), ()> {
+            let mut samples: Vec<(usize, f64, f64)> = Vec::new();
+            let mut decode_errors: u64 = 0;
+            let mut values: Vec<Option<f64>> = Vec::with_capacity(32);
+            let perr = fast_blf::parse_buffer_frames::<()>(buf, start_ts, tail, &mut |msg| {
+                if msg.is_error_frame || msg.is_remote_frame || !msg.timestamp.is_finite() {
+                    return Ok(());
+                }
+                let channel = msg.channel as u32 + 1;
+                let frame_id = msg.arbitration_id | if msg.is_extended_id { 1 << 31 } else { 0 };
+                let Some(indices) = by_key.get(&(channel, frame_id)) else {
+                    return Ok(());
+                };
+                let Some(message_plan) = plan.lookup(channel, frame_id) else {
+                    return Ok(());
+                };
+                let payload_len = (msg.dlc as usize).min(msg.data.len());
+                let payload = &msg.data[..payload_len];
+                values.clear();
+                let mut any_decoded = false;
+                let mut any_error = false;
+                for signal in &message_plan.signals {
+                    match signal.decode_opt(payload) {
+                        Ok(Some(value)) => {
+                            values.push(Some(value));
+                            any_decoded = true;
+                        }
+                        Ok(None) => values.push(None),
+                        Err(_) => {
+                            values.push(None);
+                            any_error = true;
+                        }
+                    }
+                }
+                if any_error {
+                    decode_errors += 1;
+                    if !any_decoded {
+                        return Ok(());
+                    }
+                }
+                let t = to_plot_seconds(msg.timestamp, raw_min, format);
+                for (i, &slot_idx) in indices.iter().enumerate() {
+                    if let Some(Some(value)) = values.get(i) {
+                        samples.push((slot_idx, t, *value));
+                    }
+                }
+                Ok(())
+            })?;
+            Ok((
+                LocalDecodeChunk {
+                    samples,
+                    decode_errors,
+                },
+                perr,
+            ))
+        };
+
+        match fast_blf::stream_blf_parallel::<LocalDecodeChunk, ()>(
+            path,
+            true,
+            &|_| {},
+            &|| false,
+            &parse_chunk,
+            |chunk| {
+                file_decode_errors += chunk.decode_errors;
+                for (slot_idx, t, val) in chunk.samples {
+                    accs[slot_idx].push(t, val);
+                }
+                Ok(())
+            },
+        ) {
+            Ok(summary) => {
+                if let Some(err) = summary.parse_error {
+                    errors.push(SeriesFileError {
+                        file: path.to_string_lossy().to_string(),
+                        code: BLF_PARSE.to_string(),
+                        message: format!("BLF 解析异常：{err}"),
+                    });
+                }
+            }
+            Err(Ok(open_err)) => {
                 errors.push(SeriesFileError {
                     file: path.to_string_lossy().to_string(),
                     code: BLF_OPEN.to_string(),
-                    message: format!("无法打开 BLF 文件：{err}"),
+                    message: format!("无法打开 BLF 文件：{open_err}"),
                 });
                 continue;
             }
-        };
-        let mut file_decode_errors: u64 = 0;
-        let mut values: Vec<Option<f64>> = Vec::with_capacity(32);
-        for msg in reader.by_ref() {
-            if msg.is_error_frame || msg.is_remote_frame || !msg.timestamp.is_finite() {
-                continue;
-            }
-            let channel = msg.channel as u32 + 1;
-            let frame_id = normalize_frame_id(&msg);
-            let Some(message_plan) = plan.lookup(channel, frame_id) else {
-                continue;
-            };
-            let Some(indices) = by_key.get(&(channel, frame_id)) else {
-                continue;
-            };
-
-            let payload_len = (msg.dlc as usize).min(msg.data.len());
-            let payload = &msg.data[..payload_len];
-            values.clear();
-            let mut any_decoded = false;
-            let mut any_error = false;
-            for signal in &message_plan.signals {
-                match signal.decode_opt(payload) {
-                    Ok(Some(value)) => {
-                        values.push(Some(value));
-                        any_decoded = true;
-                    }
-                    Ok(None) => values.push(None),
-                    Err(_) => {
-                        values.push(None);
-                        any_error = true;
-                    }
-                }
-            }
-            if any_error {
-                file_decode_errors += 1;
-                if !any_decoded {
-                    continue;
-                }
-            }
-
-            let t = to_plot_seconds(msg.timestamp, raw_min, format);
-            for (i, &slot_idx) in indices.iter().enumerate() {
-                if let Some(Some(value)) = values.get(i) {
-                    accs[slot_idx].push(t, *value);
-                }
-            }
-        }
-
-        if let Some(err) = reader.take_error() {
-            errors.push(SeriesFileError {
-                file: path.to_string_lossy().to_string(),
-                code: BLF_PARSE.to_string(),
-                message: crate::decoder::format_blf_parse_error(err),
-            });
+            Err(Err(())) => {}
         }
         if file_decode_errors > 0 {
             warnings.push(format!(

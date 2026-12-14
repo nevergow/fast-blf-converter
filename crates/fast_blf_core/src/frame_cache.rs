@@ -294,8 +294,15 @@ pub struct PartialPreviewSnapshot {
     pub series: Vec<StreamingSeriesSnapshot>,
 }
 
-/// 同时保持打开的段写句柄上限，彻底避免 macOS 默认 256 FD 限制导致 EMFILE。
+/// 同时保持打开的段写句柄上限：macOS/Linux 受限于默认 256 FD，Windows Win32 句柄上限极高可放宽至 512。
+#[cfg(windows)]
+const MAX_OPEN_WRITERS: usize = 512;
+#[cfg(not(windows))]
 const MAX_OPEN_WRITERS: usize = 128;
+
+/// 主线程段写盘聚合阈值：把数百个容器的零散小块合并成大块连续 `write_all`，
+/// 避免勾选数百报文时频繁触发 Windows NTFS `CreateFile`/`CloseHandle` 与杀软扫描抖动。
+const WRITE_COALESCE_BYTES: usize = 16 * 1024 * 1024;
 
 /// 打开（命中）或建立帧缓存。
 ///
@@ -1395,7 +1402,32 @@ fn build_segments_single_pass(
             }
         };
 
-    for path in paths {
+    // 按文件头录制启动时间升序处理输入文件，彻底消除多文件乱序拖入导致的
+    // 「流式预览时间回跳」与不必要的全盘外部排序（sort_segment）开销。
+    let mut ordered_inputs: Vec<(usize, &PathBuf, crate::decoder::FileTiming)> = paths
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| (idx, p, read_file_timing(p)))
+        .collect();
+    ordered_inputs.sort_by(|a, b| {
+        let ta = a
+            .2
+            .wall
+            .as_ref()
+            .and_then(|w| w.epoch_seconds())
+            .unwrap_or(a.2.header_epoch);
+        let tb = b
+            .2
+            .wall
+            .as_ref()
+            .and_then(|w| w.epoch_seconds())
+            .unwrap_or(b.2.header_epoch);
+        let ka = if ta.is_finite() && ta > 0.0 { ta } else { f64::INFINITY };
+        let kb = if tb.is_finite() && tb > 0.0 { tb } else { f64::INFINITY };
+        ka.total_cmp(&kb).then_with(|| a.0.cmp(&b.0))
+    });
+
+    for (_orig_idx, path, timing) in ordered_inputs {
         if abort() {
             cleanup_partial_segments(&mut writers);
             return Err(cancel_err());
@@ -1414,7 +1446,6 @@ fn build_segments_single_pass(
             message: format!("正在构建缓存 {label}"),
         });
 
-        let timing = read_file_timing(path);
         let wall_micros = timing.wall.as_ref().and_then(|wall| wall.epoch_micros());
 
         let throttle = std::time::Duration::from_millis(50);
@@ -1668,6 +1699,102 @@ fn build_segments_single_pass(
             ))
         };
 
+        // 主线程批量聚合缓冲区：按 seg_idx 合并数百容器的段字节块，满 16 MiB 或文件结束时按 seg_idx 顺序一次刷盘，
+        // 大幅减少 Windows NTFS 句柄切换与杀软扫描开销。
+        let mut pending_segs: Vec<Option<SegPacked>> = (0..writers.len()).map(|_| None).collect();
+        let mut pending_bytes: usize = 0;
+
+        let flush_pending = |pending_segs: &mut [Option<SegPacked>],
+                             pending_bytes: &mut usize,
+                             writers: &mut [SegmentWriter],
+                             budget_used: &mut u64,
+                             open_count: &mut usize,
+                             use_seq: &mut u64,
+                             warnings: &mut Vec<String>|
+         -> Result<(), CoreError> {
+            if *pending_bytes == 0 {
+                return Ok(());
+            }
+            for slot in pending_segs.iter_mut() {
+                let Some(mut sp) = slot.take() else {
+                    continue;
+                };
+                if sp.frames == 0 {
+                    continue;
+                }
+                let seg_idx = sp.seg_idx as usize;
+
+                // 检查是否需要从经典 CAN (17B) 升级到 FD (73B)
+                let needs_upgrade = {
+                    let seg = &mut writers[seg_idx];
+                    if seg.first_is_fd.is_none() {
+                        seg.first_is_fd = Some(sp.first_is_fd);
+                    }
+                    seg.meta.stride == CLASSIC_STRIDE as u32
+                        && sp.stride as usize == FD_STRIDE
+                };
+                if needs_upgrade {
+                    let extra_bytes = writers[seg_idx]
+                        .meta
+                        .frames
+                        .saturating_mul((FD_STRIDE - CLASSIC_STRIDE) as u64);
+                    let projected = budget_used.saturating_add(extra_bytes);
+                    if projected > budget_limit {
+                        return Err(budget_error(projected, budget_mb));
+                    }
+                    let seg = &mut writers[seg_idx];
+                    let was_open = seg.writer.is_some();
+                    seg.upgrade_classic_to_fd()?;
+                    if was_open {
+                        *open_count = open_count.saturating_sub(1);
+                    }
+                    *budget_used = projected;
+                    if seg.first_is_fd == Some(false) && !seg.warned_mismatch {
+                        seg.warned_mismatch = true;
+                        warnings.push(format!(
+                            "报文 Ch{}/{} 首帧为经典 CAN、后续出现 FD 帧；已按 FD 段（73 字节）截断写入",
+                            seg.meta.channel, seg.meta.message
+                        ));
+                    }
+                } else if writers[seg_idx].meta.stride == FD_STRIDE as u32
+                    && sp.stride as usize == CLASSIC_STRIDE
+                {
+                    sp.upgrade_to_fd();
+                }
+
+                let write_len = sp.bytes.len() as u64;
+                let next_used = budget_used.saturating_add(write_len);
+                if next_used > budget_limit {
+                    return Err(budget_error(next_used, budget_mb));
+                }
+
+                let seg = ensure_writer_with_limit(writers, seg_idx, open_count, use_seq)?;
+                let fd_segment = seg.meta.stride == FD_STRIDE as u32;
+                if (sp.saw_mismatch || sp.first_is_fd != fd_segment) && !seg.warned_mismatch {
+                    seg.warned_mismatch = true;
+                    warnings.push(format!(
+                        "报文 Ch{}/{} 首帧与后续帧的 FD 标志不一致；按 {} 字节 stride 截断写入",
+                        seg.meta.channel, seg.meta.message, seg.meta.stride
+                    ));
+                }
+                if sp.unsorted || sp.first_ts < seg.last_timestamp {
+                    seg.unsorted = true;
+                }
+                seg.last_timestamp = sp.last_ts;
+                let writer = seg.writer.as_mut().unwrap();
+                writer
+                    .write_all(&sp.bytes)
+                    .map_err(|err| CoreError::new(DISK_FULL, format!("写入帧缓存失败：{err}")))?;
+                seg.short_payload_frames = seg
+                    .short_payload_frames
+                    .saturating_add(sp.short_payload_frames);
+                seg.meta.frames = seg.meta.frames.saturating_add(sp.frames);
+                *budget_used = next_used;
+            }
+            *pending_bytes = 0;
+            Ok(())
+        };
+
         let stream_res = fast_blf::stream_blf_parallel::<ChunkFiltered, CoreError>(
             path,
             true,
@@ -1698,78 +1825,51 @@ fn build_segments_single_pass(
                         continue;
                     }
                     let seg_idx = sp.seg_idx as usize;
-
-                    // 检查是否需要从经典 CAN (17B) 升级到 FD (73B)
-                    let needs_upgrade = {
-                        let seg = &mut writers[seg_idx];
-                        if seg.first_is_fd.is_none() {
-                            seg.first_is_fd = Some(sp.first_is_fd);
+                    match &mut pending_segs[seg_idx] {
+                        Some(dst) => {
+                            let old_len = dst.bytes.len();
+                            if dst.stride != sp.stride {
+                                if dst.stride as usize == CLASSIC_STRIDE {
+                                    dst.upgrade_to_fd();
+                                } else {
+                                    sp.upgrade_to_fd();
+                                }
+                            }
+                            if sp.unsorted || sp.first_ts < dst.last_ts {
+                                dst.unsorted = true;
+                            }
+                            if sp.saw_mismatch || sp.first_is_fd != dst.first_is_fd {
+                                dst.saw_mismatch = true;
+                            }
+                            dst.last_ts = sp.last_ts;
+                            dst.frames = dst.frames.saturating_add(sp.frames);
+                            dst.short_payload_frames = dst
+                                .short_payload_frames
+                                .saturating_add(sp.short_payload_frames);
+                            dst.bytes.extend_from_slice(&sp.bytes);
+                            pending_bytes = pending_bytes
+                                .saturating_add(dst.bytes.len().saturating_sub(old_len));
                         }
-                        seg.meta.stride == CLASSIC_STRIDE as u32
-                            && sp.stride as usize == FD_STRIDE
-                    };
-                    if needs_upgrade {
-                        let extra_bytes = writers[seg_idx]
-                            .meta
-                            .frames
-                            .saturating_mul((FD_STRIDE - CLASSIC_STRIDE) as u64);
-                        let projected = budget_used.saturating_add(extra_bytes);
-                        if projected > budget_limit {
-                            return Err(budget_error(projected, budget_mb));
+                        slot @ None => {
+                            pending_bytes = pending_bytes.saturating_add(sp.bytes.len());
+                            *slot = Some(sp);
                         }
-                        let seg = &mut writers[seg_idx];
-                        let was_open = seg.writer.is_some();
-                        seg.upgrade_classic_to_fd()?;
-                        if was_open {
-                            open_count = open_count.saturating_sub(1);
-                        }
-                        budget_used = projected;
-                        if seg.first_is_fd == Some(false) && !seg.warned_mismatch {
-                            seg.warned_mismatch = true;
-                            warnings.push(format!(
-                                "报文 Ch{}/{} 首帧为经典 CAN、后续出现 FD 帧；已按 FD 段（73 字节）截断写入",
-                                seg.meta.channel, seg.meta.message
-                            ));
-                        }
-                    } else if writers[seg_idx].meta.stride == FD_STRIDE as u32
-                        && sp.stride as usize == CLASSIC_STRIDE
-                    {
-                        sp.upgrade_to_fd();
                     }
+                }
 
-                    let write_len = sp.bytes.len() as u64;
-                    let next_used = budget_used.saturating_add(write_len);
-                    if next_used > budget_limit {
-                        return Err(budget_error(next_used, budget_mb));
-                    }
-
-                    let seg = ensure_writer_with_limit(
+                // 实时预算快速拦截：即使尚未满 16 MiB 缓冲也绝不超预算落盘
+                if budget_used.saturating_add(pending_bytes as u64) > budget_limit
+                    || pending_bytes >= WRITE_COALESCE_BYTES
+                {
+                    flush_pending(
+                        &mut pending_segs,
+                        &mut pending_bytes,
                         &mut writers,
-                        seg_idx,
+                        &mut budget_used,
                         &mut open_count,
                         &mut use_seq,
+                        &mut warnings,
                     )?;
-                    let fd_segment = seg.meta.stride == FD_STRIDE as u32;
-                    if (sp.saw_mismatch || sp.first_is_fd != fd_segment) && !seg.warned_mismatch {
-                        seg.warned_mismatch = true;
-                        warnings.push(format!(
-                            "报文 Ch{}/{} 首帧与后续帧的 FD 标志不一致；按 {} 字节 stride 截断写入",
-                            seg.meta.channel, seg.meta.message, seg.meta.stride
-                        ));
-                    }
-                    if sp.unsorted || sp.first_ts < seg.last_timestamp {
-                        seg.unsorted = true;
-                    }
-                    seg.last_timestamp = sp.last_ts;
-                    let writer = seg.writer.as_mut().unwrap();
-                    writer
-                        .write_all(&sp.bytes)
-                        .map_err(|err| CoreError::new(DISK_FULL, format!("写入帧缓存失败：{err}")))?;
-                    seg.short_payload_frames = seg
-                        .short_payload_frames
-                        .saturating_add(sp.short_payload_frames);
-                    seg.meta.frames = seg.meta.frames.saturating_add(sp.frames);
-                    budget_used = next_used;
                 }
 
                 if has_streaming_preview {
@@ -1810,6 +1910,18 @@ fn build_segments_single_pass(
                 if summary.aborted {
                     cleanup_partial_segments(&mut writers);
                     return Err(cancel_err());
+                }
+                if let Err(err) = flush_pending(
+                    &mut pending_segs,
+                    &mut pending_bytes,
+                    &mut writers,
+                    &mut budget_used,
+                    &mut open_count,
+                    &mut use_seq,
+                    &mut warnings,
+                ) {
+                    cleanup_partial_segments(&mut writers);
+                    return Err(err);
                 }
                 if let Some(err) = summary.parse_error {
                     warnings.push(format!(

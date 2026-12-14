@@ -2007,6 +2007,85 @@ def test_v0101_per_signal_outlier_filter_rust_and_gui(qapp, tmp_path: Path) -> N
         session.close()
 
 
+def test_v0102_blf_auto_sort_by_header_time_and_manual_sort(qapp, tmp_path: Path, monkeypatch) -> None:
+    """多 BLF 乱序拖入自动按文件头录制时间排序，并支持按文件名自然排序 / 降序 / 大小切换。"""
+    import struct
+
+    def make_blf_header_stub(path: Path, year: int, month: int, day: int, hour: int, minute: int, extra_size: int = 0) -> Path:
+        hdr = bytearray(72)
+        hdr[0:4] = b"LOGG"
+        struct.pack_into("<I", hdr, 4, 72)
+        struct.pack_into("<8H", hdr, 40, year, month, 0, day, hour, minute, 0, 0)
+        hdr.extend(b"\x00" * extra_size)
+        path.write_bytes(bytes(hdr))
+        return path
+
+    # 故意乱序创建：文件名序号与时间均为 log_2(10:00) < log_10(10:30) < log_1(11:00)
+    f_late = make_blf_header_stub(tmp_path / "log_1.blf", 2026, 12, 11, 11, 0, extra_size=10)
+    f_early = make_blf_header_stub(tmp_path / "log_2.blf", 2026, 12, 11, 10, 0, extra_size=500)
+    f_mid = make_blf_header_stub(tmp_path / "log_10.blf", 2026, 12, 11, 10, 30, extra_size=100)
+
+    theme_tokens.set_reduce_motion(True)
+    win = _make_window(tmp_path, monkeypatch)
+    try:
+        # 模拟 Windows 全选拖入时的乱序列表
+        win.add_blf_paths([str(f_late), str(f_mid), str(f_early)])
+        # 默认按录制时间升序：log_2 (10:00) -> log_10 (10:30) -> log_1 (11:00)
+        assert [e.name for e in win.entries] == ["log_2.blf", "log_10.blf", "log_1.blf"]
+        assert [win.file_tree.topLevelItem(i).text(0) for i in range(3)] == ["log_2.blf", "log_10.blf", "log_1.blf"]
+
+        # 手动切换为自然文件名升序：log_1 -> log_2 -> log_10
+        win.sort_blf_files("name_asc", notify=False)
+        assert [e.name for e in win.entries] == ["log_1.blf", "log_2.blf", "log_10.blf"]
+
+        # 手动切换为文件大小降序：log_2 (572B) -> log_10 (172B) -> log_1 (82B)
+        win.sort_blf_files("size_desc", notify=False)
+        assert [e.name for e in win.entries] == ["log_2.blf", "log_10.blf", "log_1.blf"]
+    finally:
+        win.close()
+
+
+def test_v0102_unit_lanes_clicking_first_signal_pill_selects_it(qapp) -> None:
+    """同单位视图多信号子图中，即使第二条曲线更靠近顶部，点击第一个信号图例胶囊也必须精确选中第一个信号。"""
+    from PySide6.QtCore import QPointF
+
+    ws = plot_view.PreviewWorkspace()
+    try:
+        ws.resize(900, 500)
+        ws.set_static_data({
+            "t_min": 0.0,
+            "t_max": 10.0,
+            "series": [
+                # 第 1 条信号（低值，位于子图底部）
+                {"channel": 1, "message": "M", "signal": "Temp_Low", "unit": "°C",
+                 "t": [0.0, 5.0, 10.0], "min": [10.0, 10.0, 10.0], "max": [10.0, 10.0, 10.0], "mean": [10.0, 10.0, 10.0]},
+                # 第 2 条信号（高值，紧贴子图顶部图例胶囊位置）
+                {"channel": 1, "message": "M", "signal": "Temp_High", "unit": "°C",
+                 "t": [0.0, 5.0, 10.0], "min": [90.0, 90.0, 90.0], "max": [90.0, 90.0, 90.0], "mean": [90.0, 90.0, 90.0]},
+            ],
+        }, time_format="relative_s")
+        ws.apply_mode("unit_lanes")
+        qapp.processEvents()
+
+        groups = ws.canvas._unit_lane_rects()
+        assert len(groups) == 1
+        unit, keys, rect = groups[0]
+        assert len(keys) == 2
+        _u_rect, pill_items, _more = ws.canvas._unit_lane_pill_layout(unit, keys, rect)
+        assert len(pill_items) == 2
+        first_rect, first_key = pill_items[0][0], pill_items[0][1]
+        second_rect, second_key = pill_items[1][0], pill_items[1][1]
+
+        # 先选中第二个，再点击第一个信号胶囊中心，必须精确命中第一个信号（不被高位的第二条曲线抢占）
+        ws.canvas.set_selected_key(second_key)
+        hit1 = ws.canvas._hit_lane_key(QPointF(first_rect.center()))
+        assert hit1 == first_key, f"点击第一个信号胶囊应命中 {first_key}，实际 {hit1}"
+        hit2 = ws.canvas._hit_lane_key(QPointF(second_rect.center()))
+        assert hit2 == second_key
+    finally:
+        ws.close()
+
+
 
 
 

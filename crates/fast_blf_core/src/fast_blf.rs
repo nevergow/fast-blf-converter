@@ -15,7 +15,9 @@ use std::fs::File;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{BufReader, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::time::Instant;
 
 use chrono::{TimeZone, Utc};
 use flate2::read::ZlibDecoder;
@@ -308,9 +310,14 @@ fn find_verified_lobj_start(buf: &[u8]) -> Option<usize> {
     if len < OBJ_HEADER_BASE_SIZE {
         return None;
     }
-    let search_limit = len.saturating_sub(OBJ_HEADER_BASE_SIZE).min(4096);
+    let search_limit = len.saturating_sub(OBJ_HEADER_BASE_SIZE);
     let mut cand = 0usize;
     while cand <= search_limit {
+        // 先用首字节快扫定位 'L'，避免大以太网/摄像头帧跨越 >4KB 时提前放弃导致退化回单核
+        let Some(rel) = buf[cand..=search_limit].iter().position(|&b| b == b'L') else {
+            break;
+        };
+        cand += rel;
         if &buf[cand..cand + 4] == b"LOBJ" {
             let mut cur = cand;
             let mut hops = 0usize;
@@ -329,7 +336,7 @@ fn find_verified_lobj_start(buf: &[u8]) -> Option<usize> {
                 if (hdr_ver != 1 && hdr_ver != 2)
                     || hdr_size < OBJ_HEADER_BASE_SIZE
                     || obj_size < OBJ_HEADER_BASE_SIZE
-                    || obj_size > 65536
+                    || obj_size > 16 * 1024 * 1024
                 {
                     break;
                 }
@@ -566,6 +573,13 @@ where
     let (mut reader, start_timestamp, header_bytes) = open_blf_header(path).map_err(Ok)?;
     on_bytes(header_bytes);
 
+    let started_at = Instant::now();
+    let stat_disk = AtomicU64::new(header_bytes);
+    let stat_uncomp = AtomicU64::new(0);
+    let stat_fast = AtomicU64::new(0);
+    let stat_raw = AtomicU64::new(0);
+    let stat_fallback = AtomicU64::new(0);
+
     let batch_byte_limit = if parallel_workers {
         BATCH_BYTES_SINGLE_FILE
     } else {
@@ -601,7 +615,9 @@ where
             if slice.is_empty() {
                 return WorkerOut::Empty;
             }
+            stat_uncomp.fetch_add(slice.len() as u64, Ordering::Relaxed);
             if let Some(first_lobj) = find_verified_lobj_start(slice) {
+                stat_fast.fetch_add(1, Ordering::Relaxed);
                 let prefix = if first_lobj == 0 {
                     Vec::new()
                 } else {
@@ -619,6 +635,7 @@ where
                     raw_fallback: raw,
                 }
             } else {
+                stat_raw.fetch_add(1, Ordering::Relaxed);
                 WorkerOut::Raw(slice.to_vec())
             }
         };
@@ -665,6 +682,7 @@ where
                            on_chunk: &mut dyn FnMut(T) -> Result<(), E>|
      -> Result<Option<FastBlfSummary>, Result<String, E>> {
         if batch.disk_bytes > 0 {
+            stat_disk.fetch_add(batch.disk_bytes, Ordering::Relaxed);
             on_bytes(batch.disk_bytes);
         }
         for out in batch.outputs {
@@ -725,6 +743,7 @@ where
                     }
 
                     // 极罕见兜底（<0.01%）：例如跨越多个容器的超长非 CAN 对象，回退整块顺序拼接
+                    stat_fallback.fetch_add(1, Ordering::Relaxed);
                     let full_chunk = match decompress_container(raw_fallback) {
                         Ok(c) => c,
                         Err(e) => {
@@ -783,7 +802,7 @@ where
         Ok(None)
     };
 
-    if parallel_workers {
+    let result = if parallel_workers {
         std::thread::scope(|scope| {
             let (io_tx, io_rx) = mpsc::sync_channel::<ReadBatch>(2);
             let (cmp_tx, cmp_rx) = mpsc::sync_channel::<ComputedBatch<T, E>>(2);
@@ -842,12 +861,14 @@ where
         })
     } else {
         let mut eof = false;
+        let mut early: Option<FastBlfSummary> = None;
         while !eof {
             if abort() {
-                return Ok(FastBlfSummary {
+                early = Some(FastBlfSummary {
                     parse_error: None,
                     aborted: true,
                 });
+                break;
             }
             let batch = read_next_batch(&mut reader, batch_byte_limit, &mut eof);
             let computed = compute_batch(batch);
@@ -858,14 +879,39 @@ where
                 &mut bridge_tail,
                 &mut on_chunk,
             )? {
-                return Ok(summary);
+                early = Some(summary);
+                break;
             }
         }
-        Ok(FastBlfSummary {
+        Ok(early.unwrap_or(FastBlfSummary {
             parse_error: None,
             aborted: false,
-        })
+        }))
+    };
+
+    let disk_b = stat_disk.load(Ordering::Relaxed);
+    if disk_b >= 1024 * 1024 {
+        let elapsed_s = started_at.elapsed().as_secs_f64().max(1e-6);
+        let uncomp_b = stat_uncomp.load(Ordering::Relaxed);
+        let fast_c = stat_fast.load(Ordering::Relaxed);
+        let raw_c = stat_raw.load(Ordering::Relaxed);
+        let fb_c = stat_fallback.load(Ordering::Relaxed);
+        let total_c = (fast_c + raw_c).max(1);
+        let ratio = if disk_b > 0 { uncomp_b as f64 / disk_b as f64 } else { 0.0 };
+        let disk_mb = disk_b as f64 / 1_048_576.0;
+        let uncomp_mb = uncomp_b as f64 / 1_048_576.0;
+        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("blf");
+        crate::log_perf_line(&format!(
+            "[perf] fast_blf file={fname} disk={disk_mb:.1}MiB uncomp={uncomp_mb:.1}MiB ({ratio:.2}x) \
+             containers={total_c} (fast={fast_c} raw={raw_c} fallback={fb_c}) \
+             threads={} parallel={parallel_workers} elapsed={elapsed_s:.2}s \
+             speed={:.1}MiB/s(disk) {:.1}MiB/s(uncomp)",
+            rayon::current_num_threads(),
+            disk_mb / elapsed_s,
+            uncomp_mb / elapsed_s,
+        ));
     }
+    result
 }
 
 /// 兼容逐帧回调入口（用于单测或轻量流式读取）。

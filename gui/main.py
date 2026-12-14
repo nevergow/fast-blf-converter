@@ -23,13 +23,16 @@ import bisect
 import csv
 import json
 import logging
+import math
 import os
 import re
 import shutil
+import struct
 import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -378,6 +381,47 @@ def tune(widget, **props) -> None:
         setter(*value) if isinstance(value, tuple) else setter(value)
 
 
+def _natural_sort_key(text: str) -> tuple:
+    """自然文件名排序键（如 log_2.blf 排在 log_10.blf 前面）。"""
+    parts = re.split(r"(\d+)", str(text or "").lower())
+    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts if p)
+
+
+def _read_log_start_epoch(path: str) -> float | None:
+    """O(1) 仅读文件头获取录制启动 Unix 秒（BLF LOGG 墙钟 / INCA MDF3 HDBLOCK；缺省返回 mtime）。"""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(228)
+        if len(head) >= 56 and head[0:4] == b"LOGG":
+            year, month, _dow, day, hour, minute, second, millis = struct.unpack_from("<8H", head, 40)
+            if 1970 <= year <= 2200 and 1 <= month <= 12 and 1 <= day <= 31 and hour <= 23 and minute <= 59 and second <= 59:
+                dt = datetime(year, month, day, hour, minute, second, min(999, millis) * 1000, tzinfo=timezone.utc)
+                return dt.timestamp()
+        elif len(head) >= 98 and head[0:3] == b"MDF" and head[64:66] == b"HD":
+            # MDF 3.x HDBLOCK: offset 64 + 18 = 82 (DD:MM:YYYY 10B), offset 64 + 28 = 92 (HH:MM:SS 8B)
+            d_str = head[82:92].decode("ascii", errors="ignore").strip("\x00 ")
+            t_str = head[92:100].decode("ascii", errors="ignore").strip("\x00 ")
+            if len(d_str) == 10 and len(t_str) == 8:
+                dd, mm, yyyy = int(d_str[0:2]), int(d_str[3:5]), int(d_str[6:10])
+                hh, mi, ss = int(t_str[0:2]), int(t_str[3:5]), int(t_str[6:8])
+                if 1970 <= yyyy <= 2200 and 1 <= mm <= 12 and 1 <= dd <= 31:
+                    return datetime(yyyy, mm, dd, hh, mi, ss, tzinfo=timezone.utc).timestamp()
+    except Exception:  # noqa: BLE001 - 损坏/不可读文件静默回退到 mtime
+        pass
+    try:
+        return float(os.path.getmtime(path))
+    except OSError:
+        return None
+
+
+BLF_SORT_MODES: list[tuple[str, str]] = [
+    ("按录制时间升序（推荐）", "time_asc"),
+    ("按文件名自然排序 (A→Z)", "name_asc"),
+    ("按文件名降序 (Z→A)", "name_desc"),
+    ("按文件大小降序", "size_desc"),
+]
+
+
 # ------------------------------------------------------- 左侧：文件列表条目 --
 @dataclass
 class BlfFileEntry:
@@ -387,6 +431,7 @@ class BlfFileEntry:
     size: int
     status: str = STATUS_PENDING
     error: str | None = None
+    start_ts: float | None = None
     item: QTreeWidgetItem | None = field(default=None, repr=False)
 
     @property
@@ -1433,6 +1478,7 @@ class _PreviewBlfList(QListWidget):
     files_dropped = Signal(list)
     remove_paths_requested = Signal(list)
     clear_requested = Signal()
+    sort_requested = Signal(str)
     drop_hover_changed = Signal(bool)
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -1481,10 +1527,18 @@ class _PreviewBlfList(QListWidget):
                 if fpath and os.path.exists(os.path.dirname(fpath)):
                     act_open = menu.addAction(ui_icons.icon("folder-open", size=13), "打开文件所在目录")
             menu.addSeparator()
+        sort_menu = menu.addMenu(ui_icons.icon("sliders-h", size=13), "排序方式")
+        sort_actions: dict[QAction, str] = {}
+        for s_lbl, s_key in BLF_SORT_MODES:
+            sa = sort_menu.addAction(s_lbl)
+            sort_actions[sa] = s_key
+        menu.addSeparator()
         act_select_all = menu.addAction("全选全部 BLF (Ctrl+A)")
         act_clear = menu.addAction(ui_icons.icon("trash", size=13), "清空全部 BLF 文件")
         chosen = menu.exec(self.viewport().mapToGlobal(pos))
-        if act_rm is not None and chosen is act_rm:
+        if chosen in sort_actions:
+            self.sort_requested.emit(sort_actions[chosen])
+        elif act_rm is not None and chosen is act_rm:
             self.remove_paths_requested.emit([str(it.data(Qt.ItemDataRole.UserRole)) for it in sel])
         elif act_open is not None and chosen is act_open and sel:
             fpath = str(sel[0].data(Qt.ItemDataRole.UserRole) or "")
@@ -1562,6 +1616,8 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
         self.entries: list[BlfFileEntry] = []
         self.entry_by_path: dict[str, BlfFileEntry] = {}
+        self._blf_sort_mode: str = "time_asc"
+        self._blf_sort_actions: list[tuple[QAction, str]] = []
         self.dbc_by_channel: dict[int, str] = {}
         self.channel_summary: dict[str, dict] = {}
         #: 独立存储 BLF 扫描与 DBC 解析结果，支持二者真正并行执行并按任意先后顺序合并。
@@ -2014,6 +2070,26 @@ class MainWindow(QMainWindow):
         self.btn_blf_parse_toggle.setEnabled(False)
         bh_row.addWidget(self.btn_blf_parse_toggle, 0)
 
+        self._blf_sort_menu = QMenu(self)
+        for s_lbl, s_key in BLF_SORT_MODES:
+            act = self._blf_sort_menu.addAction(s_lbl)
+            act.setCheckable(True)
+            act.setChecked(s_key == self._blf_sort_mode)
+            act.triggered.connect(lambda _c=False, m=s_key: self.sort_blf_files(m, notify=True))
+            self._blf_sort_actions.append((act, s_key))
+
+        self.btn_blf_side_sort = QToolButton(blf_head)
+        self.btn_blf_side_sort.setObjectName("panelActionBtn")
+        self.btn_blf_side_sort.setIcon(ui_icons.icon("sliders-h", size=14))
+        self.btn_blf_side_sort.setIconSize(QSize(14, 14))
+        self.btn_blf_side_sort.setFixedSize(26, 26)
+        self.btn_blf_side_sort.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.btn_blf_side_sort.setMenu(self._blf_sort_menu)
+        self.btn_blf_side_sort.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_blf_side_sort.setToolTip("排序 BLF 文件（默认按录制时间升序，防止多文件全选拖入乱序）")
+        self.btn_blf_side_sort.setEnabled(False)
+        bh_row.addWidget(self.btn_blf_side_sort, 0)
+
         self.btn_blf_side_remove = QToolButton(blf_head)
         self.btn_blf_side_remove.setObjectName("panelActionBtn")
         self.btn_blf_side_remove.setIcon(ui_icons.icon("remove", size=15))
@@ -2265,6 +2341,14 @@ class MainWindow(QMainWindow):
         qh_row.addWidget(self.btn_queue_remove, 0)
 
         self._queue_menu = QMenu(self)
+        q_sort_sub = self._queue_menu.addMenu(ui_icons.icon("sliders-h", size=13), "排序方式")
+        for s_lbl, s_key in BLF_SORT_MODES:
+            act = q_sort_sub.addAction(s_lbl)
+            act.setCheckable(True)
+            act.setChecked(s_key == self._blf_sort_mode)
+            act.triggered.connect(lambda _c=False, m=s_key: self.sort_blf_files(m, notify=True))
+            self._blf_sort_actions.append((act, s_key))
+        self._queue_menu.addSeparator()
         self.btn_remove_selected = self._queue_menu.addAction(
             ui_icons.icon("remove", size=13), "移除选中文件")
         self.btn_clear_files = self._queue_menu.addAction(
@@ -3235,6 +3319,8 @@ class MainWindow(QMainWindow):
         self.btn_convert_params.setIcon(ui_icons.icon("sliders-h", size=14))
         self.btn_cancel_task.setIcon(ui_icons.icon("x", size=14, color=pal.error))
         self.btn_blf_accordion_add.setIcon(ui_icons.icon("folder-plus", size=14))
+        if hasattr(self, "btn_blf_side_sort"):
+            self.btn_blf_side_sort.setIcon(ui_icons.icon("sliders-h", size=14))
         if hasattr(self, "btn_blf_side_remove"):
             self.btn_blf_side_remove.setIcon(ui_icons.icon("remove", size=15))
         self.btn_blf_side_clear.setIcon(ui_icons.icon("trash", size=15))
@@ -3328,6 +3414,7 @@ class MainWindow(QMainWindow):
         self.blf_side_list.files_dropped.connect(self.add_blf_paths)
         self.blf_side_list.remove_paths_requested.connect(self._remove_files_by_paths)
         self.blf_side_list.clear_requested.connect(self.clear_files)
+        self.blf_side_list.sort_requested.connect(lambda m: self.sort_blf_files(m, notify=True))
         self.blf_side_list.itemSelectionChanged.connect(self._sync_blf_selection_buttons)
         self.blf_side_list.drop_hover_changed.connect(self._set_blf_drop_active)
 
@@ -3698,7 +3785,7 @@ class MainWindow(QMainWindow):
                     size = os.path.getsize(path)
                 except OSError:
                     size = 0
-                entry = BlfFileEntry(path=path, size=size)
+                entry = BlfFileEntry(path=path, size=size, start_ts=_read_log_start_epoch(path))
                 item = QTreeWidgetItem([entry.name, human_size(size), STATUS_PENDING])
                 item.setToolTip(0, path)
                 item.setForeground(2, _status_color(STATUS_PENDING))
@@ -3710,12 +3797,56 @@ class MainWindow(QMainWindow):
         finally:
             self.file_tree.setUpdatesEnabled(True)
         if added:
+            self.sort_blf_files(notify=False)
             self._remember_dir("last_blf_dir", expanded[0])
-            self._notify(f"已加入 {added} 个 BLF（共 {len(self.entries)} 个），点击顶部 ▶ 开始解析")
+            self._notify(f"已加入 {added} 个 BLF（共 {len(self.entries)} 个，已按时间排序），点击顶部 ▶ 开始解析")
             self._notify_preview_inputs_changed()
         self._sync_file_panel_meta()
         self._refresh_action_state()
         return added
+
+    def sort_blf_files(self, mode: str | None = None, *, notify: bool = False) -> None:
+        """按录制时间 / 自然文件名 / 文件大小排序 BLF 列表，避免全选拖入顺序错乱导致曲线时间回跳。"""
+        if mode is not None:
+            self._blf_sort_mode = str(mode)
+        cur = self._blf_sort_mode
+        for act, key in self._blf_sort_actions:
+            act.setChecked(key == cur)
+        if len(self.entries) >= 2:
+            if cur == "time_asc":
+                self.entries.sort(
+                    key=lambda e: (
+                        e.start_ts if (e.start_ts is not None and math.isfinite(e.start_ts)) else float("inf"),
+                        _natural_sort_key(e.name),
+                        e.path,
+                    )
+                )
+            elif cur == "name_asc":
+                self.entries.sort(key=lambda e: (_natural_sort_key(e.name), e.path))
+            elif cur == "name_desc":
+                self.entries.sort(key=lambda e: (_natural_sort_key(e.name), e.path), reverse=True)
+            elif cur == "size_desc":
+                self.entries.sort(key=lambda e: (-int(e.size), _natural_sort_key(e.name), e.path))
+
+            self.file_tree.setUpdatesEnabled(False)
+            try:
+                selected_paths = {
+                    e.path for e in self.entries if e.item is not None and e.item.isSelected()
+                }
+                while self.file_tree.topLevelItemCount() > 0:
+                    self.file_tree.takeTopLevelItem(0)
+                for e in self.entries:
+                    if e.item is not None:
+                        self.file_tree.addTopLevelItem(e.item)
+                        if e.path in selected_paths:
+                            e.item.setSelected(True)
+            finally:
+                self.file_tree.setUpdatesEnabled(True)
+            self._sync_blf_accordion()
+        if notify:
+            label = dict((v, lbl) for lbl, v in BLF_SORT_MODES).get(cur, cur)
+            self._notify(f"已重新排序 BLF 文件：{label}")
+            self._notify_preview_inputs_changed()
 
     def _remove_files_by_paths(self, paths: list[str]) -> None:
         """批量按路径移除 BLF 文件（允许在 BLF/DBC 解析中直接删除；仅导出/预览取数期间锁定）。"""
@@ -6189,6 +6320,8 @@ class MainWindow(QMainWindow):
         # BLF 解析中同样允许添加/删除/清空 BLF，以及添加/拖入/解析 DBC；仅导出与预览构建期间锁定。
         for widget in (self.btn_remove_selected, self.btn_clear_files):
             widget.setEnabled(bool(self.entries) and not locked)
+        if hasattr(self, "btn_blf_side_sort"):
+            self.btn_blf_side_sort.setEnabled(bool(self.entries) and not locked)
         if hasattr(self, "btn_blf_side_clear"):
             self.btn_blf_side_clear.setEnabled(bool(self.entries) and not locked)
         self.act_add_blf.setEnabled(not locked)

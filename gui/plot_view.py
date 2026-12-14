@@ -3510,13 +3510,10 @@ class PlotCanvas(QWidget):
                              int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
                              _fmt_num(value, decimals))
 
-    def _draw_unit_lane_pills(self, painter: QPainter, unit: str, keys: list[str], rect: QRectF) -> None:
-        """同单位子图左上角浮动标签：显示单位徽章 + 同组多条信号的正方形色块与简称。"""
-        if rect.width() < 64.0 or rect.height() < 26.0 or not keys:
-            return
-        pal = theme_tokens.current()
-        is_light = pal.mode == theme_tokens.LIGHT_MODE
-        fill = QColor(255, 255, 255, 232) if is_light else QColor(25, 29, 36, 224)
+    def _unit_lane_pill_layout(
+        self, unit: str, keys: list[str], rect: QRectF
+    ) -> tuple[QRectF, list[tuple[QRectF, str, str, str]], tuple[QRectF, str] | None]:
+        """计算同单位/共轴多信号子图左上角胶囊的精确布局（绘制与鼠标点击命中检测共用）。"""
         unit_font = _scaled_font(self.font(), -2.0, weight=QFont.Weight.DemiBold)
         name_font = _scaled_font(self.font(), -1.8, weight=QFont.Weight.Medium)
         unit_fm = QFontMetrics(unit_font)
@@ -3527,60 +3524,105 @@ class PlotCanvas(QWidget):
         pill_y = rect.top() + 6.0
         max_x = rect.right() - 10.0
 
+        unit_w = min(90.0, unit_fm.horizontalAdvance(unit) + 14.0)
+        u_rect = QRectF(cur_x, pill_y, unit_w, pill_h)
+        cur_x += unit_w + 6.0
+
+        items: list[tuple[QRectF, str, str, str]] = []
+        more_info: tuple[QRectF, str] | None = None
+        for idx, key in enumerate(keys):
+            remaining_w = max_x - cur_x
+            if remaining_w < 54.0:
+                rest = len(keys) - len(items)
+                if rest > 0 and remaining_w >= 32.0:
+                    more_txt = f"+{rest}"
+                    mw = name_fm.horizontalAdvance(more_txt) + 10.0
+                    more_info = (QRectF(cur_x, pill_y, min(remaining_w, mw), pill_h), more_txt)
+                break
+            meta = self._signal_meta.get(key, {})
+            style = self._styles.get(key) or SeriesStyle(series_color(idx))
+            name = str(meta.get("signal") or key)
+            max_item_w = min(remaining_w, 160.0)
+            elided = name_fm.elidedText(name, Qt.TextElideMode.ElideRight, int(max_item_w - 24))
+            item_w = min(max_item_w, name_fm.horizontalAdvance(elided) + 24.0)
+            pr = QRectF(cur_x, pill_y, item_w, pill_h)
+            items.append((pr, key, elided, style.color))
+            cur_x += item_w + 5.0
+        return u_rect, items, more_info
+
+    def _hit_unit_pill_key(self, position: QPointF) -> str | None:
+        """精确命中同单位 / 共轴组子图左上角的信号图例胶囊，避免被其它曲线的纵坐标距离抢占。"""
+        y = float(position.y())
+        groups: list[tuple[str, list[str], QRectF]] = []
+        if self._mode == "unit_lanes":
+            groups = self._unit_lane_rects()
+        elif self._mode == "lanes":
+            groups = [
+                (lbl, keys, rect)
+                for lbl, keys, rect, is_grp in self._lane_group_rects()
+                if is_grp and len(keys) >= 2
+            ]
+        for unit, keys, rect in groups:
+            if rect.width() < 64.0 or rect.height() < 26.0 or not keys:
+                continue
+            if not (rect.top() <= y <= rect.top() + 30.0):
+                continue
+            _u_rect, items, _more = self._unit_lane_pill_layout(unit, keys, rect)
+            for pr, key, _elided, _col in items:
+                if pr.adjusted(-2.0, -2.0, 2.0, 2.0).contains(position):
+                    return key
+        return None
+
+    def _draw_unit_lane_pills(self, painter: QPainter, unit: str, keys: list[str], rect: QRectF) -> None:
+        """同单位子图左上角浮动标签：显示单位徽章 + 同组多条信号的正方形色块与简称。"""
+        if rect.width() < 64.0 or rect.height() < 26.0 or not keys:
+            return
+        pal = theme_tokens.current()
+        is_light = pal.mode == theme_tokens.LIGHT_MODE
+        fill = QColor(255, 255, 255, 232) if is_light else QColor(25, 29, 36, 224)
+        sel_fill = QColor(pal.accent_soft_bg)
+        unit_font = _scaled_font(self.font(), -2.0, weight=QFont.Weight.DemiBold)
+        name_font = _scaled_font(self.font(), -1.8, weight=QFont.Weight.Medium)
+        unit_fm = QFontMetrics(unit_font)
+
+        u_rect, items, more_info = self._unit_lane_pill_layout(unit, keys, rect)
+
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         # 单位胶囊
-        unit_w = min(90.0, unit_fm.horizontalAdvance(unit) + 14.0)
-        u_rect = QRectF(cur_x, pill_y, unit_w, pill_h)
         painter.setPen(QPen(QColor(pal.accent_soft_border), 1.0))
         painter.setBrush(QColor(pal.accent_soft_bg))
         painter.drawRoundedRect(u_rect, 5.0, 5.0)
         painter.setFont(unit_font)
         painter.setPen(QColor(pal.accent_soft_text))
         painter.drawText(u_rect, int(Qt.AlignmentFlag.AlignCenter),
-                         unit_fm.elidedText(unit, Qt.TextElideMode.ElideRight, int(unit_w - 8)))
-        cur_x += unit_w + 6.0
+                         unit_fm.elidedText(unit, Qt.TextElideMode.ElideRight, int(u_rect.width() - 8)))
 
         # 信号胶囊列表
-        shown = 0
-        for idx, key in enumerate(keys):
-            remaining_w = max_x - cur_x
-            if remaining_w < 54.0:
-                rest = len(keys) - shown
-                if rest > 0 and remaining_w >= 32.0:
-                    more_txt = f"+{rest}"
-                    mw = name_fm.horizontalAdvance(more_txt) + 10.0
-                    mr = QRectF(cur_x, pill_y, min(remaining_w, mw), pill_h)
-                    painter.setPen(QPen(QColor(pal.border), 1.0))
-                    painter.setBrush(fill)
-                    painter.drawRoundedRect(mr, 5.0, 5.0)
-                    painter.setFont(name_font)
-                    painter.setPen(QColor(pal.text_muted))
-                    painter.drawText(mr, int(Qt.AlignmentFlag.AlignCenter), more_txt)
-                break
-            meta = self._signal_meta.get(key, {})
-            style = self._styles.get(key) or SeriesStyle(series_color(idx))
-            name = str(meta.get("signal") or key)
+        for pr, key, elided, col_hex in items:
             is_sel = (self._selected_key == key)
-            max_item_w = min(remaining_w, 160.0)
-            elided = name_fm.elidedText(name, Qt.TextElideMode.ElideRight, int(max_item_w - 24))
-            item_w = min(max_item_w, name_fm.horizontalAdvance(elided) + 24.0)
-            pr = QRectF(cur_x, pill_y, item_w, pill_h)
-            painter.setPen(QPen(QColor(pal.accent if is_sel else pal.border), 1.0))
-            painter.setBrush(fill)
+            painter.setPen(QPen(QColor(pal.accent if is_sel else pal.border), 1.5 if is_sel else 1.0))
+            painter.setBrush(sel_fill if is_sel else fill)
             painter.drawRoundedRect(pr, 5.0, 5.0)
             # 正方形小色块
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(style.color))
-            painter.drawRoundedRect(QRectF(cur_x + 6.0, pill_y + 5.5, 9.0, 9.0), 2.0, 2.0)
+            painter.setBrush(QColor(col_hex))
+            painter.drawRoundedRect(QRectF(pr.left() + 6.0, pr.top() + 5.5, 9.0, 9.0), 2.0, 2.0)
             painter.setFont(name_font)
-            painter.setPen(QColor(pal.text_primary))
-            painter.drawText(QRectF(cur_x + 19.0, pill_y, item_w - 22.0, pill_h),
+            painter.setPen(QColor(pal.accent_soft_text if is_sel else pal.text_primary))
+            painter.drawText(QRectF(pr.left() + 19.0, pr.top(), pr.width() - 22.0, pr.height()),
                              int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                              elided)
-            cur_x += item_w + 5.0
-            shown += 1
+
+        if more_info is not None:
+            mr, more_txt = more_info
+            painter.setPen(QPen(QColor(pal.border), 1.0))
+            painter.setBrush(fill)
+            painter.drawRoundedRect(mr, 5.0, 5.0)
+            painter.setFont(name_font)
+            painter.setPen(QColor(pal.text_muted))
+            painter.drawText(mr, int(Qt.AlignmentFlag.AlignCenter), more_txt)
         painter.restore()
 
     def _draw_lane_pill(self, painter: QPainter, key: str, rect: QRectF, *,
@@ -4371,7 +4413,10 @@ class PlotCanvas(QWidget):
         self.zoom_at(factor, position.x(), fetch=True, coarse=True)
 
     def _hit_lane_key(self, position: QPointF) -> str | None:
-        """命中检测：车道/同单位模式下根据坐标返回点击到的信号 key（兼容共轴组多曲线）。"""
+        """命中检测：优先精确命中信号图例胶囊，再按曲线纵坐标距离匹配。"""
+        pill_key = self._hit_unit_pill_key(position)
+        if pill_key is not None:
+            return pill_key
         y = position.y()
         if self._mode == "lanes":
             rect_t = self._time_rect()
@@ -4535,12 +4580,15 @@ class PlotCanvas(QWidget):
                 self._schedule_refine(140)
             return
         hit_cursor = self._hit_test_cursor(position)
+        hit_pill = self._hit_unit_pill_key(position) if hit_cursor is None else None
         if hit_cursor != self._hovered_cursor:
             self._hovered_cursor = hit_cursor
-            self.setCursor(
-                Qt.CursorShape.SplitHCursor if hit_cursor is not None
-                else Qt.CursorShape.ArrowCursor
-            )
+        if hit_cursor is not None:
+            self.setCursor(Qt.CursorShape.SplitHCursor)
+        elif hit_pill is not None:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
         rect = self._time_rect()
         fraction = (position.x() - rect.left()) / max(1.0, rect.width())
         if -0.05 <= fraction <= 1.05:
@@ -10967,6 +11015,9 @@ class PreviewWorkspace(QWidget):
     def _on_canvas_series_clicked(self, key: str) -> None:
         self.style_drawer.select_series(key)
         self.curve_popover.style_panel.select_series(key)
+        if hasattr(self, "selected_panel") and key in self.selected_panel._items_by_key:  # noqa: SLF001
+            li = self.selected_panel._items_by_key[key]  # noqa: SLF001
+            self.selected_panel.list.setCurrentItem(li)
 
     def _on_canvas_context_menu(self, global_pos: QPoint) -> None:
         """画布右键单击快捷菜单（右键拖拽 >=4px 仍执行框选放大，互不冲突）。"""

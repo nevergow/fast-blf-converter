@@ -294,6 +294,17 @@ build_windows_portable.bat
 ## 变更历史
 
 <details open>
+<summary><b>v0.10.2</b> —— BLF 按录制时间自动/手动排序、修复同单位首个图例胶囊选中、全核 `series_for_plot` 与写盘聚合优化</summary>
+
+> 完整发布说明见 [`docs/releases/v0.10.2.md`](docs/releases/v0.10.2.md)。
+
+- **BLF 文件自动与手动排序**：拖入多文件时 O(1) 读取文件头录制时间自动升序排列（并在 BLF 栏提供按录制时间 / 自然文件名 A→Z / Z→A / 文件大小排序菜单）；Rust 建缓存阶段同步强制按时间序读取，彻底解决多文件乱序拖入导致流式预览时间折返与多余全盘排序的问题。
+- **修复同单位多信号子图首个图例胶囊无法选中**：`_hit_lane_key` 优先按精确胶囊矩形命中（覆盖 `unit_lanes` 与 `lanes` 共轴组），不再被同组高位曲线抢占焦点，悬停显示手型光标并联动高亮右侧图例。
+- **全核解析与写盘补强**：将 `series_for_plot` 迁移至多核 `stream_blf_parallel`，Windows 放宽段写句柄上限至 512 并新增 16 MiB 写盘聚合；放宽大对象容器边界扫描至 16 MiB，并在 `gui.log` 记录 `[perf] fast_blf` 吞吐与压缩比诊断日志。
+
+</details>
+
+<details>
 <summary><b>v0.10.1</b> —— BLF 多核读取提速 3–8×、按信号异常值剔除（手动调阈值）、预览进度条与 AB 游尺时间差优化</summary>
 
 > 完整发布说明见 [`docs/releases/v0.10.1.md`](docs/releases/v0.10.1.md)。

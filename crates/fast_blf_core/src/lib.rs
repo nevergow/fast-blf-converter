@@ -83,6 +83,13 @@ pub(crate) fn append_log_line(path: &Path, message: &str) {
     }
 }
 
+/// 向已配置的 `gui.log` 写入一条性能诊断记录（未配置路径时零开销静默跳过）。
+pub(crate) fn log_perf_line(message: &str) {
+    if let Some(path) = current_panic_log_path() {
+        append_log_line(Path::new(&path), message);
+    }
+}
+
 /// 记录 `log_path`（每次调用刷新最新路径）并安装全局 panic hook（只安装一次）。
 fn configure_export_log(log_path: Option<&str>) {
     if let Some(path) = log_path {
@@ -1696,6 +1703,8 @@ pub fn open_plot_session(
     let cache_budget_mb: u64 =
         config_optional(config, "cache_budget_mb", frame_cache::DEFAULT_CACHE_BUDGET_MB)?;
     let preview_keys: Vec<String> = config_optional(config, "preview_keys", Vec::new())?;
+    let log_path: Option<String> = config_optional(config, "log_path", None)?;
+    configure_export_log(log_path.as_deref());
 
     let mut dbc_map: BTreeMap<u32, PathBuf> = BTreeMap::new();
     for (channel, path) in dbc_raw {
