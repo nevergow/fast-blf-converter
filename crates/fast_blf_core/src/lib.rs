@@ -18,6 +18,7 @@ use pyo3::types::{PyDict, PyList};
 use rayon::prelude::*;
 
 mod bit_slice;
+pub mod computed;
 mod dbc_norm;
 mod decoder;
 mod error;

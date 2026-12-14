@@ -49,6 +49,11 @@ a = Analysis(
         "PySide6.QtCore",
         "PySide6.QtGui",
         "PySide6.QtWidgets",
+        "palettes",
+        "signal_history",
+        "updater",
+        "view_tabs",
+        "computed_expr",
     ],
     hookspath=[],
     hooksconfig={},
@@ -84,7 +89,7 @@ def _read_workspace_version(root: Path) -> str:
         m = _re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo.read_text(encoding="utf-8"))
         if m:
             return m.group(1)
-    return "0.10.2"
+    return "0.11.0"
 
 _APP_VERSION = _read_workspace_version(ROOT)
 _ICON_ICO = ROOT / "packaging" / "icon.ico"

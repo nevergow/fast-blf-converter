@@ -1619,6 +1619,12 @@ QFrame#plotLocalBar {
     border-bottom: 1px solid #303744;
 }
 
+QFrame#xyControlBar {
+    background-color: #1A1E24;
+    border: none;
+    border-bottom: 1px solid #303744;
+}
+
 QFrame#plotBarDivider {
     background-color: #303744;
     border: none;
@@ -2529,4 +2535,65 @@ QLabel#settingsErrorLabel {
     background: transparent;
     color: #EC6B6E;
     font-size: 12px;
+}
+
+QLabel#aboutVersionLabel {
+    background: transparent;
+    color: #E8ECEF;
+    font-size: 13px;
+    font-weight: 700;
+}
+
+QFrame#frequentSignalsBar {
+    background-color: #1A1E24;
+    border-bottom: 1px solid #2C333F;
+}
+
+QLabel#frequentSignalsTitle {
+    background: transparent;
+    color: #8A95A5;
+    font-size: 10.5px;
+    font-weight: 600;
+}
+
+QToolButton#frequentHideBtn {
+    background: transparent;
+    color: #7A8699;
+    border: none;
+    font-size: 10.5px;
+    padding: 0px 4px;
+}
+
+QToolButton#frequentHideBtn:hover {
+    color: #C7D1DE;
+}
+
+QToolButton#frequentChip {
+    background-color: #222934;
+    color: #A8C8EA;
+    border: 1px solid #324359;
+    border-radius: 10px;
+    padding: 1px 8px;
+    font-size: 11px;
+}
+
+QToolButton#frequentChip:hover {
+    background-color: #2B394D;
+    color: #E6F0FA;
+    border-color: #4E89C5;
+}
+
+QToolButton#updateBadgePill {
+    background-color: #25382B;
+    color: #7AD696;
+    border: 1px solid #356343;
+    border-radius: 12px;
+    padding: 0px 9px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+QToolButton#updateBadgePill:hover {
+    background-color: #2D4A35;
+    border-color: #4EA366;
 }

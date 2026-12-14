@@ -42,6 +42,8 @@ FILL_POLICIES = ("none", "hold", "linear")
 
 #: 缓存设置（Step 19 C1）：``<config_dir>/settings.json``。与预设分离，不参与预设扫描。
 SETTINGS_FILENAME = "settings.json"
+#: 上次工作区快照（启动自动恢复）：使用 ``.v1`` 扩展名，不污染 ``*.json`` 预设扫描。
+LAST_WORKSPACE_FILENAME = "last_workspace.v1"
 # 缓存默认预算（2048 MiB = 2 GiB，兼容 4GB+ 多 BLF 选定信号预览，仍支持 32..8192 MiB 调节）
 DEFAULT_CACHE_BUDGET_MB = 2048
 CACHE_BUDGET_MIN_MB = 32
@@ -479,3 +481,37 @@ def save_settings(settings: dict | None) -> Path:
             pass
         raise PresetError(f"写入缓存设置失败（{directory}）：{exc}") from exc
     return path
+
+
+def last_workspace_path() -> Path:
+    """上次工作区快照路径：``<config_dir>/last_workspace.v1``。"""
+    return config_dir() / LAST_WORKSPACE_FILENAME
+
+
+def read_last_workspace() -> dict:
+    """读取上次工作区快照；缺失或损坏时静默返回空 dict。"""
+    path = last_workspace_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def save_last_workspace(payload: dict | None) -> Path | None:
+    """原子写入上次工作区快照；失败静默返回 None。"""
+    if not isinstance(payload, dict):
+        return None
+    path = last_workspace_path()
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+        return path
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return None

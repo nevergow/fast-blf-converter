@@ -48,15 +48,21 @@ from PySide6.QtWidgets import (
     QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMenu, QProgressBar, QPushButton, QScrollArea,
     QSizePolicy, QSlider, QSplitter, QStackedWidget, QStyle, QStyledItemDelegate,
-    QStyleOptionViewItem, QToolButton, QVBoxLayout, QWidget,
+    QStyleOptionViewItem, QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
 try:
+    import computed_expr  # type: ignore
     import icons as ui_icons  # type: ignore
+    import palettes as color_palettes  # type: ignore
     import theme_tokens  # type: ignore
+    import view_tabs  # type: ignore
 except ImportError:
+    from gui import computed_expr  # type: ignore
     from gui import icons as ui_icons  # type: ignore
+    from gui import palettes as color_palettes  # type: ignore
     from gui import theme_tokens  # type: ignore
+    from gui import view_tabs  # type: ignore
 
 try:
     import ui_kit  # type: ignore
@@ -146,10 +152,19 @@ def _remap_theme_color(color: str) -> str:
     return color
 
 
-def series_color(index: int) -> str:
-    """按当前主题（Dark/Light）取高对比曲线色。"""
-    palette = theme_tokens.current().series_palette
-    return palette[int(index) % len(palette)]
+def series_color_and_pen(index: int, palette_id: str | None = None) -> tuple[str, str]:
+    """按指定色板与当前主题（Dark/Light）取高对比曲线色与线型组合。"""
+    return color_palettes.color_and_pen_for_index(
+        palette_id or color_palettes.DEFAULT_PALETTE_ID,
+        int(index),
+        theme_tokens.get_mode(),
+    )
+
+
+def series_color(index: int, palette_id: str | None = None) -> str:
+    """按指定色板与当前主题（Dark/Light）取高对比曲线色。"""
+    col, _pen = series_color_and_pen(index, palette_id=palette_id)
+    return col
 
 
 def _fmt_num(value, digits: int = 4) -> str:
@@ -169,22 +184,25 @@ def _fmt_num(value, digits: int = 4) -> str:
     return text or "0"
 
 
-def _fmt_readout(value, lo, hi) -> str:
-    """读数条数值：按当前 Y 量程给 3~6 位有效数字。"""
+def _fmt_readout(value, lo, hi, *, decimals: int | None = None) -> str:
+    """读数条数值：指定小数位时固定输出，否则按当前 Y 量程给 3~6 位有效数字。"""
     try:
         number = float(value)
     except (TypeError, ValueError):
         return "—"
     if not math.isfinite(number):
         return "—"
+    if decimals is not None:
+        d = max(0, min(6, int(decimals)))
+        return f"{number:.{d}f}"
     try:
         span = float(hi) - float(lo)
     except (TypeError, ValueError):
         span = 0.0
     if not (math.isfinite(span) and span > 0):
         return _fmt_num(number, 4)
-    decimals = 3 - int(math.floor(math.log10(span)))
-    return _fmt_num(number, max(0, min(6, decimals)))
+    auto_dec = 3 - int(math.floor(math.log10(span)))
+    return _fmt_num(number, max(0, min(6, auto_dec)))
 
 
 def _nice_step(span: float, count: int) -> float:
@@ -493,6 +511,8 @@ class SeriesStyle:
     line_style: str = "line"
     line_width: float = 1.5
     show_mean: bool | None = None
+    pen_style: str = "solid"
+    custom_color: bool = False
 
 
 REF_PEN_STYLES: list[tuple[str, str]] = [
@@ -1011,6 +1031,7 @@ class PlotCanvas(QWidget):
         self._full: list[float] = [0.0, 1.0]
         self._view: list[float] = [0.0, 1.0]
         self._mode = "lanes"
+        self._palette_id: str = color_palettes.DEFAULT_PALETTE_ID
         self._show_mean = True
         self._empty_message = "无可见信号 · 请在右侧面板勾选要查看的信号"
 
@@ -1033,6 +1054,9 @@ class PlotCanvas(QWidget):
         self._ref_lines: list[ReferenceLine] = []
         self._ref_lines_version: int = 0
         self._axis_groups: dict[str, list[str]] = {}
+        # v0.11：按信号自定义显示单位与小数位数（仅显示覆盖，不做数值换算）
+        self._unit_overrides: dict[str, str] = {}
+        self._decimals_overrides: dict[str, int] = {}
         self._last_context_pos: QPointF | None = None
         self._lane_group_rects_cache: tuple[int, list[tuple[str, list[str], QRectF, bool]]] | None = None
         # E：读数条最后一次光标时间（鼠标离开后保留）。
@@ -1253,9 +1277,13 @@ class PlotCanvas(QWidget):
             self._keys = info_order
         self._stats = {str(item.get("key")): dict(item)
                        for item in (stats or []) if item.get("key")}
+        if isinstance(settings, dict) and settings.get("palette_id"):
+            self._palette_id = color_palettes.get_palette(str(settings.get("palette_id"))).id
         self._styles = dict(styles or {})
         for index, key in enumerate(self._keys):
-            self._styles.setdefault(key, SeriesStyle(series_color(index)))
+            if key not in self._styles:
+                col, pen = series_color_and_pen(index, self._palette_id)
+                self._styles[key] = SeriesStyle(col, pen_style=pen)
         self._visible = {key: False for key in self._keys}
         self._active_keys = set(first)
         self._apply_format_meta(format_meta)
@@ -1324,9 +1352,12 @@ class PlotCanvas(QWidget):
                 "mean": item.get("mean_all"), "first": item.get("first"),
                 "last": item.get("last"),
             }
+        if isinstance(settings, dict) and settings.get("palette_id"):
+            self._palette_id = color_palettes.get_palette(str(settings.get("palette_id"))).id
         self._styles = {}
         for index, key in enumerate(self._keys):
-            self._styles[key] = SeriesStyle(series_color(index))
+            col, pen = series_color_and_pen(index, self._palette_id)
+            self._styles[key] = SeriesStyle(col, pen_style=pen)
         self._visible = {key: False for key in self._keys}
         self._active_keys = set(self._keys)
         self._t_min_str = self._static_data.get("t_min_str")
@@ -1409,7 +1440,8 @@ class PlotCanvas(QWidget):
                 "mean": item.get("mean_all"),
             }
             if key not in old_styles:
-                old_styles[key] = SeriesStyle(series_color(index))
+                col, pen = series_color_and_pen(index, self._palette_id)
+                old_styles[key] = SeriesStyle(col, pen_style=pen)
 
         self._keys = new_keys
         self._signal_meta = new_meta
@@ -1519,6 +1551,9 @@ class PlotCanvas(QWidget):
     def _apply_settings_to_style(self, settings: dict) -> None:
         if not isinstance(settings, dict):
             return
+        pal_id = settings.get("palette_id")
+        if isinstance(pal_id, str) and pal_id.strip():
+            self._palette_id = color_palettes.get_palette(pal_id).id
         mode = settings.get("mode")
         if isinstance(mode, str) and mode in {value for _label, value in DISPLAY_MODES}:
             self._mode = mode
@@ -1534,11 +1569,16 @@ class PlotCanvas(QWidget):
                     continue
                 color = value.get("color")
                 line = value.get("line") or value.get("line_style")
+                pen = value.get("pen") or value.get("pen_style")
                 lw = value.get("line_width")
+                is_custom = bool(value.get("custom", False))
                 if isinstance(color, str) and QColor(color).isValid():
-                    self._styles[key].color = _remap_theme_color(color)
+                    self._styles[key].custom_color = is_custom
+                    self._styles[key].color = color if is_custom else _remap_theme_color(color)
                 if isinstance(line, str) and line in LINE_STYLE_LABELS:
                     self._styles[key].line_style = line
+                if isinstance(pen, str) and pen in color_palettes.PEN_STYLE_LABELS:
+                    self._styles[key].pen_style = pen
                 if isinstance(lw, (int, float)) and not isinstance(lw, bool) and math.isfinite(float(lw)):
                     self._styles[key].line_width = max(0.5, min(6.0, float(lw)))
         line_widths = settings.get("line_widths")
@@ -2228,14 +2268,68 @@ class PlotCanvas(QWidget):
             if not flag:
                 self._selected_key = None
 
-    def set_series_color(self, key: str, color: str) -> None:
+    def palette_id(self) -> str:
+        return self._palette_id
+
+    def set_palette(self, palette_id: str, *, recolor_all: bool = False) -> str:
+        """切换当前色板；``recolor_all=True`` 时按新色板与线型组合重绘所有曲线。"""
+        spec = color_palettes.get_palette(palette_id)
+        self._palette_id = spec.id
+        if recolor_all and self._keys:
+            mode = theme_tokens.get_mode()
+            for idx, key in enumerate(self._keys):
+                col, pen = color_palettes.color_and_pen_for_index(self._palette_id, idx, mode)
+                st = self._styles.get(key)
+                if st is None:
+                    self._styles[key] = SeriesStyle(col, pen_style=pen, custom_color=False)
+                else:
+                    st.color = col
+                    st.pen_style = pen
+                    st.custom_color = False
+            self._geometry.clear()
+            self._backing_pixmap = None
+            self._layout_version += 1
+            self._publish_readout()
+            self.update()
+        return self._palette_id
+
+    def remap_palette_for_theme(self) -> None:
+        """深浅主题切换时，自动适配非用户自定义颜色；用户手动指定的自定义颜色保持不变。"""
+        mode = theme_tokens.get_mode()
+        changed = False
+        for idx, key in enumerate(self._keys):
+            st = self._styles.get(key)
+            if st is None or st.custom_color:
+                continue
+            # 若属于默认色板或非自定义槽位，按当前色板与主题重新校准亮度
+            if self._palette_id == color_palettes.DEFAULT_PALETTE_ID:
+                new_col = _remap_theme_color(st.color)
+            else:
+                new_col, _pen = color_palettes.color_and_pen_for_index(self._palette_id, idx, mode)
+            if new_col != st.color:
+                st.color = new_col
+                changed = True
+        if changed:
+            self._geometry.clear()
+            self._backing_pixmap = None
+            self._layout_version += 1
+
+    def set_series_color(self, key: str, color: str, *, custom: bool = True) -> None:
         if key in self._styles and QColor(color).isValid():
             self._styles[key].color = color
+            self._styles[key].custom_color = bool(custom)
             self._geometry.pop(key, None)
             self._backing_pixmap = None
             self._layout_version += 1
             self._publish_readout()
             self.update()
+
+    def set_series_pen_style(self, key: str, pen_style: str) -> None:
+        if key in self._styles and pen_style in color_palettes.PEN_STYLE_LABELS:
+            if self._styles[key].pen_style != pen_style:
+                self._styles[key].pen_style = pen_style
+                self._backing_pixmap = None
+                self.update()
 
     def set_series_line_style(self, key: str, line_style: str) -> None:
         if key in self._styles and line_style in LINE_STYLE_LABELS:
@@ -2649,10 +2743,82 @@ class PlotCanvas(QWidget):
         return {key for key, index in mapping.items()
                 if index < len(axes) and axes[index].get("normalized")}
 
+    def effective_unit(self, key: str) -> str:
+        """返回信号的有效显示单位（优先使用用户自定义单位覆盖，否则回落 DBC 单位）。"""
+        if key in self._unit_overrides:
+            return self._unit_overrides[key]
+        return str((self._signal_meta.get(key) or {}).get("unit") or "").strip()
+
+    def original_unit(self, key: str) -> str:
+        """返回信号在 DBC 中的原始单位。"""
+        return str((self._signal_meta.get(key) or {}).get("unit") or "").strip()
+
+    def effective_decimals(self, key: str) -> int | None:
+        """返回信号的小数位数覆盖（None 表示自适应）。"""
+        val = self._decimals_overrides.get(key)
+        return int(val) if isinstance(val, int) and 0 <= val <= 6 else None
+
+    def unit_overrides(self) -> dict[str, str]:
+        return dict(self._unit_overrides)
+
+    def decimals_overrides(self) -> dict[str, int]:
+        return dict(self._decimals_overrides)
+
+    def set_unit_overrides(self, overrides: dict[str, str] | None) -> None:
+        self._unit_overrides = {
+            str(k): str(v).strip()
+            for k, v in (overrides or {}).items()
+            if isinstance(k, str) and k and v is not None
+        }
+        self._invalidate_layout()
+        self._update_min_height()
+        self._publish_readout()
+        self.update()
+
+    def set_decimals_overrides(self, overrides: dict[str, int] | None) -> None:
+        cleaned: dict[str, int] = {}
+        for k, v in (overrides or {}).items():
+            if isinstance(k, str) and k and isinstance(v, (int, float)) and not isinstance(v, bool):
+                iv = int(v)
+                if 0 <= iv <= 6:
+                    cleaned[k] = iv
+        self._decimals_overrides = cleaned
+        self._publish_readout()
+        self.update()
+
+    def set_signal_display_override(
+        self,
+        key: str,
+        *,
+        unit_override: object = ...,
+        decimals_override: object = ...,
+    ) -> None:
+        """按信号覆盖显示单位与小数位数（传 ``None`` 恢复 DBC 原始/自动，传 ``...`` 不改动）。"""
+        if not key:
+            return
+        if unit_override is not ...:
+            if unit_override is None:
+                self._unit_overrides.pop(key, None)
+            else:
+                self._unit_overrides[key] = str(unit_override).strip()
+        if decimals_override is not ...:
+            if decimals_override is None:
+                self._decimals_overrides.pop(key, None)
+            else:
+                try:
+                    iv = max(0, min(6, int(decimals_override)))
+                    self._decimals_overrides[key] = iv
+                except (TypeError, ValueError):
+                    self._decimals_overrides.pop(key, None)
+        self._invalidate_layout()
+        self._update_min_height()
+        self._publish_readout()
+        self.update()
+
     def mixed_units(self) -> bool:
         units = set()
         for key in self.visible_keys():
-            unit = (self._signal_meta.get(key, {}).get("unit") or "").strip()
+            unit = self.effective_unit(key)
             if unit:
                 units.add(unit)
         return len(units) > 1
@@ -2662,7 +2828,7 @@ class PlotCanvas(QWidget):
         return self._mode in ("lanes", "unit_lanes")
 
     def _unit_groups(self) -> list[tuple[str, list[str]]]:
-        """同单位合并分组（融合 Common Axis 方案 A：已手动编组信号优先按组共轴，其余按单位归并）。"""
+        """同单位合并分组（融合 Common Axis 方案 A：已手动编组信号优先按组共轴，其余按有效单位归并）。"""
         groups: dict[str, list[str]] = {}
         order: list[str] = []
         for key in self.visible_keys():
@@ -2670,7 +2836,7 @@ class PlotCanvas(QWidget):
             if gname:
                 bucket = f"共轴·{gname}"
             else:
-                bucket = (self._signal_meta.get(key, {}).get("unit") or "").strip() or "无量纲"
+                bucket = self.effective_unit(key) or "无量纲"
             if bucket not in groups:
                 groups[bucket] = []
                 order.append(bucket)
@@ -2865,7 +3031,7 @@ class PlotCanvas(QWidget):
         order: list[str] = []
         for key in self.visible_keys():
             gname = self.group_for_key(key)
-            unit = f"共轴·{gname}" if gname else ((self._signal_meta.get(key, {}).get("unit") or "").strip() or "无量纲")
+            unit = f"共轴·{gname}" if gname else (self.effective_unit(key) or "无量纲")
             if unit not in groups:
                 groups[unit] = []
                 order.append(unit)
@@ -3260,7 +3426,7 @@ class PlotCanvas(QWidget):
             lo, hi = self._y_range(self.visible_keys()[0]) if self.visible_keys() else (0.0, 1.0)
             fallback_color = pal.series_palette[0]
             axes = [{"unit": "混合量纲" if self.mixed_units() else
-                     ((self._signal_meta.get(self.visible_keys()[0], {}).get("unit") or "数值")
+                     ((self.effective_unit(self.visible_keys()[0]) or "数值")
                       if self.visible_keys() else "数值"),
                      "vmin": lo, "vmax": hi, "normalized": False,
                      "color": self._styles.get(self.visible_keys()[0],
@@ -3425,7 +3591,7 @@ class PlotCanvas(QWidget):
             painter.setPen(pen)
             painter.drawLine(QPointF(rect.left(), y_px), QPointF(rect.right(), y_px))
 
-            unit = str((self._signal_meta.get(ref_key) or {}).get("unit") or "").strip()
+            unit = self.effective_unit(ref_key) if ref_key else ""
             val_str = f"{_fmt_num(line.value, 6)}{(' ' + unit) if unit else ''}"
             text = f"{line.label} · {val_str}" if line.label else val_str
             tw = tag_fm.horizontalAdvance(text) + 12.0
@@ -3634,7 +3800,7 @@ class PlotCanvas(QWidget):
         meta = self._signal_meta.get(key, {})
         style = self._styles.get(key) or SeriesStyle(series_color(0))
         name = str(meta.get("signal") or key)
-        unit = (meta.get("unit") or "").strip()
+        unit = self.effective_unit(key)
         flt = self._outlier_filters.get(key)
         flt_tag = ""
         if flt:
@@ -3908,6 +4074,7 @@ class PlotCanvas(QWidget):
         base_width = max(0.5, float(getattr(style, "line_width", 1.5) or 1.5))
         pen = QPen(color)
         pen.setWidthF(base_width + 0.7 if emphasized else base_width)
+        pen.setStyle(_qt_pen_style(getattr(style, "pen_style", "solid")))
         pen.setCosmetic(True)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -4248,7 +4415,7 @@ class PlotCanvas(QWidget):
                 vb = self._sample_at_time(cache, self._cursor_b, line_style=ls)
                 if va is not None and vb is not None:
                     lo, hi = self._y_range(key)
-                    parts.append(f"Δ{label} = {_fmt_readout(vb - va, lo, hi)}")
+                    parts.append(f"Δ{label} = {_fmt_readout(vb - va, lo, hi, decimals=self.effective_decimals(key))}")
             return "   ".join(parts)
         ref_t = self._cursor_c if (self._single_cursor_enabled and self._cursor_c is not None) else self._readout_t
         if ref_t is None or not self._keys:
@@ -4273,7 +4440,7 @@ class PlotCanvas(QWidget):
             if value is None:
                 continue
             lo, hi = self._y_range(key)
-            parts.append(f"{label} = {_fmt_readout(value, lo, hi)}")
+            parts.append(f"{label} = {_fmt_readout(value, lo, hi, decimals=self.effective_decimals(key))}")
             shown += 1
             if shown >= 10:
                 remaining = len(groups) - shown
@@ -4319,7 +4486,8 @@ class PlotCanvas(QWidget):
             rows.append({
                 "key": key,
                 "name": str(meta.get("signal") or key),
-                "unit": (meta.get("unit") or "").strip(),
+                "unit": self.effective_unit(key),
+                "decimals": self.effective_decimals(key),
                 "color": style.color,
                 "hover_val": hover_val,
                 "val_c": val_c,
@@ -5207,6 +5375,7 @@ class PreviewWindow(QWidget):
     budget_retry_requested = Signal(int)
     reduce_selection_requested = Signal()
     no_cache_requested = Signal()
+    ref_line_deleted = Signal(object)
 
     def __init__(self, session=None, *, info: dict | None = None,
                  stats: list[dict] | None = None, config: dict | None = None,
@@ -5599,9 +5768,13 @@ class PreviewWindow(QWidget):
                     )
                     row: list = [t_out]
                     for _k, c in caches:
-                        row.append(c.mins[idx] if idx < len(c.mins) else "")
-                        row.append(c.maxs[idx] if idx < len(c.maxs) else "")
-                        row.append(c.means[idx] if idx < len(c.means) else "")
+                        dec_k = self.canvas.effective_decimals(_k)
+                        for arr in (c.mins, c.maxs, c.means):
+                            v = arr[idx] if idx < len(arr) else ""
+                            if dec_k is not None and isinstance(v, (int, float)) and _finite(v):
+                                row.append(f"{float(v):.{dec_k}f}")
+                            else:
+                                row.append(v)
                     writer.writerow(row)
             self.readout.setText(f"已导出当前窗口 CSV：{target}（{len(base_times)} 行）")
         except OSError as exc:
@@ -6746,22 +6919,31 @@ class _CursorReadoutRow(QFrame):
         self._unit.setText(unit)
         self._unit.setVisible(bool(unit))
 
+        dec = row.get("decimals")
+        dec_i = int(dec) if isinstance(dec, int) and 0 <= dec <= 6 else None
+
+        def _fv(v, *, signed: bool = False) -> str:
+            if v is None or not _finite(v):
+                return "—"
+            if dec_i is not None:
+                return f"{float(v):+.{dec_i}f}" if signed else f"{float(v):.{dec_i}f}"
+            if signed:
+                s = "+" if float(v) > 0 else ""
+                return f"{s}{_fmt_num(v, 4)}"
+            return _fmt_num(v, 4)
+
         if show_hover:
             hv = row.get("hover_val")
-            self._val_a.setText(_fmt_num(hv, 4) if hv is not None else "—")
+            self._val_a.setText(_fv(hv))
             self._val_b.setText("—")
             self._val_d.setText("—")
         else:
             va = row.get("val_a")
             vb = row.get("val_b")
             vd = row.get("delta")
-            self._val_a.setText(_fmt_num(va, 4) if va is not None else "—")
-            self._val_b.setText(_fmt_num(vb, 4) if vb is not None else "—")
-            if vd is not None and _finite(vd):
-                sign = "+" if float(vd) > 0 else ""
-                self._val_d.setText(f"{sign}{_fmt_num(vd, 4)}")
-            else:
-                self._val_d.setText("—")
+            self._val_a.setText(_fv(va))
+            self._val_b.setText(_fv(vb))
+            self._val_d.setText(_fv(vd, signed=True))
 
     def enterEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         self.hovered.emit(self.key)
@@ -6998,7 +7180,9 @@ class ChartStyleDrawer(QWidget):
 
     color_changed = Signal(str, str)
     line_style_changed = Signal(str, str)
+    pen_style_changed = Signal(str, str)
     line_width_changed = Signal(str, float)
+    palette_changed = Signal(str, bool)
     mean_toggled = Signal(bool)
     y_range_changed = Signal(str, object, object)
     outlier_filter_changed = Signal(str, object)
@@ -7016,6 +7200,9 @@ class ChartStyleDrawer(QWidget):
         self._selected_key: str | None = None
         self._time_choices = list(time_choices or TIME_FORMAT_CHOICES)
         self._include_global = bool(include_global)
+        self._palette_id: str = color_palettes.DEFAULT_PALETTE_ID
+        self._pending_palette_id: str | None = None
+        self._recent_colors: list[str] = []
         self._guard = False
 
         outer = QVBoxLayout(self)
@@ -7038,6 +7225,64 @@ class ChartStyleDrawer(QWidget):
         lay.setContentsMargins(12, 10, 12, 14)
         lay.setSpacing(9)
 
+        # ---- Section 0: 配色方案（多风格学术/统计/多信号色板） ----
+        pal_hdr = QHBoxLayout()
+        pal_hdr.setContentsMargins(0, 0, 0, 0)
+        pal_hdr.setSpacing(6)
+        sec_pal = QLabel("配色方案", body)
+        sec_pal.setObjectName("drawerSectionTitle")
+        pal_hdr.addWidget(sec_pal, 0)
+        pal_hdr.addStretch(1)
+        self._btn_recolor_all = QToolButton(body)
+        self._btn_recolor_all.setObjectName("styleCustomColorBtn")
+        self._btn_recolor_all.setText("重绘全部")
+        self._btn_recolor_all.setFixedHeight(21)
+        self._btn_recolor_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_recolor_all.setToolTip("使用当前配色方案重新着色所有已有曲线（信号多时自动组合虚线/点划线）")
+        self._btn_recolor_all.clicked.connect(self._on_recolor_all_clicked)
+        pal_hdr.addWidget(self._btn_recolor_all, 0)
+        lay.addLayout(pal_hdr)
+
+        self.combo_palette = QComboBox(body)
+        self.combo_palette.setObjectName("styleTargetCombo")
+        self.combo_palette.setIconSize(QSize(56, 12))
+        self.combo_palette.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_palette.setMinimumContentsLength(8)
+        self.combo_palette.setMinimumWidth(0)
+        self.combo_palette.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._populate_palette_choices()
+        self.combo_palette.currentIndexChanged.connect(self._on_palette_combo_changed)
+        lay.addWidget(self.combo_palette)
+
+        # 切换配色后的轻量内联选择条：「重绘全部信号」 / 「仅用于新加入」
+        self._palette_apply_bar = QFrame(body)
+        self._palette_apply_bar.setObjectName("paletteApplyBar")
+        pa_lay = QHBoxLayout(self._palette_apply_bar)
+        pa_lay.setContentsMargins(6, 4, 6, 4)
+        pa_lay.setSpacing(4)
+        self._lbl_pal_apply = QLabel("应用到：", self._palette_apply_bar)
+        self._lbl_pal_apply.setObjectName("styleFieldLabel")
+        pa_lay.addWidget(self._lbl_pal_apply, 0)
+        self._btn_pal_apply_all = QToolButton(self._palette_apply_bar)
+        self._btn_pal_apply_all.setObjectName("styleCustomColorBtn")
+        self._btn_pal_apply_all.setText("全部信号")
+        self._btn_pal_apply_all.setFixedHeight(22)
+        self._btn_pal_apply_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_pal_apply_all.clicked.connect(lambda: self._commit_pending_palette(True))
+        pa_lay.addWidget(self._btn_pal_apply_all, 1)
+        self._btn_pal_apply_new = QToolButton(self._palette_apply_bar)
+        self._btn_pal_apply_new.setObjectName("styleCustomColorBtn")
+        self._btn_pal_apply_new.setText("仅新信号")
+        self._btn_pal_apply_new.setFixedHeight(22)
+        self._btn_pal_apply_new.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_pal_apply_new.clicked.connect(lambda: self._commit_pending_palette(False))
+        pa_lay.addWidget(self._btn_pal_apply_new, 1)
+        self._palette_apply_bar.setVisible(False)
+        lay.addWidget(self._palette_apply_bar)
+
+        lay.addWidget(self._make_divider(body))
+
         # ---- Section 1: 当前选中曲线 ----
         sec1 = QLabel("当前选中曲线", body)
         sec1.setObjectName("drawerSectionTitle")
@@ -7054,13 +7299,16 @@ class ChartStyleDrawer(QWidget):
         self.combo_target.currentIndexChanged.connect(self._on_target_index_changed)
         lay.addWidget(self.combo_target)
 
-        # 颜色色板（2×6 规整色板 + 右上角紧凑「自定义…」按钮，使用 QToolButton 彻底脱离 macOS QPushButton 边距裁切）
+        # 颜色色板（动态展示当前配色方案的全部颜色，支持 8~64 色滚动 + 最近使用 + 自定义取色）
         col_hdr = QHBoxLayout()
         col_hdr.setContentsMargins(0, 0, 0, 0)
         col_hdr.setSpacing(6)
         lbl_col = QLabel("曲线颜色", body)
         lbl_col.setObjectName("styleFieldLabel")
         col_hdr.addWidget(lbl_col, 0)
+        self._lbl_pal_count = QLabel("", body)
+        self._lbl_pal_count.setObjectName("styleOutlierHint")
+        col_hdr.addWidget(self._lbl_pal_count, 0)
         col_hdr.addStretch(1)
         self._btn_custom_color = QToolButton(body)
         self._btn_custom_color.setObjectName("styleCustomColorBtn")
@@ -7072,31 +7320,42 @@ class ChartStyleDrawer(QWidget):
         col_hdr.addWidget(self._btn_custom_color, 0)
         lay.addLayout(col_hdr)
 
-        swatch_wrap = QWidget(body)
-        swatch_wrap.setMinimumWidth(0)
-        swatch_wrap.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        swatch_grid = QGridLayout(swatch_wrap)
-        swatch_grid.setContentsMargins(2, 4, 2, 4)
-        swatch_grid.setHorizontalSpacing(7)
-        swatch_grid.setVerticalSpacing(7)
+        self._swatch_scroll = QScrollArea(body)
+        self._swatch_scroll.setObjectName("styleSwatchScroll")
+        self._swatch_scroll.setWidgetResizable(True)
+        self._swatch_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._swatch_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._swatch_scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._swatch_wrap = QWidget(self._swatch_scroll)
+        self._swatch_wrap.setMinimumWidth(0)
+        self._swatch_grid = QGridLayout(self._swatch_wrap)
+        self._swatch_grid.setContentsMargins(2, 4, 2, 4)
+        self._swatch_grid.setHorizontalSpacing(5)
+        self._swatch_grid.setVerticalSpacing(5)
+        self._swatch_scroll.setWidget(self._swatch_wrap)
         self._swatch_buttons: list[tuple[QToolButton, str]] = []
-        palette = theme_tokens.current().series_palette
-        for idx, hex_col in enumerate(palette):
-            btn = QToolButton(swatch_wrap)
-            btn.setObjectName("styleColorSwatch")
-            btn.setFixedSize(22, 22)
-            btn.setAutoRaise(False)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(lambda _checked=False, i=idx: self._on_swatch_clicked(i))
-            row_i, col_i = idx // 6, idx % 6
-            swatch_grid.addWidget(btn, row_i, col_i)
-            swatch_grid.setRowMinimumHeight(row_i, 24)
-            self._swatch_buttons.append((btn, hex_col))
-        swatch_grid.setColumnStretch(6, 1)
-        lay.addWidget(swatch_wrap)
+        lay.addWidget(self._swatch_scroll)
+
+        # 最近自定义颜色行（默认隐藏，选过自定义颜色后出现）
+        self._recent_wrap = QWidget(body)
+        rec_v = QVBoxLayout(self._recent_wrap)
+        rec_v.setContentsMargins(0, 0, 0, 0)
+        rec_v.setSpacing(3)
+        lbl_rec = QLabel("最近使用", self._recent_wrap)
+        lbl_rec.setObjectName("styleOutlierHint")
+        rec_v.addWidget(lbl_rec)
+        self._recent_row = QHBoxLayout()
+        self._recent_row.setContentsMargins(2, 0, 2, 0)
+        self._recent_row.setSpacing(5)
+        rec_v.addLayout(self._recent_row)
+        self._recent_buttons: list[tuple[QToolButton, str]] = []
+        self._recent_wrap.setVisible(False)
+        lay.addWidget(self._recent_wrap)
+
+        self._rebuild_swatches()
 
         # 线型分段按钮：折线 | 阶梯 | 散点
-        lbl_ls = QLabel("线型", body)
+        lbl_ls = QLabel("绘制方式", body)
         lbl_ls.setObjectName("styleFieldLabel")
         lay.addWidget(lbl_ls)
 
@@ -7117,6 +7376,30 @@ class ChartStyleDrawer(QWidget):
             seg_row.addWidget(b, 1)
             self._line_style_btns[value] = b
         lay.addWidget(seg_frame)
+
+        # 线条样式分段按钮：实线 | 虚线 | 点划线 | 点线
+        lbl_ps = QLabel("线条样式", body)
+        lbl_ps.setObjectName("styleFieldLabel")
+        lay.addWidget(lbl_ps)
+
+        pen_frame = QFrame(body)
+        pen_frame.setObjectName("styleSegGroup")
+        pen_row = QHBoxLayout(pen_frame)
+        pen_row.setContentsMargins(2, 2, 2, 2)
+        pen_row.setSpacing(2)
+        self._pen_style_btns: dict[str, QToolButton] = {}
+        for short_label, value in (("实线", "solid"), ("虚线", "dash"), ("点划线", "dashdot"), ("点线", "dot")):
+            b = QToolButton(pen_frame)
+            b.setObjectName("styleSegBtn")
+            b.setText(short_label)
+            b.setCheckable(True)
+            b.setChecked(value == "solid")
+            b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            b.setFixedHeight(25)
+            b.clicked.connect(lambda _c=False, v=value: self._on_pen_style_clicked(v))
+            pen_row.addWidget(b, 1)
+            self._pen_style_btns[value] = b
+        lay.addWidget(pen_frame)
 
         # 线宽滑条（1.0 - 3.5 px）
         lw_hdr = QHBoxLayout()
@@ -7406,6 +7689,142 @@ class ChartStyleDrawer(QWidget):
         line.setFixedHeight(1)
         return line
 
+    def _populate_palette_choices(self) -> None:
+        self._guard = True
+        try:
+            mode = theme_tokens.get_mode()
+            self.combo_palette.clear()
+            target_idx = 0
+            for idx, spec in enumerate(color_palettes.PALETTES):
+                label = f"[{spec.category}] {spec.name}"
+                icon = color_palettes.palette_strip_icon(spec.id, mode, width=56, height=12)
+                self.combo_palette.addItem(icon, label, spec.id)
+                self.combo_palette.setItemData(idx, spec.description or label, Qt.ItemDataRole.ToolTipRole)
+                if spec.id == self._palette_id:
+                    target_idx = idx
+            self.combo_palette.setCurrentIndex(target_idx)
+        finally:
+            self._guard = False
+
+    def set_palette_id(self, palette_id: str) -> None:
+        spec = color_palettes.get_palette(palette_id)
+        if spec.id == self._palette_id:
+            return
+        self._palette_id = spec.id
+        self._pending_palette_id = None
+        self._palette_apply_bar.setVisible(False)
+        self._guard = True
+        try:
+            for idx in range(self.combo_palette.count()):
+                if self.combo_palette.itemData(idx) == spec.id:
+                    self.combo_palette.setCurrentIndex(idx)
+                    break
+        finally:
+            self._guard = False
+        self._rebuild_swatches()
+        item = self._series_by_key.get(self._selected_key or "")
+        self._refresh_swatch_styles(str(item.get("color") or "") if item else "")
+
+    def _on_palette_combo_changed(self, index: int) -> None:
+        if self._guard:
+            return
+        pid = str(self.combo_palette.itemData(index) or "")
+        if not pid:
+            return
+        spec = color_palettes.get_palette(pid)
+        self._palette_id = spec.id
+        self._rebuild_swatches()
+        item = self._series_by_key.get(self._selected_key or "")
+        self._refresh_swatch_styles(str(item.get("color") or "") if item else "")
+        if self._series_items:
+            self._pending_palette_id = spec.id
+            self._lbl_pal_apply.setText(f"{spec.name}：")
+            self._palette_apply_bar.setVisible(True)
+        else:
+            self._pending_palette_id = None
+            self._palette_apply_bar.setVisible(False)
+            self.palette_changed.emit(spec.id, False)
+
+    def _commit_pending_palette(self, recolor_all: bool) -> None:
+        pid = self._pending_palette_id or self._palette_id
+        self._pending_palette_id = None
+        self._palette_apply_bar.setVisible(False)
+        self.palette_changed.emit(pid, bool(recolor_all))
+
+    def _on_recolor_all_clicked(self) -> None:
+        self._pending_palette_id = None
+        self._palette_apply_bar.setVisible(False)
+        self.palette_changed.emit(self._palette_id, True)
+
+    def _rebuild_swatches(self) -> None:
+        while self._swatch_grid.count() > 0:
+            it = self._swatch_grid.takeAt(0)
+            w = it.widget() if it is not None else None
+            if w is not None:
+                w.deleteLater()
+        self._swatch_buttons.clear()
+        colors = color_palettes.palette_colors(self._palette_id, theme_tokens.get_mode())
+        self._lbl_pal_count.setText(f"（{len(colors)} 色）")
+        cols = 8 if len(colors) > 12 else 6
+        sw = 20 if cols == 8 else 22
+        has_target = bool(self._selected_key and self._selected_key in self._series_by_key)
+        for idx, hex_col in enumerate(colors):
+            btn = QToolButton(self._swatch_wrap)
+            btn.setObjectName("styleColorSwatch")
+            btn.setFixedSize(sw, sw)
+            btn.setAutoRaise(False)
+            btn.setEnabled(has_target)
+            btn.setToolTip(hex_col)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _checked=False, i=idx: self._on_swatch_clicked(i))
+            row_i, col_i = idx // cols, idx % cols
+            self._swatch_grid.addWidget(btn, row_i, col_i)
+            self._swatch_grid.setRowMinimumHeight(row_i, sw + 2)
+            self._swatch_buttons.append((btn, hex_col))
+        self._swatch_grid.setColumnStretch(cols, 1)
+        rows = max(1, (len(colors) + cols - 1) // cols)
+        natural_h = rows * (sw + 5) + 10
+        self._swatch_scroll.setFixedHeight(min(116, natural_h))
+
+    def _add_recent_color(self, hex_col: str) -> None:
+        norm = str(hex_col or "").strip().upper()
+        if not QColor(norm).isValid():
+            return
+        self._recent_colors = [norm, *[c for c in self._recent_colors if c != norm]][:8]
+        self._rebuild_recent_colors()
+
+    def _rebuild_recent_colors(self) -> None:
+        while self._recent_row.count() > 0:
+            it = self._recent_row.takeAt(0)
+            w = it.widget() if it is not None else None
+            if w is not None:
+                w.deleteLater()
+        self._recent_buttons.clear()
+        if not self._recent_colors:
+            self._recent_wrap.setVisible(False)
+            return
+        has_target = bool(self._selected_key and self._selected_key in self._series_by_key)
+        for hx in self._recent_colors:
+            btn = QToolButton(self._recent_wrap)
+            btn.setObjectName("styleColorSwatch")
+            btn.setFixedSize(20, 20)
+            btn.setEnabled(has_target)
+            btn.setToolTip(f"最近使用：{hx}")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _c=False, c=hx: self._on_recent_color_clicked(c))
+            self._recent_row.addWidget(btn, 0)
+            self._recent_buttons.append((btn, hx))
+        self._recent_row.addStretch(1)
+        self._recent_wrap.setVisible(True)
+        item = self._series_by_key.get(self._selected_key or "")
+        self._refresh_swatch_styles(str(item.get("color") or "") if item else "")
+
+    def _on_recent_color_clicked(self, hex_col: str) -> None:
+        if self._guard or not self._selected_key:
+            return
+        self.sync_series_state(self._selected_key, color=hex_col)
+        self.color_changed.emit(self._selected_key, hex_col)
+
     def _populate_time_choices(self) -> None:
         self._guard = True
         try:
@@ -7468,6 +7887,7 @@ class ChartStyleDrawer(QWidget):
 
     def sync_series_state(self, key: str, *, color: str | None = None,
                           line_style: str | None = None,
+                          pen_style: str | None = None,
                           line_width: float | None = None,
                           y_override: tuple[float, float] | None = None,
                           y_auto: tuple[float, float] | None = None,
@@ -7485,6 +7905,8 @@ class ChartStyleDrawer(QWidget):
                     break
         if line_style is not None:
             item["line_style"] = line_style
+        if pen_style is not None:
+            item["pen_style"] = pen_style
         if line_width is not None:
             item["line_width"] = float(line_width)
         if y_auto is not None:
@@ -7518,8 +7940,12 @@ class ChartStyleDrawer(QWidget):
         self.combo_target.setEnabled(has_target)
         for btn, _c in self._swatch_buttons:
             btn.setEnabled(has_target)
+        for btn, _c in self._recent_buttons:
+            btn.setEnabled(has_target)
         self._btn_custom_color.setEnabled(has_target)
         for btn in self._line_style_btns.values():
+            btn.setEnabled(has_target)
+        for btn in self._pen_style_btns.values():
             btn.setEnabled(has_target)
         self.slider_width.setEnabled(has_target)
         self.chk_y_auto.setEnabled(has_target)
@@ -7538,6 +7964,8 @@ class ChartStyleDrawer(QWidget):
                 self._refresh_swatch_styles("")
                 for val, btn in self._line_style_btns.items():
                     btn.setChecked(val == "line")
+                for val, btn in self._pen_style_btns.items():
+                    btn.setChecked(val == "solid")
                 self.slider_width.setValue(15)
                 self._lbl_lw_val.setText("1.5 px")
                 self.chk_y_auto.setChecked(True)
@@ -7550,6 +7978,9 @@ class ChartStyleDrawer(QWidget):
             ls = str(item.get("line_style") or "line")
             for val, btn in self._line_style_btns.items():
                 btn.setChecked(val == ls)
+            ps = str(item.get("pen_style") or "solid")
+            for val, btn in self._pen_style_btns.items():
+                btn.setChecked(val == ps)
             lw = max(1.0, min(3.5, float(item.get("line_width", 1.5) or 1.5)))
             self.slider_width.setValue(int(round(lw * 10)))
             self._lbl_lw_val.setText(f"{lw:.1f} px")
@@ -7592,11 +8023,22 @@ class ChartStyleDrawer(QWidget):
         active_norm = active_color.strip().lower()
         ring = "rgba(0, 0, 0, 0.16)" if is_light else "rgba(255, 255, 255, 0.22)"
         sel_ring = pal.text_primary
-        palette = pal.series_palette
+        colors = color_palettes.palette_colors(self._palette_id, pal.mode)
         for idx, (btn, _old_col) in enumerate(self._swatch_buttons):
-            hex_col = palette[idx % len(palette)]
+            hex_col = colors[idx % len(colors)] if colors else _old_col
             self._swatch_buttons[idx] = (btn, hex_col)
             btn.setProperty("swatchColor", hex_col)
+            btn.setToolTip(hex_col)
+            is_sel = (hex_col.lower() == active_norm)
+            bw = "2px" if is_sel else "1px"
+            bc = sel_ring if is_sel else ring
+            btn.setStyleSheet(
+                f"QToolButton#styleColorSwatch {{ background-color: {hex_col}; "
+                f"border: {bw} solid {bc}; border-radius: 5px; padding: 0px; margin: 0px; "
+                f"min-width: 0px; min-height: 0px; }}"
+                f"QToolButton#styleColorSwatch:hover {{ border: 2px solid {sel_ring}; }}"
+            )
+        for btn, hex_col in self._recent_buttons:
             is_sel = (hex_col.lower() == active_norm)
             bw = "2px" if is_sel else "1px"
             bc = sel_ring if is_sel else ring
@@ -7627,12 +8069,26 @@ class ChartStyleDrawer(QWidget):
         if self._guard or not self._selected_key:
             return
         item = self._series_by_key.get(self._selected_key) or {}
-        current = QColor(str(item.get("color") or series_color(0)))
+        current = QColor(str(item.get("color") or series_color(0, self._palette_id)))
         chosen = QColorDialog.getColor(current, self, "选择曲线颜色")
         if chosen.isValid():
-            hex_col = chosen.name()
+            hex_col = chosen.name().upper()
+            self._add_recent_color(hex_col)
             self.sync_series_state(self._selected_key, color=hex_col)
             self.color_changed.emit(self._selected_key, hex_col)
+
+    def _on_pen_style_clicked(self, value: str) -> None:
+        if self._guard or not self._selected_key:
+            return
+        self._guard = True
+        try:
+            for k, btn in self._pen_style_btns.items():
+                btn.setChecked(k == value)
+        finally:
+            self._guard = False
+        if self._selected_key in self._series_by_key:
+            self._series_by_key[self._selected_key]["pen_style"] = value
+        self.pen_style_changed.emit(self._selected_key, value)
 
     def _on_line_style_clicked(self, value: str) -> None:
         if self._guard or not self._selected_key:
@@ -7883,16 +8339,15 @@ class ChartStyleDrawer(QWidget):
             f"QLineEdit#styleNumInput:focus {{ border-color: {pal.accent}; }}"
             f"QLabel#styleOutlierHint {{ color: {pal.text_muted}; font-size: 10.5px; }}"
             f"QLabel#styleOutlierStatus {{ color: {pal.accent}; font-size: 11px; font-family: {mono}; }}"
+            f"QFrame#paletteApplyBar {{ background: {pal.accent_soft_bg}; "
+            f"border: 1px solid {pal.accent_soft_border}; border-radius: 5px; }}"
+            f"QScrollArea#styleSwatchScroll {{ background: transparent; border: none; }}"
         )
-        # 先将各曲线缓存颜色映射到新主题色板，再刷新色板按钮（含选中环）与下拉项色点
+        self._populate_palette_choices()
+        self._rebuild_swatches()
         for s_item in self._series_by_key.values():
-            if s_item.get("color"):
+            if s_item.get("color") and not s_item.get("custom_color"):
                 s_item["color"] = _remap_theme_color(str(s_item["color"]))
-        palette = pal.series_palette
-        for idx, (btn, _old_col) in enumerate(self._swatch_buttons):
-            hex_col = palette[idx % len(palette)]
-            self._swatch_buttons[idx] = (btn, hex_col)
-            btn.setProperty("swatchColor", hex_col)
         item = self._series_by_key.get(self._selected_key or "")
         self._refresh_swatch_styles(str(item.get("color") or "") if item else "")
         for idx in range(self.combo_target.count()):
@@ -7971,6 +8426,21 @@ class CurveStylePopover(QFrame):
         self.style_panel.apply_theme()
 
 
+class _RefLineRow(QFrame):
+    """支持双击直接编辑的参考线条目卡片。"""
+
+    double_clicked = Signal(str)
+
+    def __init__(self, ref_id: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._ref_id = str(ref_id)
+        self.setObjectName("axisRefRow")
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        self.double_clicked.emit(self._ref_id)
+        super().mouseDoubleClickEvent(event)
+
+
 class AxisViewPanel(QFrame):
     """右侧栏平级可折叠分区：坐标轴与视图（X 轴时间口径 / X-Y 自定义轴 / 视图显示 / 平行参考线）。"""
 
@@ -7979,8 +8449,11 @@ class AxisViewPanel(QFrame):
     minimap_toggled = Signal(bool)
     mean_toggled = Signal(bool)
     show_units_toggled = Signal(bool)
+    palette_changed = Signal(str, bool)
     x_mode_changed = Signal(str)           # "time" | "xy"
     xy_signal_changed = Signal(str)        # x_key
+    xy_y_signal_changed = Signal(str)      # primary y_key
+    xy_swap_requested = Signal()           # swap X <-> Y
     xy_align_changed = Signal(str)         # "zoh" | "linear"
     xy_style_changed = Signal(str)         # "scatter" | "line"
     add_ref_line_requested = Signal()
@@ -7996,6 +8469,8 @@ class AxisViewPanel(QFrame):
         self._collapsed: bool = False
         self._guard: bool = False
         self._x_mode: str = "time"
+        self._palette_id: str = color_palettes.DEFAULT_PALETTE_ID
+        self._pending_palette_id: str | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -8080,14 +8555,27 @@ class AxisViewPanel(QFrame):
         tw_lay.addWidget(self.combo_time)
         lay.addWidget(self._time_wrap)
 
-        # X-Y 自定义信号子区（默认隐藏，切换至 X-Y 模式时显身）
+        # X-Y 自定义信号子区（默认隐藏，切换至 X-Y 模式时显身：先选 X 轴，再选 Y 轴，支持一键互换）
         self._xy_wrap = QWidget(body)
         xy_lay = QVBoxLayout(self._xy_wrap)
         xy_lay.setContentsMargins(0, 2, 0, 0)
         xy_lay.setSpacing(6)
-        lbl_xsig = QLabel("X 轴信号", self._xy_wrap)
+        x_hdr = QHBoxLayout()
+        x_hdr.setContentsMargins(0, 0, 0, 0)
+        x_hdr.setSpacing(4)
+        lbl_xsig = QLabel("1. X 轴信号（横轴）", self._xy_wrap)
         lbl_xsig.setObjectName("styleFieldLabel")
-        xy_lay.addWidget(lbl_xsig)
+        x_hdr.addWidget(lbl_xsig, 1)
+        self.btn_xy_swap = QToolButton(self._xy_wrap)
+        self.btn_xy_swap.setObjectName("axisRefActionBtn")
+        self.btn_xy_swap.setText("⇄ 互换")
+        self.btn_xy_swap.setFixedHeight(20)
+        self.btn_xy_swap.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_xy_swap.setToolTip("一键互换 X 轴与 Y 轴信号")
+        self.btn_xy_swap.clicked.connect(self.xy_swap_requested.emit)
+        x_hdr.addWidget(self.btn_xy_swap, 0)
+        xy_lay.addLayout(x_hdr)
+
         self.combo_x_signal = QComboBox(self._xy_wrap)
         self.combo_x_signal.setObjectName("styleTargetCombo")
         self.combo_x_signal.setIconSize(QSize(10, 10))
@@ -8098,6 +8586,20 @@ class AxisViewPanel(QFrame):
         self.combo_x_signal.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.combo_x_signal.currentIndexChanged.connect(self._on_x_signal_changed)
         xy_lay.addWidget(self.combo_x_signal)
+
+        lbl_ysig = QLabel("2. Y 轴信号（纵轴）", self._xy_wrap)
+        lbl_ysig.setObjectName("styleFieldLabel")
+        xy_lay.addWidget(lbl_ysig)
+        self.combo_y_signal = QComboBox(self._xy_wrap)
+        self.combo_y_signal.setObjectName("styleTargetCombo")
+        self.combo_y_signal.setIconSize(QSize(10, 10))
+        self.combo_y_signal.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_y_signal.setMinimumContentsLength(8)
+        self.combo_y_signal.setMinimumWidth(0)
+        self.combo_y_signal.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.combo_y_signal.currentIndexChanged.connect(self._on_y_signal_changed)
+        xy_lay.addWidget(self.combo_y_signal)
 
         xy_opt_row = QHBoxLayout()
         xy_opt_row.setContentsMargins(0, 0, 0, 0)
@@ -8143,6 +8645,63 @@ class AxisViewPanel(QFrame):
         )
         lay.addWidget(self.chk_show_units)
 
+        # 曲线配色方案（直接置于视图栏，便于一键切换风格）
+        pal_hdr = QHBoxLayout()
+        pal_hdr.setContentsMargins(0, 4, 0, 0)
+        pal_hdr.setSpacing(6)
+        lbl_pal = QLabel("曲线配色方案", body)
+        lbl_pal.setObjectName("styleFieldLabel")
+        pal_hdr.addWidget(lbl_pal, 0)
+        pal_hdr.addStretch(1)
+        self.btn_axis_recolor = QToolButton(body)
+        self.btn_axis_recolor.setObjectName("styleCustomColorBtn")
+        self.btn_axis_recolor.setText("重绘全部")
+        self.btn_axis_recolor.setFixedHeight(21)
+        self.btn_axis_recolor.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_axis_recolor.setToolTip("按所选配色方案重新着色全部曲线")
+        self.btn_axis_recolor.clicked.connect(
+            lambda: self._commit_axis_palette(True)
+        )
+        pal_hdr.addWidget(self.btn_axis_recolor, 0)
+        lay.addLayout(pal_hdr)
+
+        self.combo_palette = QComboBox(body)
+        self.combo_palette.setObjectName("styleTargetCombo")
+        self.combo_palette.setIconSize(QSize(52, 11))
+        self.combo_palette.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_palette.setMinimumContentsLength(8)
+        self.combo_palette.setMinimumWidth(0)
+        self.combo_palette.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._populate_axis_palettes()
+        self.combo_palette.currentIndexChanged.connect(self._on_axis_palette_changed)
+        lay.addWidget(self.combo_palette)
+
+        self._axis_pal_bar = QFrame(body)
+        self._axis_pal_bar.setObjectName("paletteApplyBar")
+        ap_lay = QHBoxLayout(self._axis_pal_bar)
+        ap_lay.setContentsMargins(6, 4, 6, 4)
+        ap_lay.setSpacing(4)
+        ap_lbl = QLabel("应用：", self._axis_pal_bar)
+        ap_lbl.setObjectName("styleFieldLabel")
+        ap_lay.addWidget(ap_lbl, 0)
+        btn_ap_all = QToolButton(self._axis_pal_bar)
+        btn_ap_all.setObjectName("styleCustomColorBtn")
+        btn_ap_all.setText("全部信号")
+        btn_ap_all.setFixedHeight(21)
+        btn_ap_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_ap_all.clicked.connect(lambda: self._commit_axis_palette(True))
+        ap_lay.addWidget(btn_ap_all, 1)
+        btn_ap_new = QToolButton(self._axis_pal_bar)
+        btn_ap_new.setObjectName("styleCustomColorBtn")
+        btn_ap_new.setText("仅新信号")
+        btn_ap_new.setFixedHeight(21)
+        btn_ap_new.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_ap_new.clicked.connect(lambda: self._commit_axis_palette(False))
+        ap_lay.addWidget(btn_ap_new, 1)
+        self._axis_pal_bar.setVisible(False)
+        lay.addWidget(self._axis_pal_bar)
+
         lay.addWidget(ChartStyleDrawer._make_divider(body))
 
         # ---- 3. 平行参考线（测试判定阈值线） ----
@@ -8176,6 +8735,53 @@ class AxisViewPanel(QFrame):
         lay.addStretch(1)
         self._scroll.setWidget(body)
         self.apply_theme()
+
+    def _populate_axis_palettes(self) -> None:
+        self._guard = True
+        try:
+            mode = theme_tokens.get_mode()
+            self.combo_palette.clear()
+            target_idx = 0
+            for idx, spec in enumerate(color_palettes.PALETTES):
+                label = f"[{spec.category}] {spec.name}"
+                icon = color_palettes.palette_strip_icon(spec.id, mode, width=52, height=11)
+                self.combo_palette.addItem(icon, label, spec.id)
+                self.combo_palette.setItemData(idx, spec.description or label, Qt.ItemDataRole.ToolTipRole)
+                if spec.id == self._palette_id:
+                    target_idx = idx
+            self.combo_palette.setCurrentIndex(target_idx)
+        finally:
+            self._guard = False
+
+    def set_palette_id(self, palette_id: str) -> None:
+        spec = color_palettes.get_palette(palette_id)
+        self._palette_id = spec.id
+        self._pending_palette_id = None
+        self._axis_pal_bar.setVisible(False)
+        self._guard = True
+        try:
+            for idx in range(self.combo_palette.count()):
+                if self.combo_palette.itemData(idx) == spec.id:
+                    self.combo_palette.setCurrentIndex(idx)
+                    break
+        finally:
+            self._guard = False
+
+    def _on_axis_palette_changed(self, index: int) -> None:
+        if self._guard:
+            return
+        pid = str(self.combo_palette.itemData(index) or "")
+        if not pid:
+            return
+        self._palette_id = color_palettes.get_palette(pid).id
+        self._pending_palette_id = self._palette_id
+        self._axis_pal_bar.setVisible(True)
+
+    def _commit_axis_palette(self, recolor_all: bool) -> None:
+        pid = self._pending_palette_id or self._palette_id
+        self._pending_palette_id = None
+        self._axis_pal_bar.setVisible(False)
+        self.palette_changed.emit(pid, bool(recolor_all))
 
     def _populate_time_choices(self) -> None:
         self._guard = True
@@ -8232,26 +8838,49 @@ class AxisViewPanel(QFrame):
         finally:
             self._guard = False
 
-    def set_x_signal_options(self, series_items: list[dict], selected_x_key: str | None = None) -> None:
+    def set_x_signal_options(
+        self,
+        series_items: list[dict],
+        selected_x_key: str | None = None,
+        selected_y_key: str | None = None,
+    ) -> None:
         self._guard = True
         try:
             self.combo_x_signal.clear()
+            self.combo_y_signal.clear()
             if not series_items:
                 self.combo_x_signal.addItem("暂无可选信号", "")
                 self.combo_x_signal.setEnabled(False)
+                self.combo_y_signal.addItem("暂无可选信号", "")
+                self.combo_y_signal.setEnabled(False)
+                self.btn_xy_swap.setEnabled(False)
                 return
             self.combo_x_signal.setEnabled(True)
-            target_idx = 0
+            self.combo_y_signal.setEnabled(len(series_items) >= 2)
+            self.btn_xy_swap.setEnabled(len(series_items) >= 2)
+            x_idx = 0
+            y_idx = -1
+            if len(series_items) < 2:
+                self.combo_y_signal.addItem("请再添加 1 个信号作为 Y 轴", "")
             for idx, item in enumerate(series_items):
                 key = str(item.get("key") or "")
                 name = str(item.get("name") or key)
                 unit = str(item.get("unit") or "").strip()
                 label = f"{name} [{unit}]" if unit else name
                 color = str(item.get("color") or theme_tokens.current().accent)
-                self.combo_x_signal.addItem(_color_dot_icon(color, 10), label, key)
+                icon = _color_dot_icon(color, 10)
+                self.combo_x_signal.addItem(icon, label, key)
                 if selected_x_key and key == selected_x_key:
-                    target_idx = idx
-            self.combo_x_signal.setCurrentIndex(target_idx)
+                    x_idx = idx
+                if len(series_items) >= 2:
+                    self.combo_y_signal.addItem(icon, label, key)
+                    if selected_y_key and key == selected_y_key:
+                        y_idx = idx
+            self.combo_x_signal.setCurrentIndex(x_idx)
+            if len(series_items) >= 2:
+                if y_idx < 0:
+                    y_idx = 1 if x_idx == 0 else 0
+                self.combo_y_signal.setCurrentIndex(y_idx)
         finally:
             self._guard = False
 
@@ -8270,23 +8899,28 @@ class AxisViewPanel(QFrame):
         pal = theme_tokens.current()
         for entry in lines:
             rid = str(entry.get("id") or "")
-            row = QFrame(self._ref_list_wrap)
-            row.setObjectName("axisRefRow")
-            r_lay = QHBoxLayout(row)
-            r_lay.setContentsMargins(6, 4, 4, 4)
-            r_lay.setSpacing(5)
+            row = _RefLineRow(rid, self._ref_list_wrap)
+            row.double_clicked.connect(self.ref_line_edit_requested.emit)
+            row.setToolTip("双击整行可编辑此参考线")
+            v_lay = QVBoxLayout(row)
+            v_lay.setContentsMargins(6, 5, 6, 5)
+            v_lay.setSpacing(4)
+
+            top_lay = QHBoxLayout()
+            top_lay.setContentsMargins(0, 0, 0, 0)
+            top_lay.setSpacing(6)
 
             chk = QCheckBox(row)
             chk.setChecked(bool(entry.get("visible", True)))
             chk.setToolTip("显示/隐藏此参考线")
             chk.toggled.connect(lambda c, i=rid: self.ref_line_toggled.emit(i, bool(c)))
-            r_lay.addWidget(chk, 0)
+            top_lay.addWidget(chk, 0)
 
             swatch = QLabel(row)
             swatch.setFixedSize(10, 10)
             col = str(entry.get("color") or pal.error)
             swatch.setStyleSheet(f"background-color: {col}; border-radius: 2px;")
-            r_lay.addWidget(swatch, 0)
+            top_lay.addWidget(swatch, 0)
 
             val = entry.get("value")
             unit = str(entry.get("unit") or "").strip()
@@ -8294,31 +8928,40 @@ class AxisViewPanel(QFrame):
             t_lbl = str(entry.get("target_label") or "全局")
             val_txt = f"{_fmt_num(float(val), 6)}{(' ' + unit) if unit else ''}" if val is not None else "—"
             desc_text = f"{lbl_txt} ({val_txt})" if lbl_txt else val_txt
-            info_lbl = QLabel(f"{desc_text}\n{t_lbl}", row)
+            info_lbl = QLabel(desc_text, row)
             info_lbl.setObjectName("axisRefText")
             info_lbl.setWordWrap(False)
-            info_lbl.setToolTip(f"{desc_text} · 目标：{t_lbl}")
-            r_lay.addWidget(info_lbl, 1)
+            info_lbl.setToolTip(f"{desc_text} · 目标：{t_lbl}（双击编辑）")
+            top_lay.addWidget(info_lbl, 1)
+            v_lay.addLayout(top_lay)
+
+            bot_lay = QHBoxLayout()
+            bot_lay.setContentsMargins(20, 0, 0, 0)
+            bot_lay.setSpacing(4)
+            target_lbl = QLabel(t_lbl, row)
+            target_lbl.setObjectName("axisRefTarget")
+            target_lbl.setWordWrap(False)
+            target_lbl.setToolTip(f"目标曲线：{t_lbl}")
+            bot_lay.addWidget(target_lbl, 1)
 
             btn_edit = QToolButton(row)
-            btn_edit.setObjectName("panelActionBtn")
-            btn_edit.setIcon(ui_icons.icon("gear", size=13))
-            btn_edit.setIconSize(QSize(13, 13))
-            btn_edit.setFixedSize(22, 22)
+            btn_edit.setObjectName("axisRefActionBtn")
+            btn_edit.setText("编辑")
+            btn_edit.setFixedHeight(20)
             btn_edit.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn_edit.setToolTip("编辑参考线")
+            btn_edit.setToolTip("编辑参考线的数值、标签、颜色或目标曲线")
             btn_edit.clicked.connect(lambda _c=False, i=rid: self.ref_line_edit_requested.emit(i))
-            r_lay.addWidget(btn_edit, 0)
+            bot_lay.addWidget(btn_edit, 0)
 
             btn_del = QToolButton(row)
-            btn_del.setObjectName("panelActionBtn")
-            btn_del.setIcon(ui_icons.icon("x", size=13))
-            btn_del.setIconSize(QSize(13, 13))
-            btn_del.setFixedSize(22, 22)
+            btn_del.setObjectName("axisRefDangerBtn")
+            btn_del.setText("删除")
+            btn_del.setFixedHeight(20)
             btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn_del.setToolTip("删除参考线")
+            btn_del.setToolTip("删除此参考线（可在通知栏一键撤销）")
             btn_del.clicked.connect(lambda _c=False, i=rid: self.ref_line_delete_requested.emit(i))
-            r_lay.addWidget(btn_del, 0)
+            bot_lay.addWidget(btn_del, 0)
+            v_lay.addLayout(bot_lay)
 
             self._ref_list_lay.addWidget(row)
 
@@ -8357,6 +9000,13 @@ class AxisViewPanel(QFrame):
         if val:
             self.xy_signal_changed.emit(val)
 
+    def _on_y_signal_changed(self, index: int) -> None:
+        if self._guard:
+            return
+        val = str(self.combo_y_signal.itemData(index) or "")
+        if val:
+            self.xy_y_signal_changed.emit(val)
+
     def _on_xy_align_changed(self, index: int) -> None:
         if self._guard:
             return
@@ -8384,7 +9034,18 @@ class AxisViewPanel(QFrame):
             f"QLabel#axisRefEmpty {{ color: {pal.text_muted}; font-size: 11px; padding: 4px 0px; }}"
             f"QFrame#axisRefRow {{ background: {pal.surface_header}; border: 1px solid {pal.border}; "
             f"border-radius: 5px; }}"
-            f"QLabel#axisRefText {{ color: {pal.text_primary}; font-size: 11px; }}"
+            f"QLabel#axisRefText {{ color: {pal.text_primary}; font-size: 11px; font-weight: 500; }}"
+            f"QLabel#axisRefTarget {{ color: {pal.text_muted}; font-size: 10.5px; }}"
+            f"QToolButton#axisRefActionBtn {{ background: {pal.control}; color: {pal.text_secondary}; "
+            f"border: 1px solid {pal.border}; border-radius: 4px; font-size: 10.5px; padding: 0px 6px; }}"
+            f"QToolButton#axisRefActionBtn:hover {{ color: {pal.text_primary}; border-color: {pal.border_hover}; "
+            f"background: {pal.hover}; }}"
+            f"QToolButton#axisRefDangerBtn {{ background: transparent; color: {pal.error}; "
+            f"border: 1px solid {pal.border}; border-radius: 4px; font-size: 10.5px; padding: 0px 6px; }}"
+            f"QToolButton#axisRefDangerBtn:hover {{ background: {pal.error}; color: #FFFFFF; "
+            f"border-color: {pal.error}; }}"
+            f"QFrame#paletteApplyBar {{ background: {pal.accent_soft_bg}; "
+            f"border: 1px solid {pal.accent_soft_border}; border-radius: 5px; }}"
             f"QFrame#drawerDivider {{ background: {pal.border}; border: none; }}"
             f"QFrame#styleSegGroup {{ background: {pal.surface_header}; border: 1px solid {pal.border}; "
             f"border-radius: 6px; }}"
@@ -8399,6 +9060,7 @@ class AxisViewPanel(QFrame):
             f"color: {pal.text_primary}; background: {pal.hover}; }}"
             f"QComboBox#styleTargetCombo, QComboBox#styleTimeCombo {{ min-width: 0px; }}"
         )
+        self._populate_axis_palettes()
 
 
 # ---------------------------------------------------------------------------
@@ -8417,9 +9079,124 @@ _SEL_LINE_STYLE_ROLE = Qt.ItemDataRole.UserRole + 10
 _SEL_LOADING_ROLE = Qt.ItemDataRole.UserRole + 11
 _SEL_GROUP_ROLE = Qt.ItemDataRole.UserRole + 12
 _SEL_GROUP_COLOR_ROLE = Qt.ItemDataRole.UserRole + 13
+_SEL_COMPUTED_ROLE = Qt.ItemDataRole.UserRole + 14
+_SEL_MISSING_REASON_ROLE = Qt.ItemDataRole.UserRole + 15
 
 
-def _fmt_legend_val(value: float | None, *, signed: bool = False) -> str:
+COMMON_UNIT_SUGGESTIONS: tuple[str, ...] = (
+    "", "V", "mV", "A", "mA", "°C", "K", "rpm", "rad/s",
+    "km/h", "m/s", "Nm", "kW", "W", "bar", "kPa", "MPa",
+    "%", "ms", "s", "Hz", "deg", "Ah", "kWh", "Ω",
+)
+
+
+class SignalDisplayDialog(QDialog):
+    """按信号自定义显示单位与小数位数（参考 CANalyzer 显示设置，不做数值换算）。"""
+
+    def __init__(
+        self,
+        *,
+        signal_name: str,
+        original_unit: str = "",
+        current_unit_override: str | None = None,
+        current_decimals: int | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"显示设置 · {signal_name}")
+        self.setMinimumWidth(340)
+        self._original_unit = str(original_unit or "").strip()
+        self._use_original_unit = (current_unit_override is None)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        lbl_sig = QLabel(f"信号：{signal_name}", self)
+        lbl_sig.setStyleSheet("font-weight: 600;")
+        lay.addWidget(lbl_sig)
+
+        orig_text = self._original_unit or "无（DBC 未定义）"
+        lbl_orig = QLabel(f"DBC 原始单位：{orig_text}", self)
+        lbl_orig.setObjectName("hintLabel")
+        lay.addWidget(lbl_orig)
+
+        # 显示单位行
+        u_row = QHBoxLayout()
+        u_row.setSpacing(6)
+        u_row.addWidget(QLabel("显示单位：", self), 0)
+        self.combo_unit = QComboBox(self)
+        self.combo_unit.setEditable(True)
+        for u in COMMON_UNIT_SUGGESTIONS:
+            self.combo_unit.addItem(u)
+        initial_unit = self._original_unit if current_unit_override is None else str(current_unit_override)
+        self.combo_unit.setEditText(initial_unit)
+        self.combo_unit.editTextChanged.connect(self._on_unit_edited)
+        u_row.addWidget(self.combo_unit, 1)
+
+        self.btn_reset_unit = QPushButton("恢复原单位", self)
+        self.btn_reset_unit.setObjectName("ghostButton")
+        self.btn_reset_unit.clicked.connect(self._reset_unit)
+        u_row.addWidget(self.btn_reset_unit, 0)
+        lay.addLayout(u_row)
+
+        # 小数位数行
+        d_row = QHBoxLayout()
+        d_row.setSpacing(6)
+        d_row.addWidget(QLabel("小数位数：", self), 0)
+        self.combo_decimals = QComboBox(self)
+        self.combo_decimals.addItem("自动（按量程自适应）", None)
+        for d in range(0, 7):
+            self.combo_decimals.addItem(f"{d} 位小数", d)
+        if isinstance(current_decimals, int) and 0 <= current_decimals <= 6:
+            self.combo_decimals.setCurrentIndex(current_decimals + 1)
+        else:
+            self.combo_decimals.setCurrentIndex(0)
+        d_row.addWidget(self.combo_decimals, 1)
+        lay.addLayout(d_row)
+
+        hint = QLabel("注：自定义单位仅影响图例、坐标轴、同单位分组、游标与窗口 CSV 导出的显示，不改变原始采样数值。", self)
+        hint.setWordWrap(True)
+        hint.setObjectName("hintLabel")
+        lay.addWidget(hint)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        btn_cancel = QPushButton("取消", self)
+        btn_cancel.clicked.connect(self.reject)
+        btn_ok = QPushButton("确定", self)
+        btn_ok.setDefault(True)
+        btn_ok.setObjectName("primaryButton")
+        btn_ok.clicked.connect(self.accept)
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(btn_ok)
+        lay.addLayout(btn_row)
+
+    def _on_unit_edited(self, _text: str) -> None:
+        self._use_original_unit = False
+
+    def _reset_unit(self) -> None:
+        self.combo_unit.blockSignals(True)
+        try:
+            self.combo_unit.setEditText(self._original_unit)
+        finally:
+            self.combo_unit.blockSignals(False)
+        self._use_original_unit = True
+
+    def result_overrides(self) -> tuple[str | None, int | None]:
+        """返回 ``(unit_override, decimals_override)``；``unit_override=None`` 表示恢复 DBC 原单位。"""
+        text = self.combo_unit.currentText().strip()
+        if self._use_original_unit or text == self._original_unit:
+            unit_ov: str | None = None
+        else:
+            unit_ov = text
+        dec = self.combo_decimals.currentData()
+        dec_ov = int(dec) if isinstance(dec, int) and 0 <= dec <= 6 else None
+        return unit_ov, dec_ov
+
+
+def _fmt_legend_val(value: float | None, *, signed: bool = False,
+                    decimals: int | None = None) -> str:
     if value is None:
         return "—"
     try:
@@ -8428,6 +9205,9 @@ def _fmt_legend_val(value: float | None, *, signed: bool = False) -> str:
         return "—"
     if not math.isfinite(v):
         return "—"
+    if decimals is not None:
+        d = max(0, min(6, int(decimals)))
+        return f"{v:+.{d}f}" if signed else f"{v:.{d}f}"
     av = abs(v)
     if av == 0.0:
         return "+0" if signed else "0"
@@ -8704,10 +9484,17 @@ class _SelectedSignalDelegate(QStyledItemDelegate):
                 weight=QFont.Weight.DemiBold if visible else QFont.Weight.Normal,
             )
             name_fm = QFontMetrics(name_font)
-            # 当右侧 Y 值后已显示单位时，左侧只显示纯信号名（避免单位重复）；若属于共轴组则在最前轻标注组名
-            label = f"[{group_name}] {name}" if group_name else name
+            is_computed = bool(index.data(_SEL_COMPUTED_ROLE))
+            missing_reason = str(index.data(_SEL_MISSING_REASON_ROLE) or "")
+            disp_name = f"ƒ {name}" if is_computed else name
+            label = f"[{group_name}] {disp_name}" if group_name else disp_name
             painter.setFont(name_font)
-            painter.setPen(QColor(pal.text_primary if visible else pal.text_muted))
+            if missing_reason:
+                painter.setPen(QColor(pal.text_muted))
+            elif visible:
+                painter.setPen(QColor(pal.text_primary))
+            else:
+                painter.setPen(QColor(pal.text_muted))
             painter.drawText(
                 QRect(text_left, r.top(), avail_w, r.height()),
                 int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
@@ -8823,6 +9610,25 @@ class _SelectedSignalList(QListWidget):
                     return
         super().mouseDoubleClickEvent(event)
 
+    _PART_TOOLTIPS: dict[str, str] = {
+        "check": "显示 / 隐藏曲线",
+        "dot": "点击快速修改曲线颜色",
+        "gear": "曲线样式 / Y 轴 / 异常值设置",
+        "remove": "移出已选信号",
+    }
+
+    def viewportEvent(self, event) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.ToolTip:
+            pos = event.pos()
+            item = self.itemAt(pos)
+            if item is not None:
+                part = self._hit_part(item, pos)
+                tip = self._PART_TOOLTIPS.get(part)
+                if tip:
+                    QToolTip.showText(event.globalPos(), tip, self.viewport())
+                    return True
+        return super().viewportEvent(event)
+
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         pos = event.position().toPoint()
         item = self.itemAt(pos)
@@ -8836,6 +9642,7 @@ class _SelectedSignalList(QListWidget):
         if new_row != self._hover_row or new_part != self._hover_part:
             self._hover_row = new_row
             self._hover_part = new_part
+            QToolTip.hideText()
             self.viewport().update()
         if new_key != self._hovered_key:
             self._hovered_key = new_key
@@ -8944,6 +9751,12 @@ class SelectedSignalsPanel(QFrame):
     style_requested_at = Signal(str, QPoint)
     style_toggle_requested = Signal()
     show_units_toggled = Signal(bool)
+    display_settings_requested = Signal(str)
+    set_xy_x_requested = Signal(str)
+    set_xy_y_requested = Signal(str)
+    computed_add_requested = Signal()
+    computed_edit_requested = Signal(str)
+    computed_delete_requested = Signal(str)
     group_create_requested = Signal(list)
     group_ungroup_requested = Signal(list)
     group_rename_requested = Signal(str)
@@ -8999,6 +9812,15 @@ class SelectedSignalsPanel(QFrame):
         self.chk_all_visible.setToolTip("一键在画布显示或隐藏全部已选信号（不取消导出勾选）")
         self.chk_all_visible.clicked.connect(self._on_all_visible_clicked)
         h_row.addWidget(self.chk_all_visible, 0)
+
+        self.btn_add_computed = QToolButton(header)
+        self.btn_add_computed.setObjectName("styleCustomColorBtn")
+        self.btn_add_computed.setText("ƒ 计算")
+        self.btn_add_computed.setFixedHeight(22)
+        self.btn_add_computed.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_add_computed.setToolTip("新建计算信号（支持 A-B、功率、微分、积分、低通滤波等公式）")
+        self.btn_add_computed.clicked.connect(self.computed_add_requested.emit)
+        h_row.addWidget(self.btn_add_computed, 0)
 
         self.btn_style_toggle = QToolButton(header)
         self.btn_style_toggle.setObjectName("panelActionBtn")
@@ -9120,6 +9942,9 @@ class SelectedSignalsPanel(QFrame):
                     line_style = str(entry.get("line_style") or "line")
                     group_name = str(entry.get("group_name") or "")
                     group_color = str(entry.get("group_color") or "")
+                    is_computed = bool(entry.get("computed", False) or key.startswith("calc/"))
+                    missing_reason = str(entry.get("missing_reason") or "")
+                    expr_text = str(entry.get("expr") or "")
                     li = QListWidgetItem(self.list)
                     li.setData(_SEL_KEY_ROLE, key)
                     li.setData(_SEL_NAME_ROLE, name)
@@ -9132,8 +9957,14 @@ class SelectedSignalsPanel(QFrame):
                     li.setData(_SEL_LINE_STYLE_ROLE, line_style)
                     li.setData(_SEL_GROUP_ROLE, group_name)
                     li.setData(_SEL_GROUP_COLOR_ROLE, group_color)
+                    li.setData(_SEL_COMPUTED_ROLE, is_computed)
+                    li.setData(_SEL_MISSING_REASON_ROLE, missing_reason)
                     ls_label = LINE_STYLE_LABELS.get(line_style, "折线")
-                    tip = f"{name} [{unit}] · {ls_label}" if unit else f"{name} · {ls_label}"
+                    tip = f"{'ƒ ' if is_computed else ''}{name} [{unit}] · {ls_label}" if unit else f"{'ƒ ' if is_computed else ''}{name} · {ls_label}"
+                    if is_computed and expr_text:
+                        tip += f"\n公式：{expr_text}"
+                    if missing_reason:
+                        tip += f"\n⚠ 无法计算：{missing_reason}"
                     if group_name:
                         tip += f"\n共轴组：{group_name}"
                     if ctx:
@@ -9230,6 +10061,9 @@ class SelectedSignalsPanel(QFrame):
                     li.setToolTip(base_tip)
                 continue
             unit = str(row.get("unit") or "").strip()
+            dec = row.get("decimals")
+            dec_i = int(dec) if isinstance(dec, int) and 0 <= dec <= 6 else None
+            li.setData(_SEL_UNIT_ROLE, unit)
             u_sfx = f" {unit}" if unit else ""
             vc = row.get("val_c")
             va = row.get("val_a")
@@ -9237,32 +10071,32 @@ class SelectedSignalsPanel(QFrame):
             dv = row.get("delta")
             hv = row.get("hover_val")
             if single_on and ab_on and dv is not None:
-                val_str = f"{_fmt_legend_val(vc)} ({_fmt_legend_val(dv, signed=True)})"
+                val_str = f"{_fmt_legend_val(vc, decimals=dec_i)} ({_fmt_legend_val(dv, signed=True, decimals=dec_i)})"
             elif single_on:
-                val_str = _fmt_legend_val(vc)
+                val_str = _fmt_legend_val(vc, decimals=dec_i)
             elif ab_on:
                 if dv is not None:
-                    val_str = _fmt_legend_val(dv, signed=True)
+                    val_str = _fmt_legend_val(dv, signed=True, decimals=dec_i)
                 elif va is not None:
-                    val_str = _fmt_legend_val(va)
+                    val_str = _fmt_legend_val(va, decimals=dec_i)
                 elif vb is not None:
-                    val_str = _fmt_legend_val(vb)
+                    val_str = _fmt_legend_val(vb, decimals=dec_i)
                 else:
                     val_str = "—"
             else:
-                val_str = _fmt_legend_val(hv)
+                val_str = _fmt_legend_val(hv, decimals=dec_i)
             li.setData(_SEL_VAL_ROLE, val_str)
             # Tooltip 展示完整 C / A / B / ΔY 数值
             extra: list[str] = []
             if single_on:
-                extra.append(f"C: {_fmt_legend_val(vc)}{u_sfx}")
+                extra.append(f"C: {_fmt_legend_val(vc, decimals=dec_i)}{u_sfx}")
             if ab_on:
                 if va is not None:
-                    extra.append(f"A: {_fmt_legend_val(va)}{u_sfx}")
+                    extra.append(f"A: {_fmt_legend_val(va, decimals=dec_i)}{u_sfx}")
                 if vb is not None:
-                    extra.append(f"B: {_fmt_legend_val(vb)}{u_sfx}")
+                    extra.append(f"B: {_fmt_legend_val(vb, decimals=dec_i)}{u_sfx}")
                 if dv is not None:
-                    extra.append(f"ΔY: {_fmt_legend_val(dv, signed=True)}{u_sfx}")
+                    extra.append(f"ΔY: {_fmt_legend_val(dv, signed=True, decimals=dec_i)}{u_sfx}")
             if extra and base_tip:
                 li.setToolTip(f"{base_tip}\n" + " · ".join(extra))
             elif base_tip:
@@ -9292,8 +10126,9 @@ class SelectedSignalsPanel(QFrame):
                        session_active: bool, session_known_keys: set[str] | None = None,
                        line_style_map: dict[str, str] | None = None,
                        loading_keys: set[str] | None = None,
-                       group_map: dict[str, tuple[str, str]] | None = None) -> None:
-        """轻量更新显隐态、配色、线型、共轴组与加载状态（不重建列表，不丢滚动位置）。"""
+                       group_map: dict[str, tuple[str, str]] | None = None,
+                       unit_map: dict[str, str] | None = None) -> None:
+        """轻量更新显隐态、配色、线型、单位、共轴组与加载状态（不重建列表，不丢滚动位置）。"""
         self._session_active = bool(session_active)
         known = session_known_keys if session_known_keys is not None else set(color_map.keys())
         loading_set = set(loading_keys or ())
@@ -9311,6 +10146,8 @@ class SelectedSignalsPanel(QFrame):
                 li.setData(_SEL_LOADING_ROLE, False)
             if line_style_map is not None and key in line_style_map:
                 li.setData(_SEL_LINE_STYLE_ROLE, str(line_style_map[key] or "line"))
+            if unit_map is not None and key in unit_map:
+                li.setData(_SEL_UNIT_ROLE, str(unit_map[key] or ""))
             if group_map is not None:
                 grp = group_map.get(key)
                 li.setData(_SEL_GROUP_ROLE, grp[0] if grp else "")
@@ -9410,6 +10247,19 @@ class SelectedSignalsPanel(QFrame):
                 act_solo = menu.addAction(ui_icons.icon("waveform", size=14), "仅看此曲线（独奏）")
                 act_style = menu.addAction(ui_icons.icon("gear", size=14), "曲线样式 / Y 轴 / 异常值剔除…")
                 act_color = menu.addAction(ui_icons.icon("sliders-h", size=14), "快速修改颜色…")
+            act_display = menu.addAction(ui_icons.icon("sliders-h", size=14), "显示设置（自定义单位 / 小数位）…")
+            act_set_x = None
+            act_set_y = None
+            if self._session_active:
+                act_set_x = menu.addAction(ui_icons.icon("waveform", size=14), "设为 X-Y 横轴 (X)")
+                act_set_y = menu.addAction(ui_icons.icon("waveform", size=14), "设为 X-Y 纵轴 (Y)")
+            is_comp_item = bool(item.data(_SEL_COMPUTED_ROLE))
+            act_edit_comp = None
+            act_del_comp = None
+            if is_comp_item:
+                act_edit_comp = menu.addAction(ui_icons.icon("gear", size=14), "编辑计算公式 (ƒ)…")
+                act_del_comp = menu.addAction(ui_icons.icon("trash", size=14), "删除计算信号")
+            act_new_comp = menu.addAction(ui_icons.icon("plus-circle", size=14), "新建计算信号 (ƒ)…")
             if len(sel_keys) >= 2:
                 act_group = menu.addAction(
                     ui_icons.icon("sliders-h", size=14),
@@ -9453,6 +10303,18 @@ class SelectedSignalsPanel(QFrame):
                 self.style_requested.emit(key)
             elif act_color is not None and chosen is act_color and key:
                 self._pick_color(key)
+            elif chosen is act_display and key:
+                self.display_settings_requested.emit(key)
+            elif act_set_x is not None and chosen is act_set_x and key:
+                self.set_xy_x_requested.emit(key)
+            elif act_set_y is not None and chosen is act_set_y and key:
+                self.set_xy_y_requested.emit(key)
+            elif act_edit_comp is not None and chosen is act_edit_comp and key:
+                self.computed_edit_requested.emit(key)
+            elif act_del_comp is not None and chosen is act_del_comp and key:
+                self.computed_delete_requested.emit(key)
+            elif chosen is act_new_comp:
+                self.computed_add_requested.emit()
             elif act_group is not None and chosen is act_group:
                 self.group_create_requested.emit(sel_keys)
             elif act_rename_grp is not None and chosen is act_rename_grp and grp_name:
@@ -9687,12 +10549,17 @@ class XyPlotCanvas(QWidget):
     def set_xy_data(self, *, x_label: str, x_unit: str, series: list[dict],
                     draw_style: str = "scatter", align_mode: str = "zoh",
                     ref_lines: list[ReferenceLine] | None = None,
-                    reset_view: bool = True) -> None:
+                    reset_view: bool = True,
+                    empty_message: str | None = None) -> None:
         self._x_label = str(x_label or "")
         self._x_unit = str(x_unit or "").strip()
         self._series = list(series or [])
         self._draw_style = "line" if draw_style == "line" else "scatter"
         self._align_mode = str(align_mode or "zoh")
+        if empty_message is not None:
+            self._empty_msg = str(empty_message)
+        elif not self._series:
+            self._empty_msg = "请在上方分别选择 X 轴信号与 Y 轴信号"
         if ref_lines is not None:
             self._ref_lines = list(ref_lines)
         units = {str(s.get("unit") or "").strip() for s in self._series if str(s.get("unit") or "").strip()}
@@ -10079,6 +10946,7 @@ class PreviewWorkspace(QWidget):
     budget_retry_requested = Signal(int)
     reduce_selection_requested = Signal()
     no_cache_requested = Signal()
+    ref_line_deleted = Signal(object)
 
     def __init__(self, *, time_format: str = "relative_s",
                  time_format_choices: list[tuple[str, str]] | None = None,
@@ -10128,10 +10996,17 @@ class PreviewWorkspace(QWidget):
         self._prefetch_pending_refresh: bool = False
         self._uncached_keys: set[str] = set()
         self._show_units: bool = bool(self._view_settings.get("show_units", True))
+        self._palette_id: str = color_palettes.get_palette(
+            str(self._view_settings.get("palette_id") or "")
+        ).id
         self._x_mode: str = "time"        # "time" | "xy"
         self._xy_x_key: str | None = None
+        self._xy_y_keys: list[str] = []   # 第一项为主 Y 轴，后续为可选叠加 Y 轴
         self._xy_align: str = "zoh"
         self._xy_style: str = "scatter"
+        self._xy_bar_guard: bool = False
+        self._computed_specs: dict[str, computed_expr.ComputedSignalSpec] = {}
+        self._computed_errors: dict[str, str] = {}
 
         self._build_ui()
         self._setup_shortcuts()
@@ -10152,6 +11027,10 @@ class PreviewWorkspace(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
+
+        # ---- 多视图标签栏（共享同一 PlotSession，按当前视图懒加载） ----
+        self.tab_strip = view_tabs.ViewTabStrip(self)
+        outer.addWidget(self.tab_strip, 0)
 
         # ---- Tier-2 Local Plot Toolbar (42px) ----
         self.setMinimumWidth(420)
@@ -10246,7 +11125,7 @@ class PreviewWorkspace(QWidget):
 
         bar.addStretch(1)
 
-        # 显示模式分段按钮：车道 | 同单位 | 叠加 | 单轴
+        # 显示模式分段按钮：车道 | 同单位 | 叠加 | 单轴 | X-Y
         self._mode_seg = QFrame(self.local_bar)
         self._mode_seg.setObjectName("plotModeSegment")
         m_row = QHBoxLayout(self._mode_seg)
@@ -10267,6 +11146,14 @@ class PreviewWorkspace(QWidget):
             btn.clicked.connect(lambda _c=False, m=mode_val: self.apply_mode(m))
             m_row.addWidget(btn)
             self._mode_buttons[mode_val] = btn
+        self._btn_xy_mode = QToolButton(self._mode_seg)
+        self._btn_xy_mode.setObjectName("plotModeBtn")
+        self._btn_xy_mode.setText("X-Y")
+        self._btn_xy_mode.setCheckable(True)
+        self._btn_xy_mode.setFixedHeight(24)
+        self._btn_xy_mode.setToolTip("切换到 X-Y 信号关系图（直接分别选择 X 轴与 Y 轴信号）")
+        self._btn_xy_mode.clicked.connect(lambda _c=False: self.set_x_mode("xy"))
+        m_row.addWidget(self._btn_xy_mode)
         bar.addWidget(self._mode_seg)
 
         bar.addWidget(self._make_vsep(self.local_bar))
@@ -10421,6 +11308,83 @@ class PreviewWorkspace(QWidget):
         self.minimap.fit_requested.connect(self._on_minimap_fit_requested)
         main_v.addWidget(self.minimap, 0)
 
+        # ---- 直接置顶 X-Y 轴选择条（仅在 X-Y 模式下显身：选 X 轴 → 选 Y 轴 → 可选叠加 Y） ----
+        self._xy_bar = QFrame(main_col)
+        self._xy_bar.setObjectName("xyControlBar")
+        xyb = QHBoxLayout(self._xy_bar)
+        xyb.setContentsMargins(10, 6, 10, 6)
+        xyb.setSpacing(8)
+
+        lbl_bx = QLabel("X 轴", self._xy_bar)
+        lbl_bx.setObjectName("styleFieldLabel")
+        xyb.addWidget(lbl_bx, 0)
+
+        self.combo_xy_bar_x = QComboBox(self._xy_bar)
+        self.combo_xy_bar_x.setObjectName("styleTargetCombo")
+        self.combo_xy_bar_x.setIconSize(QSize(10, 10))
+        self.combo_xy_bar_x.setMinimumWidth(140)
+        self.combo_xy_bar_x.setMaximumWidth(260)
+        self.combo_xy_bar_x.setFixedHeight(26)
+        self.combo_xy_bar_x.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.combo_xy_bar_x.currentIndexChanged.connect(self._on_xy_bar_x_changed)
+        xyb.addWidget(self.combo_xy_bar_x, 1)
+
+        self.btn_xy_bar_swap = QToolButton(self._xy_bar)
+        self.btn_xy_bar_swap.setObjectName("plotToolBtn")
+        self.btn_xy_bar_swap.setText("⇄")
+        self.btn_xy_bar_swap.setFixedSize(28, 26)
+        self.btn_xy_bar_swap.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_xy_bar_swap.setToolTip("互换 X 轴与 Y 轴信号")
+        self.btn_xy_bar_swap.clicked.connect(self.swap_xy_signals)
+        xyb.addWidget(self.btn_xy_bar_swap, 0)
+
+        lbl_by = QLabel("Y 轴", self._xy_bar)
+        lbl_by.setObjectName("styleFieldLabel")
+        xyb.addWidget(lbl_by, 0)
+
+        self.combo_xy_bar_y = QComboBox(self._xy_bar)
+        self.combo_xy_bar_y.setObjectName("styleTargetCombo")
+        self.combo_xy_bar_y.setIconSize(QSize(10, 10))
+        self.combo_xy_bar_y.setMinimumWidth(140)
+        self.combo_xy_bar_y.setMaximumWidth(260)
+        self.combo_xy_bar_y.setFixedHeight(26)
+        self.combo_xy_bar_y.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.combo_xy_bar_y.currentIndexChanged.connect(self._on_xy_bar_y_changed)
+        xyb.addWidget(self.combo_xy_bar_y, 1)
+
+        self._xy_extra_menu = QMenu(self._xy_bar)
+        self.btn_xy_bar_extra_y = QToolButton(self._xy_bar)
+        self.btn_xy_bar_extra_y.setObjectName("plotToolBtn")
+        self.btn_xy_bar_extra_y.setText("+ 叠加 Y ▾")
+        self.btn_xy_bar_extra_y.setFixedHeight(26)
+        self.btn_xy_bar_extra_y.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.btn_xy_bar_extra_y.setMenu(self._xy_extra_menu)
+        self.btn_xy_bar_extra_y.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_xy_bar_extra_y.setToolTip("可选：在同一 X 轴上叠加显示更多 Y 轴信号")
+        xyb.addWidget(self.btn_xy_bar_extra_y, 0)
+
+        xyb.addWidget(self._make_vsep(self._xy_bar))
+
+        self.combo_xy_bar_style = QComboBox(self._xy_bar)
+        self.combo_xy_bar_style.setObjectName("styleTimeCombo")
+        self.combo_xy_bar_style.setFixedHeight(26)
+        self.combo_xy_bar_style.addItem("散点", "scatter")
+        self.combo_xy_bar_style.addItem("轨迹连线", "line")
+        self.combo_xy_bar_style.currentIndexChanged.connect(self._on_xy_bar_style_changed)
+        xyb.addWidget(self.combo_xy_bar_style, 0)
+
+        self.combo_xy_bar_align = QComboBox(self._xy_bar)
+        self.combo_xy_bar_align.setObjectName("styleTimeCombo")
+        self.combo_xy_bar_align.setFixedHeight(26)
+        self.combo_xy_bar_align.addItem("ZOH 保持", "zoh")
+        self.combo_xy_bar_align.addItem("线性插值", "linear")
+        self.combo_xy_bar_align.currentIndexChanged.connect(self._on_xy_bar_align_changed)
+        xyb.addWidget(self.combo_xy_bar_align, 0)
+
+        xyb.addStretch(1)
+        self._xy_bar.setVisible(False)
+        main_v.addWidget(self._xy_bar, 0)
+
         self._stage_stack = QStackedWidget(main_col)
 
         # Page 0：极简空态画布 + 显式「开始预览」引导按钮
@@ -10552,6 +11516,9 @@ class PreviewWorkspace(QWidget):
         self.selected_panel.style_toggle_requested.connect(self._on_legend_style_toggled)
         self.selected_panel.collapse_toggled.connect(lambda _c: self._sync_right_pane_layout())
         self.selected_panel.show_units_toggled.connect(self._on_show_units_toggled)
+        self.selected_panel.display_settings_requested.connect(self._on_display_settings_requested)
+        self.selected_panel.set_xy_x_requested.connect(self._on_set_xy_x_from_menu)
+        self.selected_panel.set_xy_y_requested.connect(self._on_set_xy_y_from_menu)
         self.selected_panel.group_create_requested.connect(self._on_group_create_requested)
         self.selected_panel.group_ungroup_requested.connect(self._on_group_ungroup_requested)
         self.selected_panel.group_rename_requested.connect(self._on_group_rename_requested)
@@ -10561,12 +11528,15 @@ class PreviewWorkspace(QWidget):
         self.axis_view_panel.minimap_toggled.connect(self._on_style_minimap_toggled)
         self.axis_view_panel.mean_toggled.connect(self._on_style_mean_toggled)
         self.axis_view_panel.show_units_toggled.connect(self._on_show_units_toggled)
+        self.axis_view_panel.palette_changed.connect(self._on_palette_changed)
         self.axis_view_panel.add_ref_line_requested.connect(self._on_add_ref_line_requested)
         self.axis_view_panel.ref_line_toggled.connect(self._on_ref_line_toggled)
         self.axis_view_panel.ref_line_edit_requested.connect(self._on_edit_ref_line_requested)
         self.axis_view_panel.ref_line_delete_requested.connect(self._on_delete_ref_line_requested)
         self.axis_view_panel.x_mode_changed.connect(self.set_x_mode)
         self.axis_view_panel.xy_signal_changed.connect(self.set_xy_signal)
+        self.axis_view_panel.xy_y_signal_changed.connect(self.set_xy_y_signal)
+        self.axis_view_panel.xy_swap_requested.connect(self.swap_xy_signals)
         self.axis_view_panel.xy_align_changed.connect(self.set_xy_align)
         self.axis_view_panel.xy_style_changed.connect(self.set_xy_style)
 
@@ -10576,7 +11546,9 @@ class PreviewWorkspace(QWidget):
         for sp in (self.style_drawer, self.curve_popover.style_panel):
             sp.color_changed.connect(self._on_style_color_changed)
             sp.line_style_changed.connect(self._on_style_line_style_changed)
+            sp.pen_style_changed.connect(self._on_style_pen_style_changed)
             sp.line_width_changed.connect(self._on_style_line_width_changed)
+            sp.palette_changed.connect(self._on_palette_changed)
             sp.mean_toggled.connect(self._on_style_mean_toggled)
             sp.y_range_changed.connect(self._on_style_y_range_changed)
             sp.outlier_filter_changed.connect(self._on_style_outlier_filter_changed)
@@ -10590,6 +11562,10 @@ class PreviewWorkspace(QWidget):
         if hasattr(self.drawer, "width_changed"):
             self.drawer.width_changed.connect(self._on_drawer_width_changed)
 
+        self.canvas._palette_id = self._palette_id  # noqa: SLF001
+        self.axis_view_panel.set_palette_id(self._palette_id)
+        self.style_drawer.set_palette_id(self._palette_id)
+        self.curve_popover.style_panel.set_palette_id(self._palette_id)
         self._sync_mode_buttons()
         self._set_toolbar_enabled(False)
         self._sync_right_pane_layout()
@@ -10648,7 +11624,7 @@ class PreviewWorkspace(QWidget):
         for w in (self.btn_fit_all, self.btn_fit_x, self.btn_fit_y,
                   self.btn_undo, self.btn_redo, self.btn_single_cursor,
                   self.btn_ab, self.btn_style, self.btn_export,
-                  *self._mode_buttons.values()):
+                  self._btn_xy_mode, *self._mode_buttons.values()):
             w.setEnabled(bool(enabled))
 
     # ----------------------------------------------------------- 右侧图例与抽屉联动 ----
@@ -10850,9 +11826,11 @@ class PreviewWorkspace(QWidget):
             items.append({
                 "key": key,
                 "name": str(meta.get("signal") or key),
-                "unit": (meta.get("unit") or "").strip(),
+                "unit": self.canvas.effective_unit(key),
                 "color": style.color,
                 "line_style": style.line_style,
+                "pen_style": getattr(style, "pen_style", "solid"),
+                "custom_color": bool(getattr(style, "custom_color", False)),
                 "line_width": float(style.line_width),
                 "y_override": self.canvas.y_override(key),
                 "y_auto": self.canvas._series_range(key),  # noqa: SLF001
@@ -10876,8 +11854,131 @@ class PreviewWorkspace(QWidget):
             minimap_visible=self.minimap.isVisible(),
             show_units=self._show_units,
         )
-        self.axis_view_panel.set_x_signal_options(items, selected_x_key=getattr(self, "_xy_x_key", None))
+        self._sync_xy_controls()
         self._sync_ref_lines_panel()
+
+    def _xy_candidate_items(self) -> list[dict]:
+        """X-Y 轴可选信号列表：覆盖当前标签页全部已载入信号（含计算信号，不受 T-Y 隐藏状态限制）。"""
+        items: list[dict] = []
+        for key in self.canvas.keys():
+            meta = self.canvas._signal_meta.get(key) or {}  # noqa: SLF001
+            style = self.canvas.style(key)
+            items.append({
+                "key": key,
+                "name": str(meta.get("signal") or key),
+                "unit": self.canvas.effective_unit(key),
+                "color": style.color,
+            })
+        return items
+
+    def _resolve_xy_selection(self) -> tuple[str | None, list[str]]:
+        """解析合法的 (x_key, y_keys)：默认 1 对 1 干净展示，绝不把所有信号一股脑全画上去。"""
+        all_keys = list(self.canvas.keys())
+        if not all_keys:
+            self._xy_x_key = None
+            self._xy_y_keys = []
+            return None, []
+        if self._xy_x_key not in all_keys:
+            vis = self.canvas.visible_keys()
+            self._xy_x_key = vis[0] if (vis and vis[0] in all_keys) else all_keys[0]
+        x_key = self._xy_x_key
+        valid_y = [k for k in self._xy_y_keys if k in all_keys and k != x_key]
+        if not valid_y:
+            others = [k for k in all_keys if k != x_key]
+            if others:
+                vis_others = [k for k in self.canvas.visible_keys() if k in others]
+                valid_y = [vis_others[0] if vis_others else others[0]]
+        self._xy_y_keys = list(dict.fromkeys(valid_y))
+        return x_key, list(self._xy_y_keys)
+
+    def _sync_xy_controls(self) -> None:
+        """同步顶置 X-Y 轴选择条与右侧「坐标轴与视图」面板中的 X/Y 选项、对齐与样式。"""
+        items = self._xy_candidate_items()
+        x_key, y_keys = self._resolve_xy_selection()
+        primary_y = y_keys[0] if y_keys else None
+        extra_y = y_keys[1:] if len(y_keys) > 1 else []
+
+        self.axis_view_panel.set_x_signal_options(
+            items, selected_x_key=x_key, selected_y_key=primary_y,
+        )
+        self.axis_view_panel.set_state(
+            x_mode=self._x_mode, xy_align=self._xy_align, xy_style=self._xy_style,
+        )
+        self._xy_bar.setVisible(self._x_mode == "xy" and self.has_data())
+        self._xy_bar_guard = True
+        try:
+            self.combo_xy_bar_x.clear()
+            self.combo_xy_bar_y.clear()
+            if not items:
+                self.combo_xy_bar_x.addItem("暂无信号", "")
+                self.combo_xy_bar_y.addItem("暂无信号", "")
+                self.combo_xy_bar_x.setEnabled(False)
+                self.combo_xy_bar_y.setEnabled(False)
+                self.btn_xy_bar_swap.setEnabled(False)
+                self.btn_xy_bar_extra_y.setEnabled(False)
+            else:
+                self.combo_xy_bar_x.setEnabled(True)
+                has_two = len(items) >= 2
+                self.combo_xy_bar_y.setEnabled(has_two)
+                self.btn_xy_bar_swap.setEnabled(has_two)
+                self.btn_xy_bar_extra_y.setEnabled(len(items) >= 3)
+                if not has_two:
+                    self.combo_xy_bar_y.addItem("请再添加 1 个信号", "")
+                x_idx = 0
+                y_idx = -1
+                for idx, it in enumerate(items):
+                    k = it["key"]
+                    lbl = f"{it['name']} [{it['unit']}]" if it["unit"] else it["name"]
+                    ico = _color_dot_icon(it["color"], 10)
+                    self.combo_xy_bar_x.addItem(ico, lbl, k)
+                    if x_key and k == x_key:
+                        x_idx = idx
+                    if has_two:
+                        self.combo_xy_bar_y.addItem(ico, lbl, k)
+                        if primary_y and k == primary_y:
+                            y_idx = idx
+                self.combo_xy_bar_x.setCurrentIndex(x_idx)
+                if has_two:
+                    if y_idx < 0:
+                        y_idx = 1 if x_idx == 0 else 0
+                    self.combo_xy_bar_y.setCurrentIndex(y_idx)
+
+            # 叠加 Y 菜单
+            self._xy_extra_menu.clear()
+            extra_set = set(extra_y)
+            candidates_for_extra = [it for it in items if it["key"] not in (x_key, primary_y)]
+            if not candidates_for_extra:
+                act_none = self._xy_extra_menu.addAction("无其他可叠加信号")
+                act_none.setEnabled(False)
+            else:
+                for it in candidates_for_extra:
+                    k = it["key"]
+                    lbl = f"{it['name']} [{it['unit']}]" if it["unit"] else it["name"]
+                    act = self._xy_extra_menu.addAction(_color_dot_icon(it["color"], 10), lbl)
+                    act.setCheckable(True)
+                    act.setChecked(k in extra_set)
+                    act.toggled.connect(
+                        lambda checked, key=k: self.toggle_xy_extra_y(key, bool(checked))
+                    )
+                if extra_y:
+                    self._xy_extra_menu.addSeparator()
+                    act_clear = self._xy_extra_menu.addAction("仅保留主 Y 信号")
+                    act_clear.triggered.connect(self.clear_xy_extra_y)
+            self.btn_xy_bar_extra_y.setText(
+                f"叠加 +{len(extra_y)} ▾" if extra_y else "+ 叠加 Y ▾"
+            )
+
+            for idx in range(self.combo_xy_bar_style.count()):
+                if self.combo_xy_bar_style.itemData(idx) == self._xy_style:
+                    self.combo_xy_bar_style.setCurrentIndex(idx)
+                    break
+            for idx in range(self.combo_xy_bar_align.count()):
+                if self.combo_xy_bar_align.itemData(idx) == self._xy_align:
+                    self.combo_xy_bar_align.setCurrentIndex(idx)
+                    break
+        finally:
+            self._xy_bar_guard = False
+        self._sync_mode_buttons()
 
     def _series_picker_items(self) -> list[dict]:
         items: list[dict] = []
@@ -10887,7 +11988,7 @@ class PreviewWorkspace(QWidget):
             items.append({
                 "key": key,
                 "name": str(meta.get("signal") or key),
-                "unit": (meta.get("unit") or "").strip(),
+                "unit": self.canvas.effective_unit(key),
                 "color": style.color,
             })
         return items
@@ -10897,7 +11998,7 @@ class PreviewWorkspace(QWidget):
         for ln in self.canvas.reference_lines():
             meta = self.canvas._signal_meta.get(ln.target_key) or {}  # noqa: SLF001
             t_lbl = str(meta.get("signal") or ln.target_key) if ln.target_key else "全局"
-            unit = str(meta.get("unit") or "").strip()
+            unit = self.canvas.effective_unit(ln.target_key) if ln.target_key else ""
             rows.append({
                 "id": ln.id,
                 "target_key": ln.target_key,
@@ -10956,9 +12057,56 @@ class PreviewWorkspace(QWidget):
             self._emit_settings()
 
     def _on_delete_ref_line_requested(self, line_id: str) -> None:
+        existing = next((ln for ln in self.canvas.reference_lines() if ln.id == line_id), None)
         if self.canvas.remove_reference_line(line_id):
             self._sync_ref_lines_panel()
             self._emit_settings()
+            if existing is not None:
+                self.ref_line_deleted.emit(existing)
+
+    def set_signal_display_override(
+        self,
+        key: str,
+        *,
+        unit_override: object = ...,
+        decimals_override: object = ...,
+    ) -> None:
+        """按信号覆盖显示单位与小数位数，并刷新画布、图例、参考线与 X-Y 视图。"""
+        self.canvas.set_signal_display_override(
+            key,
+            unit_override=unit_override,
+            decimals_override=decimals_override,
+        )
+        self._sync_style_drawer()
+        self._update_inline_notice()
+        if self._x_mode == "xy" and self.has_data():
+            self._refresh_xy_view(reset_view=False)
+        self._emit_plot_state()
+        self._emit_settings()
+
+    def _on_display_settings_requested(self, key: str) -> None:
+        if not key:
+            return
+        meta = self.canvas._signal_meta.get(key) or {}  # noqa: SLF001
+        li = self.selected_panel._items_by_key.get(key)  # noqa: SLF001
+        sig_name = str(meta.get("signal") or (li.data(_SEL_NAME_ROLE) if li is not None else "") or key)
+        orig_unit = self.canvas.original_unit(key)
+        if not orig_unit and li is not None and key not in self.canvas._unit_overrides:  # noqa: SLF001
+            orig_unit = str(li.data(_SEL_UNIT_ROLE) or "").strip()
+        cur_unit_ov = self.canvas._unit_overrides.get(key)  # noqa: SLF001
+        cur_dec = self.canvas.effective_decimals(key)
+        dlg = SignalDisplayDialog(
+            signal_name=sig_name,
+            original_unit=orig_unit,
+            current_unit_override=cur_unit_ov,
+            current_decimals=cur_dec,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            unit_ov, dec_ov = dlg.result_overrides()
+            self.set_signal_display_override(
+                key, unit_override=unit_ov, decimals_override=dec_ov
+            )
 
     # ------------------------------------------------- Common Axis 分组共轴 ----
     def group_map_for_legend(self) -> dict[str, tuple[str, str]]:
@@ -11100,59 +12248,157 @@ class PreviewWorkspace(QWidget):
 
     def set_x_mode(self, mode: str) -> None:
         target = "xy" if str(mode) == "xy" else "time"
-        if target == self._x_mode and (not self.has_data() or self._stage_stack.currentIndex() == (2 if target == "xy" else 1)):
-            return
         self._x_mode = target
         self.axis_view_panel.set_state(x_mode=target)
+        self._sync_mode_buttons()
         if self.has_data():
             if target == "xy":
-                vis = self.canvas.visible_keys()
-                if not self._xy_x_key or self._xy_x_key not in vis:
-                    self._xy_x_key = vis[0] if vis else None
+                self._resolve_xy_selection()
                 self._stage_stack.setCurrentWidget(self.xy_canvas)
+                self._sync_xy_controls()
                 self._refresh_xy_view(reset_view=True)
             else:
+                self._xy_bar.setVisible(False)
                 self._stage_stack.setCurrentWidget(self.scroll)
                 self.canvas.update()
+        else:
+            self._xy_bar.setVisible(False)
         self._update_minimap_visibility()
 
     def set_xy_signal(self, x_key: str) -> None:
+        """设置 X-Y 模式的 X 轴信号；若与当前主 Y 相同则自动互换，保持直观可用。"""
         key = str(x_key or "").strip()
         if not key:
             return
+        prev_x = self._xy_x_key
+        if self._xy_y_keys and self._xy_y_keys[0] == key and prev_x and prev_x != key:
+            self._xy_y_keys[0] = prev_x
+        else:
+            self._xy_y_keys = [k for k in self._xy_y_keys if k != key]
         self._xy_x_key = key
+        self._sync_xy_controls()
         if self._x_mode == "xy" and self.has_data():
             self._refresh_xy_view(reset_view=True)
 
+    def set_xy_y_signal(self, y_key: str) -> None:
+        """直接设置 X-Y 模式的主 Y 轴信号；若与当前 X 相同则自动互换。"""
+        key = str(y_key or "").strip()
+        if not key:
+            return
+        prev_primary_y = self._xy_y_keys[0] if self._xy_y_keys else None
+        extras = [k for k in self._xy_y_keys[1:] if k != key]
+        if self._xy_x_key == key and prev_primary_y and prev_primary_y != key:
+            self._xy_x_key = prev_primary_y
+            extras = [k for k in extras if k != prev_primary_y]
+        self._xy_y_keys = [key, *extras]
+        self._sync_xy_controls()
+        if self._x_mode == "xy" and self.has_data():
+            self._refresh_xy_view(reset_view=True)
+
+    def toggle_xy_extra_y(self, y_key: str, enabled: bool) -> None:
+        """在当前主 Y 基础上叠加/移除额外 Y 轴信号。"""
+        key = str(y_key or "").strip()
+        if not key or key == self._xy_x_key:
+            return
+        if not self._xy_y_keys:
+            if enabled:
+                self._xy_y_keys = [key]
+        else:
+            primary = self._xy_y_keys[0]
+            extras = [k for k in self._xy_y_keys[1:] if k != key]
+            if enabled and key != primary:
+                extras.append(key)
+            self._xy_y_keys = [primary, *extras]
+        self._sync_xy_controls()
+        if self._x_mode == "xy" and self.has_data():
+            self._refresh_xy_view(reset_view=False)
+
+    def clear_xy_extra_y(self) -> None:
+        if len(self._xy_y_keys) > 1:
+            self._xy_y_keys = [self._xy_y_keys[0]]
+            self._sync_xy_controls()
+            if self._x_mode == "xy" and self.has_data():
+                self._refresh_xy_view(reset_view=False)
+
+    def swap_xy_signals(self) -> None:
+        """一键互换 X 轴与主 Y 轴信号。"""
+        x_key, y_keys = self._resolve_xy_selection()
+        if not x_key or not y_keys:
+            return
+        primary_y = y_keys[0]
+        extras = [k for k in y_keys[1:] if k != x_key]
+        self._xy_x_key = primary_y
+        self._xy_y_keys = [x_key, *extras]
+        self._sync_xy_controls()
+        if self._x_mode == "xy" and self.has_data():
+            self._refresh_xy_view(reset_view=True)
+
+    def _on_xy_bar_x_changed(self, index: int) -> None:
+        if self._xy_bar_guard:
+            return
+        val = str(self.combo_xy_bar_x.itemData(index) or "")
+        if val:
+            self.set_xy_signal(val)
+
+    def _on_xy_bar_y_changed(self, index: int) -> None:
+        if self._xy_bar_guard:
+            return
+        val = str(self.combo_xy_bar_y.itemData(index) or "")
+        if val:
+            self.set_xy_y_signal(val)
+
+    def _on_xy_bar_style_changed(self, index: int) -> None:
+        if self._xy_bar_guard:
+            return
+        val = str(self.combo_xy_bar_style.itemData(index) or "scatter")
+        self.set_xy_style(val)
+
+    def _on_xy_bar_align_changed(self, index: int) -> None:
+        if self._xy_bar_guard:
+            return
+        val = str(self.combo_xy_bar_align.itemData(index) or "zoh")
+        self.set_xy_align(val)
+
+    def _on_set_xy_x_from_menu(self, key: str) -> None:
+        self.set_xy_signal(key)
+        self.set_x_mode("xy")
+
+    def _on_set_xy_y_from_menu(self, key: str) -> None:
+        self.set_xy_y_signal(key)
+        self.set_x_mode("xy")
+
     def set_xy_align(self, align_mode: str) -> None:
         self._xy_align = "linear" if str(align_mode) == "linear" else "zoh"
+        self._sync_xy_controls()
         if self._x_mode == "xy" and self.has_data():
             self._refresh_xy_view(reset_view=False)
 
     def set_xy_style(self, style: str) -> None:
         self._xy_style = "line" if str(style) == "line" else "scatter"
         self.xy_canvas.set_draw_style(self._xy_style)
+        self._sync_xy_controls()
 
     def _refresh_xy_view(self, *, reset_view: bool = False) -> None:
         """从 Rust 帧缓存（或静态数据）读取对齐后的 X-Y 数据并更新 XyPlotCanvas。"""
         if not self.has_data():
             return
-        vis = self.canvas.visible_keys()
-        if not vis:
+        x_key, y_keys = self._resolve_xy_selection()
+        if not x_key or not y_keys:
+            msg = (
+                "当前仅加载了 1 个信号 · 请至少勾选 2 个信号，再分别选择 X 轴与 Y 轴信号"
+                if len(self.canvas.keys()) == 1
+                else "请在上方分别选择 X 轴信号与 Y 轴信号"
+            )
             self.xy_canvas.set_xy_data(
                 x_label="", x_unit="", series=[],
                 draw_style=self._xy_style, align_mode=self._xy_align,
                 ref_lines=self.canvas.reference_lines(), reset_view=reset_view,
+                empty_message=msg,
             )
             return
-        x_key = self._xy_x_key if (self._xy_x_key in vis) else vis[0]
-        self._xy_x_key = x_key
-        y_keys = [k for k in vis if k != x_key]
-        if not y_keys:
-            y_keys = [x_key]
         x_meta = self.canvas._signal_meta.get(x_key) or {}  # noqa: SLF001
         x_label = str(x_meta.get("signal") or x_key)
-        x_unit = str(x_meta.get("unit") or "").strip()
+        x_unit = self.canvas.effective_unit(x_key)
 
         t0, t1 = float(self.canvas._view[0]), float(self.canvas._view[1])  # noqa: SLF001
         raw_series: list[dict] = []
@@ -11170,7 +12416,7 @@ class PreviewWorkspace(QWidget):
                     raw_series.append({
                         "key": yk,
                         "name": str(ym.get("signal") or yk),
-                        "unit": str(ym.get("unit") or "").strip(),
+                        "unit": self.canvas.effective_unit(yk),
                         "color": st.color,
                         "width": float(st.line_width),
                         "x": list(item.get("x") or []),
@@ -11204,7 +12450,7 @@ class PreviewWorkspace(QWidget):
                     raw_series.append({
                         "key": yk,
                         "name": str(ym.get("signal") or yk),
-                        "unit": str(ym.get("unit") or "").strip(),
+                        "unit": self.canvas.effective_unit(yk),
                         "color": st.color,
                         "width": float(st.line_width),
                         "x": xs_out,
@@ -11240,6 +12486,35 @@ class PreviewWorkspace(QWidget):
         self.curve_popover.style_panel.sync_series_state(key, line_style=style)
         self._emit_plot_state()
         self._emit_settings()
+
+    def _on_style_pen_style_changed(self, key: str, pen_style: str) -> None:
+        self.canvas.set_series_pen_style(key, pen_style)
+        self.style_drawer.sync_series_state(key, pen_style=pen_style)
+        self.curve_popover.style_panel.sync_series_state(key, pen_style=pen_style)
+        self._emit_settings()
+
+    def palette_id(self) -> str:
+        return self._palette_id
+
+    def apply_palette(self, palette_id: str, *, recolor_all: bool = False) -> str:
+        """切换曲线配色方案；``recolor_all=True`` 时重新着色全部曲线。"""
+        pid = self.canvas.set_palette(palette_id, recolor_all=recolor_all)
+        self._palette_id = pid
+        self.axis_view_panel.set_palette_id(pid)
+        self.style_drawer.set_palette_id(pid)
+        self.curve_popover.style_panel.set_palette_id(pid)
+        self._sync_style_drawer()
+        if recolor_all:
+            if self._overview_populated and self.canvas.is_full_view():
+                self.minimap.set_overview(self.canvas.overview_series(3))
+            if self._x_mode == "xy":
+                self._refresh_xy_view(reset_view=False)
+            self._emit_plot_state()
+        self._emit_settings()
+        return pid
+
+    def _on_palette_changed(self, palette_id: str, recolor_all: bool) -> None:
+        self.apply_palette(palette_id, recolor_all=bool(recolor_all))
 
     def _on_style_line_width_changed(self, key: str, width: float) -> None:
         self.canvas.set_series_line_width(key, width)
@@ -11414,6 +12689,7 @@ class PreviewWorkspace(QWidget):
     def set_session(self, session, info: dict, stats: list[dict] | None = None,
                     config: dict | None = None,
                     initial_keys: list[str] | None = None, *,
+                    active_tab_keys: list[str] | None = None,
                     format_meta: dict | None = None,
                     settings: dict | None = None,
                     time_format: str | None = None,
@@ -11445,6 +12721,11 @@ class PreviewWorkspace(QWidget):
         self._stale_bar.setVisible(False)
 
         allowed = self._allowed_keys()
+        if active_tab_keys is not None:
+            info_keys = {str(s.get("key") or "") for s in (self._info.get("signals") or [])}
+            tab_filtered = [k for k in active_tab_keys if k in info_keys]
+            if tab_filtered:
+                allowed = tab_filtered
         first = [key for key in self._initial_keys if key in set(allowed)]
         if not first:
             first = allowed[:WORKSPACE_DEFAULT_MAX_VISIBLE]
@@ -11475,6 +12756,7 @@ class PreviewWorkspace(QWidget):
         self._update_minimap_visibility()
         self._schedule_prefetch_poll()
         self._activate_keys(self.canvas.visible_keys())
+        self.materialize_computed_signals()
         self._emit_plot_state()
         self._emit_settings()
 
@@ -11563,6 +12845,7 @@ class PreviewWorkspace(QWidget):
         self.canvas.clear_data()
         self.minimap.clear_overview()
         self.minimap.setVisible(False)
+        self._xy_bar.setVisible(False)
         self.banner.setVisible(False)
         self._stale_bar.setVisible(False)
         self._inline_notice.setVisible(False)
@@ -11732,7 +13015,8 @@ class PreviewWorkspace(QWidget):
         for idx, k in enumerate(valid_ordered):
             self.canvas._signal_meta[k] = sig_by_key[k]  # noqa: SLF001
             if k not in self.canvas._styles:  # noqa: SLF001
-                self.canvas._styles[k] = SeriesStyle(series_color(len(self.canvas._styles) + idx))  # noqa: SLF001
+                col, pen = series_color_and_pen(len(self.canvas._styles) + idx, self._palette_id)
+                self.canvas._styles[k] = SeriesStyle(col, pen_style=pen)  # noqa: SLF001
             if vis_pref is not None:
                 new_vis_map[k] = k in vis_pref
             elif k in old_set:
@@ -11768,6 +13052,113 @@ class PreviewWorkspace(QWidget):
         self._update_inline_notice()
         self._emit_settings()
 
+    def capture_tab_snapshot(
+        self,
+        tab: view_tabs.ViewTabState,
+        *,
+        selected_keys: list[str],
+        pre_load_visible: dict[str, bool],
+    ) -> None:
+        """将当前画布与视图设置快照写入指定标签页对象。"""
+        tab.selected_keys = list(selected_keys)
+        tab.pre_load_visible = {str(k): bool(v) for k, v in pre_load_visible.items()}
+        tab.plot_settings = self.plot_settings()
+        tab.x_mode = self._x_mode
+        tab.xy_x_key = self._xy_x_key
+        tab.xy_y_keys = list(self._xy_y_keys)
+        tab.xy_align = self._xy_align
+        tab.xy_style = self._xy_style
+        if self.has_data():
+            tab.viewport = [float(self.canvas._view[0]), float(self.canvas._view[1])]  # noqa: SLF001
+            tab.y_overrides = {
+                k: [float(lo), float(hi)]
+                for k, (lo, hi) in self.canvas._y_override.items()  # noqa: SLF001
+            }
+
+    def apply_tab_state(
+        self,
+        tab: view_tabs.ViewTabState,
+        *,
+        link_time_axis: bool = False,
+        linked_viewport: list[float] | None = None,
+    ) -> None:
+        """切换到指定标签页（共享 PlotSession，仅对当前标签页可见信号懒加载金字塔）。"""
+        ps = dict(tab.plot_settings or {})
+        self._solo_backup = None
+        self._solo_key = None
+
+        # 先清空属于上一个标签页的参考线、共轴组与单位覆盖，避免串页
+        self.canvas.set_reference_lines([])
+        self.canvas.set_axis_groups({})
+        self.canvas.set_unit_overrides({})
+        self.canvas.set_decimals_overrides({})
+        self.canvas._y_override.clear()  # noqa: SLF001
+        self._computed_specs.clear()
+        self._computed_errors.clear()
+
+        if self._session is not None:
+            keys = list(tab.selected_keys or [])
+            if not keys:
+                # 保持共享 PlotSession 存活，仅清空画布可见信号
+                old_keys = list(self.canvas.keys())
+                if old_keys:
+                    self._deactivate_keys(old_keys)
+                self.canvas._keys = []  # noqa: SLF001
+                self.canvas._visible = {}  # noqa: SLF001
+                self.canvas._cache.clear()  # noqa: SLF001
+                self.canvas._geometry.clear()  # noqa: SLF001
+                self.canvas._backing_pixmap = None  # noqa: SLF001
+                self.canvas._invalidate_layout()  # noqa: SLF001
+                self.canvas.set_empty_message("当前标签页暂无信号 · 请在左侧 DBC 树勾选或拖入信号")
+                self.apply_plot_settings(ps)
+                self._sync_style_drawer()
+                self._update_inline_notice()
+                self.canvas.update()
+                self._emit_plot_state()
+                return
+
+            pref_vis = ps.get("visible")
+            if not isinstance(pref_vis, list):
+                pref_vis = [k for k in keys if tab.pre_load_visible.get(k, True)]
+                if not pref_vis:
+                    pref_vis = keys[:WORKSPACE_DEFAULT_MAX_VISIBLE]
+            sel_dict = view_tabs.selection_dict_from_keys(keys)
+            self.sync_selected_keys_incremental(sel_dict, keys, preferred_visible=pref_vis)
+            self.apply_plot_settings(ps)
+            # 恢复 Y 覆盖
+            for k, lohi in (tab.y_overrides or {}).items():
+                if isinstance(lohi, (list, tuple)) and len(lohi) == 2 and k in self.canvas._signal_meta:  # noqa: SLF001
+                    self.canvas.set_y_override(k, float(lohi[0]), float(lohi[1]))
+            # 恢复或联动时间视窗
+            target_vp = linked_viewport if (link_time_axis and linked_viewport) else tab.viewport
+            if target_vp and len(target_vp) == 2:
+                f0, f1 = self.canvas._full  # noqa: SLF001
+                t0 = max(f0, min(f1, float(target_vp[0])))
+                t1 = max(f0, min(f1, float(target_vp[1])))
+                if t1 > t0:
+                    self.canvas._view = [t0, t1]  # noqa: SLF001
+                    self.canvas._emit_viewport()  # noqa: SLF001
+                    self.canvas.request_view(coarse=False)
+            self._xy_x_key = tab.xy_x_key
+            self._xy_y_keys = list(tab.xy_y_keys or [])
+            self._xy_align = tab.xy_align
+            self._xy_style = tab.xy_style
+            self.set_x_mode(tab.x_mode)
+            self.materialize_computed_signals()
+            self._sync_style_drawer()
+            self._update_inline_notice()
+            self._update_minimap_visibility()
+            self._emit_plot_state()
+        else:
+            # 尚未打开会话：仅应用模式/配色/参考线/单位覆盖等视图配置
+            self.apply_plot_settings(ps)
+            self._xy_x_key = tab.xy_x_key
+            self._xy_y_keys = list(tab.xy_y_keys or [])
+            self._xy_align = tab.xy_align
+            self._xy_style = tab.xy_style
+            self._x_mode = "xy" if tab.x_mode == "xy" else "time"
+            self._sync_xy_controls()
+
     def set_sidebar_open(self, is_open: bool) -> None:
         self.btn_sidebar.blockSignals(True)
         try:
@@ -11794,16 +13185,25 @@ class PreviewWorkspace(QWidget):
     # --------------------------------------------------- 模式 / 时间口径 ----
     def _sync_mode_buttons(self) -> None:
         current = self.canvas.mode
+        is_xy = self._x_mode == "xy"
         for mode_val, btn in self._mode_buttons.items():
             btn.blockSignals(True)
             try:
-                btn.setChecked(mode_val == current)
+                btn.setChecked((not is_xy) and mode_val == current)
             finally:
                 btn.blockSignals(False)
+        if hasattr(self, "_btn_xy_mode"):
+            self._btn_xy_mode.blockSignals(True)
+            try:
+                self._btn_xy_mode.setChecked(is_xy)
+            finally:
+                self._btn_xy_mode.blockSignals(False)
 
     def apply_mode(self, mode: str) -> None:
-        """纯布局切换模式（0 次 view() 取数）。"""
+        """纯布局切换模式（0 次 view() 取数）；若当前在 X-Y 模式则同步切回时间轴模式。"""
         self.canvas.set_mode(mode)
+        if self._x_mode == "xy":
+            self.set_x_mode("time")
         self._sync_mode_buttons()
         self._update_inline_notice()
         self._emit_settings()
@@ -12222,9 +13622,13 @@ class PreviewWorkspace(QWidget):
                     t_out = _format_csv_timestamp(t, tf, raw_min, t_min_str)
                     row: list = [t_out]
                     for _k, c in caches:
-                        row.append(c.mins[idx] if idx < len(c.mins) else "")
-                        row.append(c.maxs[idx] if idx < len(c.maxs) else "")
-                        row.append(c.means[idx] if idx < len(c.means) else "")
+                        dec_k = self.canvas.effective_decimals(_k)
+                        for arr in (c.mins, c.maxs, c.means):
+                            v = arr[idx] if idx < len(arr) else ""
+                            if dec_k is not None and isinstance(v, (int, float)) and _finite(v):
+                                row.append(f"{float(v):.{dec_k}f}")
+                            else:
+                                row.append(v)
                     writer.writerow(row)
             tf_label = dict((v, lbl) for lbl, v in TIME_FORMAT_CHOICES).get(tf, tf)
             dlg.mark_done(target, f"CSV 导出完成（{total_rows:,} 行 · 时间口径：{tf_label}）")
@@ -12233,14 +13637,163 @@ class PreviewWorkspace(QWidget):
         if headless:
             dlg.close()
 
+    # ------------------------------------------------- 计算信号 (Rust 原始样本) ----
+    def computed_specs(self) -> list[computed_expr.ComputedSignalSpec]:
+        return list(self._computed_specs.values())
+
+    def computed_spec(self, key: str) -> computed_expr.ComputedSignalSpec | None:
+        return self._computed_specs.get(str(key or ""))
+
+    def computed_error(self, key: str) -> str:
+        return self._computed_errors.get(str(key or ""), "")
+
+    def computed_dependency_keys(self, *, catalog_keys: list[str] | None = None) -> list[str]:
+        """收集全部已注册计算信号引用的原始输入信号 key（确保建帧缓存时全部落盘）。"""
+        deps: list[str] = []
+        seen: set[str] = set()
+        for spec in self._computed_specs.values():
+            try:
+                _js, refs, _miss = computed_expr.build_rust_spec_json(spec, catalog_keys=catalog_keys)
+            except computed_expr.ExprCompileError:
+                refs = list(spec.vars.values())
+            for r in refs:
+                if r and not r.startswith("calc/") and r not in seen:
+                    seen.add(r)
+                    deps.append(r)
+        return deps
+
+    def register_computed_signal(
+        self,
+        spec: computed_expr.ComputedSignalSpec,
+        *,
+        catalog_keys: list[str] | None = None,
+        emit_change: bool = True,
+    ) -> tuple[bool, str]:
+        """注册或更新计算信号；若已有活跃 PlotSession 则立刻在 Rust 侧求值并绘出曲线。"""
+        self._computed_specs[spec.key] = spec
+        self._computed_errors.pop(spec.key, None)
+        if self._session is None or not hasattr(self._session, "add_computed_signal"):
+            if emit_change:
+                self._emit_settings()
+            return True, ""
+
+        cat_keys = list(catalog_keys or [])
+        if not cat_keys:
+            cat_keys = [
+                str(s.get("key") or "")
+                for s in (self._info.get("signals") or [])
+                if s.get("key")
+            ]
+        for k in self._computed_specs:
+            if k not in cat_keys:
+                cat_keys.append(k)
+        try:
+            spec_json, _refs, missing = computed_expr.build_rust_spec_json(
+                spec, catalog_keys=cat_keys
+            )
+            if missing:
+                reason = f"缺少输入信号：{', '.join(missing)}"
+                self._computed_errors[spec.key] = reason
+                if emit_change:
+                    self._emit_settings()
+                return False, reason
+            res = self._session.add_computed_signal(spec_json)
+        except Exception as exc:  # noqa: BLE001
+            reason = str(exc)
+            self._computed_errors[spec.key] = reason
+            if emit_change:
+                self._emit_settings()
+            return False, reason
+
+        self._computed_errors.pop(spec.key, None)
+        self.canvas._signal_meta[spec.key] = {  # noqa: SLF001
+            "key": spec.key,
+            "channel": 0,
+            "message": "计算信号",
+            "signal": spec.name,
+            "unit": spec.unit,
+            "cached": True,
+            "computed": True,
+            "expr": spec.expr,
+        }
+        self.canvas._stats[spec.key] = {  # noqa: SLF001
+            "key": spec.key,
+            "count": int(res.get("count") or 0),
+            "vmin": res.get("vmin"),
+            "vmax": res.get("vmax"),
+            "mean": res.get("mean"),
+            "first": res.get("first"),
+            "last": res.get("last"),
+        }
+        if spec.key not in self.canvas._keys:  # noqa: SLF001
+            self.canvas._keys.append(spec.key)  # noqa: SLF001
+        if spec.key not in self.canvas._styles:  # noqa: SLF001
+            col, pen = series_color_and_pen(len(self.canvas._styles), self._palette_id)  # noqa: SLF001
+            self.canvas._styles[spec.key] = SeriesStyle(col, pen_style=pen)  # noqa: SLF001
+        self.canvas._visible[spec.key] = True  # noqa: SLF001
+        self.canvas._active_keys.add(spec.key)  # noqa: SLF001
+        self.canvas._cache.pop(spec.key, None)  # noqa: SLF001
+        self.canvas._geometry.pop(spec.key, None)  # noqa: SLF001
+        self.canvas._invalidate_layout()  # noqa: SLF001
+        self.canvas._update_min_height()  # noqa: SLF001
+        self.canvas.request_view(coarse=False)
+        self._sync_style_drawer()
+        self._update_inline_notice()
+        if self._x_mode == "xy":
+            self._refresh_xy_view(reset_view=False)
+        if emit_change:
+            self._emit_plot_state()
+            self._emit_settings()
+        return True, ""
+
+    def remove_computed_signal(self, key: str) -> bool:
+        existed = self._computed_specs.pop(str(key or ""), None) is not None
+        self._computed_errors.pop(str(key or ""), None)
+        if self._session is not None and hasattr(self._session, "remove_computed_signal"):
+            try:
+                self._session.remove_computed_signal(str(key))
+            except Exception:  # noqa: BLE001
+                pass
+        if key in self.canvas._keys:  # noqa: SLF001
+            self.canvas._keys = [k for k in self.canvas._keys if k != key]  # noqa: SLF001
+        self.canvas._visible.pop(key, None)  # noqa: SLF001
+        self.canvas._active_keys.discard(key)  # noqa: SLF001
+        self.canvas._signal_meta.pop(key, None)  # noqa: SLF001
+        self.canvas._stats.pop(key, None)  # noqa: SLF001
+        self.canvas._cache.pop(key, None)  # noqa: SLF001
+        self.canvas._geometry.pop(key, None)  # noqa: SLF001
+        self.canvas._y_override.pop(key, None)  # noqa: SLF001
+        self.canvas._invalidate_layout()  # noqa: SLF001
+        self.canvas._update_min_height()  # noqa: SLF001
+        self.canvas.update()
+        self._sync_style_drawer()
+        self._update_inline_notice()
+        self._emit_plot_state()
+        self._emit_settings()
+        return existed
+
+    def materialize_computed_signals(self, *, catalog_keys: list[str] | None = None) -> None:
+        """在会话建立或切换标签页后，将全部已定义的计算信号物化到 Rust 会话中。"""
+        if not self._computed_specs or self._session is None:
+            return
+        for spec in list(self._computed_specs.values()):
+            self.register_computed_signal(spec, catalog_keys=catalog_keys, emit_change=False)
+
     def plot_settings(self) -> dict:
-        styles = {key: {"color": style.color, "line": style.line_style}
-                  for key, style in self.canvas._styles.items()}  # noqa: SLF001
+        styles: dict[str, dict] = {}
+        for key, style in self.canvas._styles.items():  # noqa: SLF001
+            entry: dict = {"color": style.color, "line": style.line_style}
+            if getattr(style, "pen_style", "solid") != "solid":
+                entry["pen"] = style.pen_style
+            if getattr(style, "custom_color", False):
+                entry["custom"] = True
+            styles[key] = entry
         line_widths = {key: round(float(style.line_width), 2)
                        for key, style in self.canvas._styles.items()  # noqa: SLF001
                        if abs(float(style.line_width) - 1.5) > 1e-3}
         result = {
             "mode": self.canvas.mode,
+            "palette_id": self.canvas.palette_id(),
             "styles": styles,
             "visible": self.canvas.visible_keys(),
             "order": self.canvas.keys(),
@@ -12260,11 +13813,26 @@ class PreviewWorkspace(QWidget):
         }
         if outlier_filters:
             result["outlier_filters"] = outlier_filters
+        unit_ov = self.canvas.unit_overrides()
+        if unit_ov:
+            result["unit_overrides"] = unit_ov
+        dec_ov = self.canvas.decimals_overrides()
+        if dec_ov:
+            result["decimals_overrides"] = dec_ov
+        if self._computed_specs:
+            result["computed_signals"] = [s.to_dict() for s in self._computed_specs.values()]
         return result
 
     def apply_plot_settings(self, settings: dict | None) -> None:
         if not isinstance(settings, dict):
             return
+        pal_id = settings.get("palette_id")
+        if isinstance(pal_id, str) and pal_id.strip():
+            self._palette_id = color_palettes.get_palette(pal_id).id
+            self.canvas._palette_id = self._palette_id  # noqa: SLF001
+            self.axis_view_panel.set_palette_id(self._palette_id)
+            self.style_drawer.set_palette_id(self._palette_id)
+            self.curve_popover.style_panel.set_palette_id(self._palette_id)
         mode = settings.get("mode")
         if mode in {value for _label, value in DISPLAY_MODES}:
             self.canvas.set_mode(str(mode))
@@ -12281,11 +13849,25 @@ class PreviewWorkspace(QWidget):
             for k, spec in settings["outlier_filters"].items():
                 if k in self.canvas._signal_meta and isinstance(spec, dict):  # noqa: SLF001
                     self.canvas.set_signal_outlier_filter(str(k), spec)
+        if "unit_overrides" in settings and isinstance(settings.get("unit_overrides"), dict):
+            self.canvas.set_unit_overrides(settings["unit_overrides"])
+        if "decimals_overrides" in settings and isinstance(settings.get("decimals_overrides"), dict):
+            self.canvas.set_decimals_overrides(settings["decimals_overrides"])
+        if "computed_signals" in settings and isinstance(settings.get("computed_signals"), list):
+            self._computed_specs.clear()
+            self._computed_errors.clear()
+            for raw_cs in settings["computed_signals"]:
+                parsed_cs = computed_expr.ComputedSignalSpec.from_dict(raw_cs)
+                if parsed_cs is not None:
+                    self._computed_specs[parsed_cs.key] = parsed_cs
+            if self._session is not None:
+                self.materialize_computed_signals()
         self.canvas._apply_settings_to_style(settings)  # noqa: SLF001
         self._sync_mode_buttons()
         self._sync_style_drawer()
         self._update_inline_notice()
-        self._activate_keys(self.canvas.visible_keys())
+        if self.has_data():
+            self._activate_keys(self.canvas.visible_keys())
         self.canvas.update()
         self._emit_plot_state()
 
@@ -12401,10 +13983,7 @@ class PreviewWorkspace(QWidget):
     # --------------------------------------------------- 主题刷新 ----
     def apply_theme(self) -> None:
         pal = theme_tokens.current()
-        for style in self.canvas._styles.values():  # noqa: SLF001
-            new_color = _remap_theme_color(style.color)
-            if new_color != style.color:
-                style.color = new_color
+        self.canvas.remap_palette_for_theme()
 
         # 刷新图标（统一放大至 15–16px，纯图标按钮零横向 padding 避免被挤扁）
         self.btn_sidebar.setIcon(ui_icons.icon("panel-left", size=16))
@@ -12478,6 +14057,7 @@ class PreviewWorkspace(QWidget):
             f"QFrame#previewRightPane {{ background: {pal.surface}; border-left: 1px solid {pal.border}; }}"
         )
 
+        self.tab_strip.apply_theme()
         self.minimap.apply_theme()
         self.selected_panel.apply_theme()
         self.axis_view_panel.apply_theme()

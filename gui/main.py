@@ -25,6 +25,7 @@ import json
 import logging
 import math
 import os
+import platform
 import re
 import shutil
 import struct
@@ -55,12 +56,17 @@ try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path �
     from check_delegate import (
         CheckStateDelegate, PLOT_COLOR_ROLE, PLOT_VIS_ROLE, RIGHT_FRAMES_ROLE, RIGHT_META_ROLE,
     )
+    import computed_expr
     import icons as ui_icons
+    import palettes as color_palettes
     import presets as preset_store
+    import signal_history
     import theme_tokens
     import ui_kit
+    import updater as app_updater
+    import view_tabs
     from plot_view import (
-        ExportProgressDialog, PreviewWindow, PreviewWorkspace, SIGNAL_DRAG_MIME,
+        ExportProgressDialog, PreviewWindow, PreviewWorkspace, ReferenceLine, SIGNAL_DRAG_MIME,
         SelectedSignalsPanel, TriStateCheckBox, WORKSPACE_DEFAULT_MAX_VISIBLE,
     )
     import report_html as report_builder
@@ -69,12 +75,17 @@ except ImportError:  # 作为包导入（gui.main）时
     from gui.check_delegate import (
         CheckStateDelegate, PLOT_COLOR_ROLE, PLOT_VIS_ROLE, RIGHT_FRAMES_ROLE, RIGHT_META_ROLE,
     )
+    from gui import computed_expr
     from gui import icons as ui_icons
+    from gui import palettes as color_palettes
     from gui import presets as preset_store
+    from gui import signal_history
     from gui import theme_tokens
     from gui import ui_kit
+    from gui import updater as app_updater
+    from gui import view_tabs
     from gui.plot_view import (
-        ExportProgressDialog, PreviewWindow, PreviewWorkspace, SIGNAL_DRAG_MIME,
+        ExportProgressDialog, PreviewWindow, PreviewWorkspace, ReferenceLine, SIGNAL_DRAG_MIME,
         SelectedSignalsPanel, TriStateCheckBox, WORKSPACE_DEFAULT_MAX_VISIBLE,
     )
     from gui import report_html as report_builder
@@ -95,7 +106,41 @@ else:
 KERNEL_READY: bool = core is not None
 
 # ------------------------------------------------------------------- 常量 ----
-APP_TITLE = "Fast BLF Converter · 多核 BLF 极速转换"
+APP_TITLE = "Fast BLF Converter"
+GITHUB_REPO_URL = "https://github.com/nevergow/fast-blf-converter"
+_CACHED_APP_VERSION: str | None = None
+
+
+def app_version() -> str:
+    """返回应用版本号（单一真相源：Cargo.toml → fast_blf_core.version()）。"""
+    global _CACHED_APP_VERSION
+    if _CACHED_APP_VERSION is not None:
+        return _CACHED_APP_VERSION
+    if KERNEL_READY and core is not None:
+        try:
+            ver = str(core.version() or "").strip()
+            if ver:
+                _CACHED_APP_VERSION = ver
+                return ver
+        except Exception:  # noqa: BLE001
+            pass
+    # 开发态内核未编译时兜底读 Cargo.toml
+    try:
+        cargo = Path(__file__).resolve().parent.parent / "Cargo.toml"
+        if cargo.is_file():
+            m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo.read_text(encoding="utf-8"))
+            if m:
+                _CACHED_APP_VERSION = m.group(1).strip()
+                return _CACHED_APP_VERSION
+    except OSError:
+        pass
+    _CACHED_APP_VERSION = "—"
+    return _CACHED_APP_VERSION
+
+
+def window_title_with_version() -> str:
+    ver = app_version()
+    return f"{APP_TITLE} v{ver}" if ver and ver != "—" else APP_TITLE
 CHANNEL_CHOICES = ["Ch1", "Ch2", "Ch3", "Ch4", "Ch5", "Ch6", "Ch7", "Ch8"]
 #: Step 13：手动添加通道的统一文案（工具栏按钮 + 信号树空白处右键菜单共用）。
 ADD_CHANNEL_TEXT = "添加通道…"
@@ -1602,6 +1647,258 @@ class _PreviewBlfList(QListWidget):
             event.ignore()
 
 
+class PresetPickerDialog(QDialog):
+    """可搜索的配置预设选择器：显示名称、修改时间、DBC / 信号 / 标签页 / 参考线摘要。"""
+
+    def __init__(
+        self,
+        presets: list,
+        *,
+        title: str = "选择配置",
+        action_text: str = "确定",
+        preview_reader=None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(520, 400)
+        self.setMinimumSize(420, 300)
+        self._presets = list(presets or [])
+        self._filtered: list = []
+        self._selected_preset = None
+        self._meta_cache: dict[str, str] = {}
+        self._preview_reader = preview_reader
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        self.edit_search = QLineEdit(self)
+        self.edit_search.setPlaceholderText("搜索配置名、DBC 或导出格式…")
+        self.edit_search.setClearButtonEnabled(True)
+        root.addWidget(self.edit_search)
+
+        self.list_widget = QListWidget(self)
+        self.list_widget.setAlternatingRowColors(False)
+        self.list_widget.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        root.addWidget(self.list_widget, 1)
+
+        self.lbl_count = QLabel("", self)
+        self.lbl_count.setObjectName("hintLabel")
+        root.addWidget(self.lbl_count)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        self.btn_cancel = QPushButton("取消", self)
+        self.btn_cancel.setObjectName("ghostButton")
+        self.btn_cancel.setFixedHeight(30)
+        self.btn_ok = QPushButton(action_text, self)
+        self.btn_ok.setObjectName("inlineActionBtn")
+        self.btn_ok.setFixedHeight(30)
+        self.btn_ok.setDefault(True)
+        btn_row.addWidget(self.btn_cancel)
+        btn_row.addWidget(self.btn_ok)
+        root.addLayout(btn_row)
+
+        self.edit_search.textChanged.connect(self._rebuild_list)
+        self.list_widget.itemDoubleClicked.connect(lambda _it: self._accept_current())
+        self.list_widget.currentRowChanged.connect(self._sync_ok_state)
+        self.btn_cancel.clicked.connect(self.reject)
+        self.btn_ok.clicked.connect(self._accept_current)
+
+        self._rebuild_list("")
+
+    def _describe_preset(self, preset) -> tuple[str, str]:
+        cache_key = str(getattr(preset, "path", preset.name))
+        if cache_key in self._meta_cache:
+            return preset.display, self._meta_cache[cache_key]
+        dbc_cnt = len(getattr(preset, "dbc_by_channel", {}) or {})
+        sel = getattr(preset, "selected", {}) or {}
+        sig_cnt = sum(
+            len(sigs)
+            for msgs in sel.values()
+            if isinstance(msgs, dict)
+            for sigs in msgs.values()
+            if isinstance(sigs, list)
+        )
+        export = getattr(preset, "export", {}) or {}
+        fmt = str(export.get("export_format") or "csv").upper()
+        hz = export.get("resample_hz")
+        hz_txt = f" · {hz:g}Hz" if isinstance(hz, (int, float)) and hz > 0 else ""
+        parts = [f"DBC {dbc_cnt}", f"信号 {sig_cnt}"]
+        if callable(self._preview_reader):
+            try:
+                pv = self._preview_reader(preset.path) or {}
+            except Exception:  # noqa: BLE001
+                pv = {}
+            tabs = pv.get("tabs") if isinstance(pv.get("tabs"), list) else []
+            if len(tabs) > 1:
+                parts.append(f"标签页 {len(tabs)}")
+            refs = pv.get("reference_lines") if isinstance(pv.get("reference_lines"), list) else []
+            if refs:
+                parts.append(f"参考线 {len(refs)}")
+            calcs = pv.get("computed_signals") if isinstance(pv.get("computed_signals"), list) else []
+            if calcs:
+                parts.append(f"计算 {len(calcs)}")
+        parts.append(f"{fmt}{hz_txt}")
+        detail = " · ".join(parts)
+        self._meta_cache[cache_key] = detail
+        return preset.display, detail
+
+    def _rebuild_list(self, query: str) -> None:
+        needle = str(query or "").strip().lower()
+        self.list_widget.clear()
+        self._filtered = []
+        for preset in self._presets:
+            title_txt, detail_txt = self._describe_preset(preset)
+            dbc_names = " ".join(
+                os.path.basename(str(p)) for p in (getattr(preset, "dbc_by_channel", {}) or {}).values()
+            ).lower()
+            hay = f"{preset.name} {title_txt} {detail_txt} {dbc_names}".lower()
+            if needle and needle not in hay:
+                continue
+            self._filtered.append(preset)
+            item = QListWidgetItem(f"{title_txt}\n{detail_txt}")
+            item.setData(Qt.ItemDataRole.UserRole, preset)
+            item.setSizeHint(QSize(0, 46))
+            self.list_widget.addItem(item)
+        if self.list_widget.count() > 0:
+            self.list_widget.setCurrentRow(0)
+        self.lbl_count.setText(f"共 {len(self._filtered)} / {len(self._presets)} 个配置")
+        self._sync_ok_state()
+
+    def _sync_ok_state(self, *_args) -> None:
+        self.btn_ok.setEnabled(self.list_widget.currentRow() >= 0)
+
+    def _accept_current(self) -> None:
+        row = self.list_widget.currentRow()
+        if 0 <= row < len(self._filtered):
+            self._selected_preset = self._filtered[row]
+            self.accept()
+
+    def selected_preset(self):
+        return self._selected_preset
+
+    @classmethod
+    def pick(
+        cls,
+        parent: QWidget | None,
+        presets: list,
+        *,
+        title: str = "选择配置",
+        action_text: str = "确定",
+        preview_reader=None,
+    ):
+        dlg = cls(
+            presets,
+            title=title,
+            action_text=action_text,
+            preview_reader=preview_reader,
+            parent=parent,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            return dlg.selected_preset()
+        return None
+
+
+class ShortcutsDialog(QDialog):
+    """快捷键与操作速查面板。"""
+
+    _SECTIONS: list[tuple[str, list[tuple[str, str]]]] = [
+        (
+            "文件与工作区",
+            [
+                ("F5", "解析信号（扫描 BLF + 解析 DBC）"),
+                ("Ctrl + F", "聚焦信号搜索框"),
+                ("Ctrl + B", "折叠 / 展开左侧边栏"),
+                ("Ctrl + 1 / Alt + 1", "切换到「波形预览」工作区"),
+                ("Ctrl + 2 / Alt + 2", "切换到「数据转换」工作区"),
+                ("Ctrl + Enter", "预览模式下刷新波形；转换模式下开始转换"),
+                ("拖入 .blf/.asc/.dat/.dbc/.json", "快速添加日志、绑定 DBC 或导入配置"),
+                ("F1 / Ctrl + /", "打开本快捷键速查"),
+            ],
+        ),
+        (
+            "多标签页视图",
+            [
+                ("Ctrl + T", "新建信号标签页"),
+                ("Ctrl + W", "关闭当前标签页（保留至少 1 个）"),
+                ("Ctrl + Tab / Ctrl + Shift + Tab", "切换到下 / 上一个标签页"),
+                ("双击标签标题", "重命名标签页"),
+                ("拖拽标签", "调整标签页顺序"),
+            ],
+        ),
+        (
+            "波形画布与已选信号",
+            [
+                ("鼠标滚轮", "以指针为中心水平缩放时间轴"),
+                ("左键框选", "放大到选中时间区间"),
+                ("右键 / 中键拖动", "水平平移波形"),
+                ("Shift + 滚轮", "垂直缩放当前通道 Y 轴"),
+                ("双击波形画布", "复位时间轴与 Y 轴范围"),
+                ("双击已选信号", "独奏该曲线 / 再次双击还原"),
+                ("右键已选信号", "自定义单位与小数位 / 编辑计算信号 / 移出"),
+                ("Delete / Backspace", "移出已选列表中的高亮信号（支持撤销）"),
+            ],
+        ),
+    ]
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("快捷键与操作速查")
+        self.resize(560, 480)
+        self.setMinimumSize(460, 360)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 14)
+        root.setSpacing(10)
+
+        hdr = QLabel("快捷键与常用交互速查", self)
+        hdr.setObjectName("settingsDrawerTitle")
+        root.addWidget(hdr)
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        body = QWidget(scroll)
+        bl = QVBoxLayout(body)
+        bl.setContentsMargins(0, 0, 6, 0)
+        bl.setSpacing(12)
+
+        for section_title, rows in self._SECTIONS:
+            sec_lbl = QLabel(section_title, body)
+            sec_lbl.setObjectName("settingsSectionLabel")
+            bl.addWidget(sec_lbl)
+            grid = QGridLayout()
+            grid.setContentsMargins(0, 0, 0, 0)
+            grid.setHorizontalSpacing(14)
+            grid.setVerticalSpacing(6)
+            for idx, (keys, desc) in enumerate(rows):
+                k_lbl = QLabel(keys, body)
+                k_lbl.setObjectName("presetPill")
+                k_lbl.setStyleSheet("padding: 2px 8px; border-radius: 4px; font-family: monospace;")
+                d_lbl = QLabel(desc, body)
+                d_lbl.setWordWrap(True)
+                grid.addWidget(k_lbl, idx, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                grid.addWidget(d_lbl, idx, 1)
+            grid.setColumnStretch(1, 1)
+            bl.addLayout(grid)
+
+        bl.addStretch(1)
+        scroll.setWidget(body)
+        root.addWidget(scroll, 1)
+
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        btn_close = QPushButton("关闭", self)
+        btn_close.setObjectName("inlineActionBtn")
+        btn_close.setFixedHeight(30)
+        btn_close.setDefault(True)
+        btn_close.clicked.connect(self.accept)
+        footer.addWidget(btn_close)
+        root.addLayout(footer)
+
+
 class MainWindow(QMainWindow):
     """v3 两层双模式主窗口：Global Top Bar + 预览/转换双工作区 + 共享信号树 + 零底栏。"""
 
@@ -1610,7 +1907,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle(APP_TITLE)
+        self.setWindowTitle(window_title_with_version())
         self.resize(1280, 820)
         self.setMinimumSize(1000, 640)
         self.setAcceptDrops(True)
@@ -1667,6 +1964,19 @@ class MainWindow(QMainWindow):
         self._fill_touched = False
         self._fill_guard = False       # 程序化改下拉时抑制 currentIndexChanged 递归
         self._ui_prefs: dict = theme_tokens.load_ui_prefs()
+        self._restore_last_workspace_enabled: bool = bool(
+            self._ui_prefs.get("restore_last_workspace", True)
+        )
+        self._show_frequent_signals_enabled: bool = bool(
+            self._ui_prefs.get("show_frequent_signals", True)
+        )
+        self._auto_check_updates_enabled: bool = bool(
+            self._ui_prefs.get("auto_check_updates", True)
+        )
+        self._update_worker = None
+        self._available_release = None
+        self._suppress_workspace_save: bool = False
+        self._signal_history = signal_history.SignalHistoryStore()
         self._last_output_path: str | None = None
         self._last_output_is_file: bool = False
 
@@ -1682,6 +1992,12 @@ class MainWindow(QMainWindow):
         self._sidebar_min_heights: dict[str, int] = {"blf": 92, "dbc": 160}
         self._selected_order: list[str] = []
         self._pre_load_visible: dict[str, bool] = {}
+        self._view_tabs: list[view_tabs.ViewTabState] = [view_tabs.ViewTabState(title="视图 1")]
+        self._active_tab_index: int = 0
+        self._link_time_axis: bool = False
+        self._tab_counter: int = 1
+        self._tab_switch_guard: bool = False
+        self._active_tab_keys_for_open: list[str] | None = None
         self._rescan_pending: bool = False
         self._magic_overlay: ui_kit.MagicMoveOverlay | None = None
         self._theme_wipe_overlay: ui_kit.ThemeWipeOverlay | None = None
@@ -1725,6 +2041,7 @@ class MainWindow(QMainWindow):
         self._refresh_dbc_label()
         self._sync_select_all_checkbox()
         self._sync_selected_panel()
+        self._refresh_frequent_suggestions()
         self._sync_file_panel_meta()
         self._sync_convert_params_summary()
         self._refresh_action_state()
@@ -1936,6 +2253,23 @@ class MainWindow(QMainWindow):
         row.addWidget(self.btn_presets, 0)
 
         row.addStretch(1)
+
+        self.btn_update_badge = QToolButton(bar)
+        self.btn_update_badge.setObjectName("updateBadgePill")
+        self.btn_update_badge.setText("● 新版本")
+        self.btn_update_badge.setFixedHeight(24)
+        self.btn_update_badge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_update_badge.setToolTip("发现新版本，点击查看更新说明与下载")
+        self.btn_update_badge.setVisible(False)
+        row.addWidget(self.btn_update_badge, 0)
+
+        self.btn_shortcuts = QToolButton(bar)
+        self.btn_shortcuts.setObjectName("topIconBtn")
+        self.btn_shortcuts.setText("?")
+        self.btn_shortcuts.setFixedSize(30, 30)
+        self.btn_shortcuts.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_shortcuts.setToolTip("快捷键与操作速查（F1 / Ctrl+/）")
+        row.addWidget(self.btn_shortcuts, 0)
 
         self.btn_settings = QToolButton(bar)
         self.btn_settings.setObjectName("topIconBtn")
@@ -2236,6 +2570,11 @@ class MainWindow(QMainWindow):
         self.preview_btn_only_checked.setToolTip("仅在上方树中过滤显示已勾选的信号")
         st_row.addWidget(self.preview_btn_only_checked, 0)
         dbc_body_v.addWidget(side_top, 0)
+
+        # 高频信号建议气泡条（仅展示当前 DBC 中存在的常用信号，可在设置关闭）
+        self.frequent_signals_bar = signal_history.FrequentSignalsBar(self.dbc_side_body)
+        self.frequent_signals_bar.set_feature_enabled(self._show_frequent_signals_enabled)
+        dbc_body_v.addWidget(self.frequent_signals_bar, 0)
 
         # 共享信号树槽位（预览态挂在此处）
         self.preview_tree_slot = QWidget(self.dbc_side_body)
@@ -2726,6 +3065,29 @@ class MainWindow(QMainWindow):
 
         v.addWidget(_hdiv())
 
+        # ---- 1.5 工作区与建议 ----
+        v.addWidget(_sec("工作区与智能建议"))
+        self.chk_restore_workspace = QCheckBox("启动时自动恢复上次工作区", body)
+        self.chk_restore_workspace.setChecked(self._restore_last_workspace_enabled)
+        self.chk_restore_workspace.setToolTip("关闭软件时保存当前 BLF 队列、DBC 绑定、已选信号与视图标签页，下次启动自动还原")
+        v.addWidget(self.chk_restore_workspace)
+
+        freq_row = QHBoxLayout()
+        freq_row.setSpacing(6)
+        self.chk_frequent_signals = QCheckBox("显示高频信号建议气泡", body)
+        self.chk_frequent_signals.setChecked(self._show_frequent_signals_enabled)
+        self.chk_frequent_signals.setToolTip("在信号树上方展示历史上高频使用且存在于当前 DBC 的信号气泡")
+        freq_row.addWidget(self.chk_frequent_signals, 1)
+        self.btn_clear_signal_history = QPushButton("清空记录", body)
+        self.btn_clear_signal_history.setObjectName("ghostButton")
+        self.btn_clear_signal_history.setFixedHeight(24)
+        self.btn_clear_signal_history.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_clear_signal_history.setToolTip("清空本地高频信号使用历史与不再建议列表")
+        freq_row.addWidget(self.btn_clear_signal_history, 0)
+        v.addLayout(freq_row)
+
+        v.addWidget(_hdiv())
+
         # ---- 2. 缓存与性能 ----
         v.addWidget(_sec("缓存与性能"))
 
@@ -2799,6 +3161,77 @@ class MainWindow(QMainWindow):
         diag_row.addWidget(self.btn_settings_cfg, 1)
         v.addLayout(diag_row)
 
+        v.addWidget(_hdiv())
+
+        # ---- 4. 关于与版本更新 ----
+        v.addWidget(_sec("关于与版本更新"))
+        ver_str = app_version()
+        self.lbl_about_version = QLabel(f"Fast BLF Converter  v{ver_str}", body)
+        self.lbl_about_version.setObjectName("aboutVersionLabel")
+        v.addWidget(self.lbl_about_version)
+
+        py_ver = sys.version.split()[0]
+        try:
+            import PySide6 as _ps6
+            qt_ver = getattr(_ps6, "__version__", "—")
+        except Exception:  # noqa: BLE001
+            qt_ver = "—"
+        kernel_ver = core.version() if (KERNEL_READY and core is not None) else "未就绪"
+        arch_str = f"{platform.system()} {platform.machine()}"
+        self.lbl_about_meta = QLabel(
+            f"内核：v{kernel_ver}  ·  Python {py_ver}  ·  PySide6 {qt_ver}\n"
+            f"运行环境：{arch_str}\n"
+            f"配置目录：{preset_store.config_dir()}\n"
+            f"日志目录：{log_dir()}",
+            body,
+        )
+        self.lbl_about_meta.setObjectName("hintLabel")
+        self.lbl_about_meta.setWordWrap(True)
+        self.lbl_about_meta.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        v.addWidget(self.lbl_about_meta)
+
+        self.chk_auto_check_updates = QCheckBox("启动时静默检查更新（每天最多 1 次）", body)
+        self.chk_auto_check_updates.setChecked(self._auto_check_updates_enabled)
+        self.chk_auto_check_updates.setToolTip("仅访问 GitHub Releases 获取最新版本号，失败时静默忽略")
+        v.addWidget(self.chk_auto_check_updates)
+
+        self.lbl_settings_update_status = QLabel("", body)
+        self.lbl_settings_update_status.setObjectName("hintLabel")
+        self.lbl_settings_update_status.setWordWrap(True)
+        self.lbl_settings_update_status.setVisible(False)
+        v.addWidget(self.lbl_settings_update_status)
+
+        upd_row = QHBoxLayout()
+        upd_row.setSpacing(6)
+        self.btn_settings_check_update = QPushButton("检查更新", body)
+        self.btn_settings_check_update.setObjectName("inlineActionBtn")
+        self.btn_settings_check_update.setFixedHeight(28)
+        self.btn_settings_check_update.setCursor(Qt.CursorShape.PointingHandCursor)
+        upd_row.addWidget(self.btn_settings_check_update, 1)
+
+        self.btn_settings_copy_diag = QPushButton("复制诊断信息", body)
+        self.btn_settings_copy_diag.setObjectName("ghostButton")
+        self.btn_settings_copy_diag.setFixedHeight(28)
+        self.btn_settings_copy_diag.setCursor(Qt.CursorShape.PointingHandCursor)
+        upd_row.addWidget(self.btn_settings_copy_diag, 1)
+        v.addLayout(upd_row)
+
+        links_row = QHBoxLayout()
+        links_row.setSpacing(6)
+        self.btn_settings_shortcuts = QPushButton("快捷键速查 (?)", body)
+        self.btn_settings_shortcuts.setObjectName("ghostButton")
+        self.btn_settings_shortcuts.setFixedHeight(28)
+        self.btn_settings_shortcuts.setCursor(Qt.CursorShape.PointingHandCursor)
+        links_row.addWidget(self.btn_settings_shortcuts, 1)
+
+        self.btn_settings_github = QPushButton("GitHub 项目主页 ↗", body)
+        self.btn_settings_github.setObjectName("ghostButton")
+        self.btn_settings_github.setFixedHeight(28)
+        self.btn_settings_github.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_settings_github.setToolTip(GITHUB_REPO_URL)
+        links_row.addWidget(self.btn_settings_github, 1)
+        v.addLayout(links_row)
+
         v.addStretch(1)
         scroll.setWidget(body)
         self.settings_drawer.register_page("settings", "全局设置", scroll)
@@ -2839,6 +3272,9 @@ class MainWindow(QMainWindow):
             self.btn_settings_light.setChecked(not is_dark)
             self.btn_settings_dark.setChecked(is_dark)
             self.chk_reduce_motion.setChecked(theme_tokens.get_reduce_motion())
+            self.chk_restore_workspace.setChecked(self._restore_last_workspace_enabled)
+            self.chk_frequent_signals.setChecked(self._show_frequent_signals_enabled)
+            self.chk_auto_check_updates.setChecked(self._auto_check_updates_enabled)
             self.spin_settings_cache.setValue(int(self.preview_cache_budget_mb))
             self.edit_settings_cache_dir.setText(self.preview_cache_dir or "")
             self.lbl_settings_error.clear()
@@ -2903,6 +3339,164 @@ class MainWindow(QMainWindow):
         if self._settings_sync_guard:
             return
         theme_tokens.save_reduce_motion(bool(checked))
+
+    def _on_restore_workspace_toggled(self, checked: bool) -> None:
+        if self._settings_sync_guard:
+            return
+        self._restore_last_workspace_enabled = bool(checked)
+        theme_tokens.save_ui_prefs({"restore_last_workspace": self._restore_last_workspace_enabled})
+
+    def _on_frequent_signals_toggled(self, checked: bool) -> None:
+        if self._settings_sync_guard:
+            return
+        self._show_frequent_signals_enabled = bool(checked)
+        theme_tokens.save_ui_prefs({"show_frequent_signals": self._show_frequent_signals_enabled})
+        if hasattr(self, "frequent_signals_bar"):
+            self.frequent_signals_bar.set_feature_enabled(self._show_frequent_signals_enabled)
+            if self._show_frequent_signals_enabled:
+                self._refresh_frequent_suggestions()
+
+    def _on_clear_signal_history(self) -> None:
+        self._signal_history.clear()
+        self._refresh_frequent_suggestions()
+        self._notify("已清空高频信号建议历史", level="info", toast=True)
+
+    def _on_auto_check_updates_toggled(self, checked: bool) -> None:
+        if self._settings_sync_guard:
+            return
+        self._auto_check_updates_enabled = bool(checked)
+        theme_tokens.save_ui_prefs({"auto_check_updates": self._auto_check_updates_enabled})
+
+    def _collect_diagnostics_text(self) -> str:
+        py_ver = sys.version.split()[0]
+        try:
+            import PySide6 as _ps6
+            qt_ver = getattr(_ps6, "__version__", "—")
+        except Exception:  # noqa: BLE001
+            qt_ver = "—"
+        kernel_ver = core.version() if (KERNEL_READY and core is not None) else "未就绪"
+        lines = [
+            f"App: Fast BLF Converter v{app_version()}",
+            f"Kernel: fast_blf_core v{kernel_ver} (ready={KERNEL_READY})",
+            f"Python: {py_ver} | PySide6: {qt_ver}",
+            f"Platform: {platform.system()} {platform.release()} ({platform.machine()})",
+            f"Frozen: {getattr(sys, 'frozen', False)}",
+            f"Config Dir: {preset_store.config_dir()}",
+            f"Log Dir: {log_dir()}",
+            f"Cache Budget: {self.preview_cache_budget_mb} MiB | Cache Dir: {self.preview_cache_dir or 'default'}",
+            f"Loaded Logs: {len(self.entries)} | Bound DBCs: {len(self.dbc_by_channel)} | Selected Signals: {len(self._selected_order)}",
+        ]
+        return "\n".join(lines)
+
+    def _on_copy_diagnostics(self) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._collect_diagnostics_text())
+        self._notify("诊断信息已复制到剪贴板", level="success", toast=True)
+
+    def _on_open_github(self) -> None:
+        QDesktopServices.openUrl(QUrl(GITHUB_REPO_URL))
+
+    def check_for_updates(self, *, manual: bool = True) -> None:
+        """异步检查 GitHub Releases 新版本（静默模式失败不弹窗，仅写日志）。"""
+        if self._update_worker is not None and self._update_worker.isRunning():
+            if manual:
+                self._notify("正在检查更新，请稍候…", level="info", toast=True)
+            return
+        ver = app_version()
+        if not ver or ver == "—":
+            if manual:
+                self._notify("无法确定当前版本号", level="warning", toast=True)
+            return
+        if manual and hasattr(self, "lbl_settings_update_status"):
+            self.lbl_settings_update_status.setText("正在连接 GitHub 检查最新版本…")
+            self.lbl_settings_update_status.setVisible(True)
+            self.btn_settings_check_update.setEnabled(False)
+        theme_tokens.save_ui_prefs({"last_update_check_ts": time.time()})
+        worker = app_updater.UpdateCheckWorker(ver, manual=manual, parent=self)
+        worker.update_available.connect(
+            lambda info, m=manual: self._on_update_available(info, manual=m)
+        )
+        worker.up_to_date.connect(
+            lambda latest, m=manual: self._on_update_up_to_date(latest, manual=m)
+        )
+        worker.check_failed.connect(
+            lambda err, m=manual: self._on_update_check_failed(err, manual=m)
+        )
+        worker.finished.connect(self._on_update_worker_finished)
+        self._update_worker = worker
+        worker.start()
+
+    def maybe_auto_check_updates(self) -> None:
+        """启动时静默检查更新（每天最多 1 次，可通过设置或环境变量关闭）。"""
+        if not self._auto_check_updates_enabled:
+            return
+        if os.environ.get("FBLF_NO_AUTO_UPDATE"):
+            return
+        prefs = theme_tokens.load_ui_prefs()
+        last_ts = float(prefs.get("last_update_check_ts", 0.0) or 0.0)
+        if time.time() - last_ts < app_updater.CHECK_INTERVAL_SECONDS:
+            return
+        self.check_for_updates(manual=False)
+
+    def _on_update_worker_finished(self) -> None:
+        if hasattr(self, "btn_settings_check_update"):
+            self.btn_settings_check_update.setEnabled(True)
+
+    def _on_update_available(self, info, *, manual: bool) -> None:
+        self._available_release = info
+        prefs = theme_tokens.load_ui_prefs()
+        skipped = str(prefs.get("skipped_update_version") or "").strip()
+        if hasattr(self, "lbl_settings_update_status"):
+            self.lbl_settings_update_status.setText(f"发现新版本 v{info.version}（当前 v{app_version()}）")
+            self.lbl_settings_update_status.setVisible(True)
+        if not manual and skipped and skipped == info.version:
+            logger.info("[Updater] 新版本 v%s 已被用户跳过，静默忽略", info.version)
+            return
+        if hasattr(self, "btn_update_badge"):
+            self.btn_update_badge.setText(f"● v{info.version}")
+            self.btn_update_badge.setToolTip(f"发现新版本 v{info.version}，点击查看更新说明与安装")
+            self.btn_update_badge.setVisible(True)
+        if manual:
+            self._open_update_dialog()
+
+    def _on_update_up_to_date(self, latest: str, *, manual: bool) -> None:
+        if hasattr(self, "lbl_settings_update_status"):
+            self.lbl_settings_update_status.setText(f"已是最新版本（v{app_version()}，线上最新 v{latest}）")
+            self.lbl_settings_update_status.setVisible(True)
+        if manual:
+            self._notify(f"当前已是最新版本 v{app_version()}", level="success", toast=True)
+
+    def _on_update_check_failed(self, err: str, *, manual: bool) -> None:
+        logger.info("[Updater] 检查更新失败（manual=%s）：%s", manual, err)
+        if manual:
+            if hasattr(self, "lbl_settings_update_status"):
+                self.lbl_settings_update_status.setText(f"检查更新失败（可稍后重试）：{err}")
+                self.lbl_settings_update_status.setVisible(True)
+            self._notify("无法连接 GitHub 检查更新，请检查网络或稍后再试", level="warning", toast=True)
+
+    def _open_update_dialog(self) -> None:
+        if self._available_release is None:
+            self.check_for_updates(manual=True)
+            return
+        dlg = app_updater.UpdateDialog(app_version(), self._available_release, parent=self)
+        dlg.skip_version_requested.connect(self._on_skip_update_version)
+        dlg.windows_update_ready.connect(self._on_windows_update_ready)
+        dlg.exec()
+
+    def _on_skip_update_version(self, version: str) -> None:
+        theme_tokens.save_ui_prefs({"skipped_update_version": str(version)})
+        if hasattr(self, "btn_update_badge"):
+            self.btn_update_badge.setVisible(False)
+        self._notify(f"已跳过版本 v{version}", level="info", toast=True)
+
+    def _on_windows_update_ready(self, script_path: str) -> None:
+        try:
+            app_updater.launch_windows_updater(Path(script_path))
+        except Exception as exc:  # noqa: BLE001
+            self._notify(f"启动更新脚本失败：{exc}", level="error", toast=True)
+            return
+        self.close()
 
     def _close_settings_drawer(self) -> None:
         if hasattr(self, "settings_drawer") and self.settings_drawer.is_open():
@@ -3439,6 +4033,9 @@ class MainWindow(QMainWindow):
         self.selected_panel.signals_dropped.connect(self._on_signals_dragged_in)
         self.selected_panel.order_changed.connect(self._on_selected_order_changed)
         self.selected_panel.locate_requested.connect(self._locate_signal_in_tree)
+        self.selected_panel.computed_add_requested.connect(lambda: self._open_computed_signal_dialog(None))
+        self.selected_panel.computed_edit_requested.connect(self._open_computed_signal_dialog)
+        self.selected_panel.computed_delete_requested.connect(self._delete_computed_signal)
 
         self.preview_workspace.sidebar_toggle_requested.connect(self._toggle_preview_sidebar)
         self.preview_workspace.maximize_toggle_requested.connect(self._toggle_plot_maximize)
@@ -3456,6 +4053,24 @@ class MainWindow(QMainWindow):
         self.preview_workspace.budget_retry_requested.connect(self._on_preview_budget_retry)
         self.preview_workspace.reduce_selection_requested.connect(self._on_preview_reduce_selection)
         self.preview_workspace.no_cache_requested.connect(self._on_preview_no_cache)
+        self.preview_workspace.ref_line_deleted.connect(self._on_ref_line_deleted)
+
+        ts = self.preview_workspace.tab_strip
+        ts.set_tabs([t.title for t in self._view_tabs], self._active_tab_index)
+        ts.current_changed.connect(self.switch_view_tab)
+        ts.new_tab_requested.connect(self.create_view_tab)
+        ts.close_tab_requested.connect(self.close_view_tab)
+        ts.close_other_tabs_requested.connect(self.close_other_view_tabs)
+        ts.duplicate_tab_requested.connect(self.duplicate_view_tab)
+        ts.rename_tab_requested.connect(self.rename_view_tab)
+        ts.tab_moved.connect(self.move_view_tab)
+        ts.link_time_toggled.connect(self._on_link_time_toggled)
+
+        if hasattr(self, "frequent_signals_bar"):
+            self.frequent_signals_bar.signal_clicked.connect(self._on_frequent_signal_clicked)
+            self.frequent_signals_bar.signal_dismissed.connect(self._on_frequent_signal_dismissed)
+            self.frequent_signals_bar.hide_bar_requested.connect(self._on_frequent_bar_hide_requested)
+            self.frequent_signals_bar.clear_history_requested.connect(self._on_clear_signal_history)
 
         # 转换模式 BLF 队列 + 信号树 + 参数抽屉
         self.file_tree.files_dropped.connect(self.add_blf_paths)
@@ -3505,6 +4120,18 @@ class MainWindow(QMainWindow):
         self.btn_settings_dark.clicked.connect(
             lambda: self._on_settings_theme_clicked(theme_tokens.DARK_MODE))
         self.chk_reduce_motion.toggled.connect(self._on_reduce_motion_toggled)
+        self.chk_restore_workspace.toggled.connect(self._on_restore_workspace_toggled)
+        self.chk_frequent_signals.toggled.connect(self._on_frequent_signals_toggled)
+        self.btn_clear_signal_history.clicked.connect(self._on_clear_signal_history)
+        self.chk_auto_check_updates.toggled.connect(self._on_auto_check_updates_toggled)
+        self.btn_settings_check_update.clicked.connect(lambda: self.check_for_updates(manual=True))
+        self.btn_settings_copy_diag.clicked.connect(self._on_copy_diagnostics)
+        self.btn_settings_shortcuts.clicked.connect(self.open_shortcuts_dialog)
+        self.btn_settings_github.clicked.connect(self._on_open_github)
+        if hasattr(self, "btn_shortcuts"):
+            self.btn_shortcuts.clicked.connect(self.open_shortcuts_dialog)
+        if hasattr(self, "btn_update_badge"):
+            self.btn_update_badge.clicked.connect(self._open_update_dialog)
         self.edit_settings_cache_dir.textChanged.connect(
             lambda _t: self._refresh_settings_cache_usage())
         self.btn_settings_pick_dir.clicked.connect(self._on_settings_pick_cache_dir)
@@ -3535,9 +4162,48 @@ class MainWindow(QMainWindow):
         sc_alt_2 = QShortcut(QKeySequence("Alt+2"), self)
         sc_alt_2.activated.connect(lambda: self.switch_workspace("convert", animate=True))
         sc_tab = QShortcut(QKeySequence("Ctrl+Tab"), self)
-        sc_tab.activated.connect(
-            lambda: self.switch_workspace(
-                "convert" if self._workspace_mode == "preview" else "preview", animate=True))
+        sc_tab.activated.connect(self._on_ctrl_tab_shortcut)
+        sc_prev_tab = QShortcut(QKeySequence("Ctrl+Shift+Tab"), self)
+        sc_prev_tab.activated.connect(self._on_ctrl_shift_tab_shortcut)
+        sc_new_tab = QShortcut(QKeySequence("Ctrl+T"), self)
+        sc_new_tab.activated.connect(
+            lambda: self.create_view_tab() if self._workspace_mode == "preview" else None
+        )
+        sc_close_tab = QShortcut(QKeySequence("Ctrl+W"), self)
+        sc_close_tab.activated.connect(
+            lambda: self.close_view_tab(self._active_tab_index)
+            if (self._workspace_mode == "preview" and len(self._view_tabs) > 1) else None
+        )
+        sc_help_f1 = QShortcut(QKeySequence("F1"), self)
+        sc_help_f1.activated.connect(self.open_shortcuts_dialog)
+        sc_help_slash = QShortcut(QKeySequence("Ctrl+/"), self)
+        sc_help_slash.activated.connect(self.open_shortcuts_dialog)
+
+    def open_shortcuts_dialog(self) -> None:
+        """打开快捷键与操作速查弹窗。"""
+        if self.quiet_dialogs:
+            return
+        dlg = ShortcutsDialog(self)
+        dlg.exec()
+
+    def _alert_if_background(self) -> None:
+        """长时间任务（转换 / 预览 / 导出）完成时，若窗口不在前台则温和闪烁任务栏/Dock 提醒。"""
+        if self.quiet_dialogs or QApplication.platformName() == "offscreen":
+            return
+        if not self.isActiveWindow():
+            QApplication.alert(self, 0)
+
+    def _on_ctrl_tab_shortcut(self) -> None:
+        if self._workspace_mode == "preview" and len(self._view_tabs) > 1:
+            self.switch_view_tab((self._active_tab_index + 1) % len(self._view_tabs))
+        else:
+            self.switch_workspace(
+                "convert" if self._workspace_mode == "preview" else "preview", animate=True
+            )
+
+    def _on_ctrl_shift_tab_shortcut(self) -> None:
+        if self._workspace_mode == "preview" and len(self._view_tabs) > 1:
+            self.switch_view_tab((self._active_tab_index - 1) % len(self._view_tabs))
 
     def _on_primary_action_shortcut(self) -> None:
         """Ctrl+Enter：预览模式下启动/刷新波形预览，转换模式下启动转换。"""
@@ -4334,6 +5000,7 @@ class MainWindow(QMainWindow):
         self._refresh_dbc_label()
         self._sync_select_all_checkbox()
         self._sync_selected_panel()
+        self._refresh_frequent_suggestions()
         self._refresh_action_state()
         self._notify_preview_inputs_changed()
         self._notify(f"已移除 Ch{channel} 的 DBC 绑定")
@@ -4427,6 +5094,7 @@ class MainWindow(QMainWindow):
         self._refresh_dbc_label()
         self._sync_select_all_checkbox()
         self._sync_selected_panel()
+        self._refresh_frequent_suggestions()
         self._refresh_action_state()
         self._notify_preview_inputs_changed()
         self._notify(f"已清除全部 DBC（移除 {removed} 个 DBC 节点）", level="info", toast=True)
@@ -4519,15 +5187,352 @@ class MainWindow(QMainWindow):
         self._refresh_action_state()
         return self.missing_dbc_channels
 
+    def _collect_full_preview_settings(self) -> dict:
+        """汇总完整预览与已选信号状态（即使尚未点「开始预览」也保留已选顺序、显隐、参考线与配色）。"""
+        merged: dict = dict(self._preview_view_settings or {})
+        ws = getattr(self, "preview_workspace", None)
+        if ws is not None:
+            try:
+                live = ws.plot_settings()
+            except RuntimeError:
+                live = {}
+            if isinstance(live, dict):
+                if ws.has_data():
+                    merged.update(live)
+                else:
+                    # 未打开会话时，保留已设置的模式/配色/参考线/共轴组，不让空的 styles/visible 覆盖旧缓存
+                    for k in ("mode", "palette_id", "show_units"):
+                        if k in live:
+                            merged[k] = live[k]
+                    if live.get("reference_lines"):
+                        merged["reference_lines"] = live["reference_lines"]
+                    elif "reference_lines" in merged and not ws.canvas.reference_lines():
+                        # 用户显式删空了参考线时同步清空
+                        merged.pop("reference_lines", None)
+                    if live.get("axis_groups"):
+                        merged["axis_groups"] = live["axis_groups"]
+                    if live.get("unit_overrides"):
+                        merged["unit_overrides"] = live["unit_overrides"]
+                    if live.get("decimals_overrides"):
+                        merged["decimals_overrides"] = live["decimals_overrides"]
+                    if live.get("computed_signals"):
+                        merged["computed_signals"] = live["computed_signals"]
+                    elif "computed_signals" in merged and not ws.computed_specs():
+                        merged.pop("computed_signals", None)
+        if self._selected_order:
+            merged["selected_order"] = list(self._selected_order)
+            if not merged.get("order"):
+                merged["order"] = list(self._selected_order)
+        if self._pre_load_visible:
+            merged["pre_load_visible"] = {
+                str(k): bool(v) for k, v in self._pre_load_visible.items()
+            }
+            if not (ws is not None and ws.has_data()) and self._selected_order:
+                merged["visible"] = [
+                    k for k in self._selected_order if self._pre_load_visible.get(k, True)
+                ]
+        # 快照全部多视图标签页（共享数据源，各自保存独立信号与视图设置）
+        self._snapshot_active_tab()
+        merged["tabs"] = [t.to_dict() for t in self._view_tabs]
+        merged["active_tab_index"] = int(self._active_tab_index)
+        merged["link_time_axis"] = bool(self._link_time_axis)
+        return merged
+
+    def _apply_preview_settings_snapshot(self, preview_settings: dict | None) -> None:
+        """恢复预设或工作区中的预览配置（含多标签页、已选顺序、显隐、参考线、配色与样式）。"""
+        if not isinstance(preview_settings, dict) or not preview_settings:
+            return
+        self._preview_view_settings = dict(preview_settings)
+        self._preview_settings_from_preset = True
+        ws = getattr(self, "preview_workspace", None)
+
+        raw_tabs = preview_settings.get("tabs")
+        if isinstance(raw_tabs, list) and raw_tabs:
+            parsed_tabs = [
+                view_tabs.ViewTabState.from_dict(item, fallback_title=f"视图 {idx + 1}")
+                for idx, item in enumerate(raw_tabs)
+                if isinstance(item, dict)
+            ]
+            if parsed_tabs:
+                self._view_tabs = parsed_tabs
+                raw_idx = int(preview_settings.get("active_tab_index", 0) or 0)
+                self._active_tab_index = max(0, min(raw_idx, len(self._view_tabs) - 1))
+                self._tab_counter = max(self._tab_counter, len(self._view_tabs))
+                self._link_time_axis = bool(preview_settings.get("link_time_axis", False))
+                if ws is not None and hasattr(ws, "tab_strip"):
+                    ws.tab_strip.set_tabs(
+                        [t.title for t in self._view_tabs], self._active_tab_index
+                    )
+                    ws.tab_strip.set_link_time(self._link_time_axis)
+                active = self._view_tabs[self._active_tab_index]
+                self._selected_order = list(active.selected_keys)
+                self._pre_load_visible = dict(active.pre_load_visible)
+                if ws is not None:
+                    ws.apply_plot_settings(active.plot_settings or preview_settings)
+                return
+
+        saved_order = preview_settings.get("selected_order") or preview_settings.get("order")
+        if isinstance(saved_order, list):
+            self._selected_order = list(dict.fromkeys(str(k) for k in saved_order if k))
+        saved_pre_vis = preview_settings.get("pre_load_visible")
+        if isinstance(saved_pre_vis, dict):
+            self._pre_load_visible = {str(k): bool(v) for k, v in saved_pre_vis.items()}
+        elif isinstance(preview_settings.get("visible"), list):
+            vis_set = {str(k) for k in preview_settings["visible"] if k}
+            if self._selected_order:
+                self._pre_load_visible = {k: (k in vis_set) for k in self._selected_order}
+        if ws is not None:
+            ws.apply_plot_settings(preview_settings)
+
+    # ------------------------------------------------------- 多标签页视图管理 ----
+    def view_tabs_list(self) -> list[view_tabs.ViewTabState]:
+        return list(self._view_tabs)
+
+    def active_view_tab(self) -> view_tabs.ViewTabState:
+        self._active_tab_index = max(0, min(self._active_tab_index, len(self._view_tabs) - 1))
+        return self._view_tabs[self._active_tab_index]
+
+    def _snapshot_active_tab(self) -> None:
+        if not self._view_tabs:
+            return
+        idx = max(0, min(self._active_tab_index, len(self._view_tabs) - 1))
+        tab = self._view_tabs[idx]
+        ws = getattr(self, "preview_workspace", None)
+        if ws is not None:
+            ws.capture_tab_snapshot(
+                tab,
+                selected_keys=list(self._selected_order),
+                pre_load_visible=dict(self._pre_load_visible),
+            )
+        else:
+            tab.selected_keys = list(self._selected_order)
+            tab.pre_load_visible = dict(self._pre_load_visible)
+
+    def _sync_tree_checks_to_keys(self, keys: list[str]) -> None:
+        """把 DBC 信号树的勾选态精确同步为指定信号 key 列表（不触发递归刷新）。"""
+        wanted = set(str(k) for k in (keys or []) if k)
+        prev = self._checks_guard
+        self._checks_guard = True
+        try:
+            for row in range(self.signal_model.rowCount()):
+                ch_item = self.signal_model.item(row)
+                if ch_item is None:
+                    continue
+                for msg_item in self._iter_messages(ch_item):
+                    for idx in range(msg_item.rowCount()):
+                        sig_item = msg_item.child(idx)
+                        if sig_item is None or sig_item.data(NODE_ROLE) != NODE_SIGNAL:
+                            continue
+                        if not self._is_checkable(sig_item):
+                            continue
+                        k = self._signal_item_key(sig_item)
+                        sig_item.setCheckState(
+                            Qt.CheckState.Checked if (k in wanted) else Qt.CheckState.Unchecked
+                        )
+        finally:
+            self._checks_guard = prev
+        self._cascade_checks()
+        if self.signal_proxy._only_checked:  # noqa: SLF001
+            self.signal_proxy.invalidateFilter()
+        self._refresh_dbc_label()
+        self._sync_select_all_checkbox()
+        self._refresh_action_state()
+
+    def _union_selection_across_tabs(self) -> dict[str, dict[str, list[str]]]:
+        """收集全部标签页的信号并集，供共享 PlotSession 一次性构建磁盘帧缓存。"""
+        self._snapshot_active_tab()
+        all_keys: list[str] = []
+        seen: set[str] = set()
+        for tab in self._view_tabs:
+            for k in tab.selected_keys:
+                if k not in seen:
+                    seen.add(k)
+                    all_keys.append(k)
+        for k in self._selected_order:
+            if k not in seen:
+                seen.add(k)
+                all_keys.append(k)
+        # 一并纳入各计算信号引用的原始输入信号，确保帧缓存一次性落盘
+        ws = getattr(self, "preview_workspace", None)
+        if ws is not None and hasattr(ws, "computed_dependency_keys"):
+            for dep in ws.computed_dependency_keys(catalog_keys=self._catalog_signal_keys()):
+                if dep not in seen:
+                    seen.add(dep)
+                    all_keys.append(dep)
+        for tab in self._view_tabs:
+            for raw_cs in (tab.plot_settings.get("computed_signals") or []):
+                spec = computed_expr.ComputedSignalSpec.from_dict(raw_cs)
+                if spec is None:
+                    continue
+                for v in spec.vars.values():
+                    if v and not v.startswith("calc/") and v not in seen:
+                        seen.add(v)
+                        all_keys.append(v)
+        return view_tabs.selection_dict_from_keys(all_keys)
+
+    def _on_link_time_toggled(self, linked: bool) -> None:
+        self._link_time_axis = bool(linked)
+        self._notify(
+            "已开启标签页时间轴联动" if self._link_time_axis else "已切回各标签页独立时间轴",
+            level="info", toast=False,
+        )
+
+    def create_view_tab(self, title: str | None = None, *, switch: bool = True) -> int:
+        """新建空白视图标签页（共享同一 BLF + DBC 会话）。"""
+        self._snapshot_active_tab()
+        self._tab_counter += 1
+        name = str(title or "").strip() or f"视图 {self._tab_counter}"
+        existing_titles = {t.title for t in self._view_tabs}
+        while name in existing_titles:
+            self._tab_counter += 1
+            name = f"视图 {self._tab_counter}"
+        # 继承当前配色方案，其余信号与参考线全新开始
+        ws = getattr(self, "preview_workspace", None)
+        base_ps = {"palette_id": ws.palette_id()} if ws is not None else {}
+        new_tab = view_tabs.ViewTabState(title=name, plot_settings=base_ps)
+        self._view_tabs.append(new_tab)
+        new_idx = len(self._view_tabs) - 1
+        if ws is not None:
+            ws.tab_strip.set_tabs([t.title for t in self._view_tabs], self._active_tab_index)
+        if switch:
+            self.switch_view_tab(new_idx)
+        return new_idx
+
+    def duplicate_view_tab(self, index: int) -> int:
+        """复制指定标签页（包含已选信号、样式、参考线与视窗）。"""
+        if not (0 <= index < len(self._view_tabs)):
+            return self._active_tab_index
+        if index == self._active_tab_index:
+            self._snapshot_active_tab()
+        src = self._view_tabs[index]
+        copy_title = f"{src.title} (副本)"
+        existing = {t.title for t in self._view_tabs}
+        n = 2
+        while copy_title in existing:
+            copy_title = f"{src.title} (副本 {n})"
+            n += 1
+        dup = src.clone(copy_title)
+        insert_at = index + 1
+        self._view_tabs.insert(insert_at, dup)
+        if insert_at <= self._active_tab_index:
+            self._active_tab_index += 1
+        ws = getattr(self, "preview_workspace", None)
+        if ws is not None:
+            ws.tab_strip.set_tabs([t.title for t in self._view_tabs], self._active_tab_index)
+        self.switch_view_tab(insert_at)
+        return insert_at
+
+    def rename_view_tab(self, index: int, new_title: str) -> None:
+        cleaned = str(new_title or "").strip()
+        if not cleaned or not (0 <= index < len(self._view_tabs)):
+            return
+        self._view_tabs[index].title = cleaned
+        ws = getattr(self, "preview_workspace", None)
+        if ws is not None:
+            ws.tab_strip.set_tab_title(index, cleaned)
+
+    def close_view_tab(self, index: int) -> bool:
+        """关闭指定标签页（至少保留 1 个标签页）。"""
+        if len(self._view_tabs) <= 1 or not (0 <= index < len(self._view_tabs)):
+            return False
+        closing_active = (index == self._active_tab_index)
+        if not closing_active:
+            self._snapshot_active_tab()
+        self._view_tabs.pop(index)
+        if closing_active:
+            next_idx = max(0, min(index, len(self._view_tabs) - 1))
+            self._active_tab_index = next_idx
+            ws = getattr(self, "preview_workspace", None)
+            if ws is not None:
+                ws.tab_strip.set_tabs([t.title for t in self._view_tabs], next_idx)
+            self._activate_tab_index_ui(next_idx, linked_viewport=None)
+        else:
+            if index < self._active_tab_index:
+                self._active_tab_index -= 1
+            ws = getattr(self, "preview_workspace", None)
+            if ws is not None:
+                ws.tab_strip.set_tabs([t.title for t in self._view_tabs], self._active_tab_index)
+        return True
+
+    def close_other_view_tabs(self, keep_index: int) -> None:
+        if len(self._view_tabs) <= 1 or not (0 <= keep_index < len(self._view_tabs)):
+            return
+        self._snapshot_active_tab()
+        kept = self._view_tabs[keep_index]
+        was_active = (keep_index == self._active_tab_index)
+        self._view_tabs = [kept]
+        self._active_tab_index = 0
+        ws = getattr(self, "preview_workspace", None)
+        if ws is not None:
+            ws.tab_strip.set_tabs([kept.title], 0)
+        if not was_active:
+            self._activate_tab_index_ui(0, linked_viewport=None)
+
+    def move_view_tab(self, from_idx: int, to_idx: int) -> None:
+        if not (0 <= from_idx < len(self._view_tabs) and 0 <= to_idx < len(self._view_tabs)):
+            return
+        if from_idx == to_idx:
+            return
+        active_id = self._view_tabs[self._active_tab_index].id
+        item = self._view_tabs.pop(from_idx)
+        self._view_tabs.insert(to_idx, item)
+        for i, t in enumerate(self._view_tabs):
+            if t.id == active_id:
+                self._active_tab_index = i
+                break
+
+    def switch_view_tab(self, index: int) -> None:
+        """切换当前视图标签页（共享 PlotSession，仅对目标标签页信号懒加载金字塔）。"""
+        if self._tab_switch_guard:
+            return
+        if not (0 <= index < len(self._view_tabs)):
+            return
+        if index == self._active_tab_index:
+            return
+        self._tab_switch_guard = True
+        try:
+            self._snapshot_active_tab()
+            ws = getattr(self, "preview_workspace", None)
+            linked_vp = (
+                [float(ws.canvas._view[0]), float(ws.canvas._view[1])]  # noqa: SLF001
+                if (ws is not None and ws.has_data() and self._link_time_axis)
+                else None
+            )
+            self._active_tab_index = int(index)
+            if ws is not None:
+                ws.tab_strip.set_tabs([t.title for t in self._view_tabs], self._active_tab_index)
+            self._activate_tab_index_ui(self._active_tab_index, linked_viewport=linked_vp)
+        finally:
+            self._tab_switch_guard = False
+
+    def _activate_tab_index_ui(self, index: int, *, linked_viewport: list[float] | None) -> None:
+        tab = self._view_tabs[index]
+        self._selected_order = list(tab.selected_keys)
+        self._pre_load_visible = dict(tab.pre_load_visible)
+        self._sync_tree_checks_to_keys(tab.selected_keys)
+        ws = getattr(self, "preview_workspace", None)
+        if ws is not None:
+            ws.apply_tab_state(
+                tab,
+                link_time_axis=self._link_time_axis,
+                linked_viewport=linked_viewport,
+            )
+            self._preview_view_settings = ws.plot_settings()
+        self._sync_plot_state_to_tree()
+        self._sync_selected_panel()
+        self._refresh_frequent_suggestions()
+
     def _write_preview_settings(self, path: Path) -> None:
-        """把预览设置附加到预设 JSON（Step 18 的"写进预设"；不改 schema / 其它字段）。"""
-        if not self._preview_view_settings:
+        """把完整预览设置附加到预设 JSON（不改 schema / 其它字段）。"""
+        snapshot = self._collect_full_preview_settings()
+        self._preview_view_settings = snapshot
+        if not snapshot:
             return
         try:
             data = json.loads(Path(path).read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 return
-            data[PREVIEW_PRESET_KEY] = self._preview_view_settings
+            data[PREVIEW_PRESET_KEY] = snapshot
             tmp = Path(path).with_name(Path(path).name + ".tmp")
             tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
                            encoding="utf-8")
@@ -4640,26 +5645,29 @@ class MainWindow(QMainWindow):
         self._notify(f"配置「{path.stem}」已保存", level="success", toast=True)
 
     def load_config_dialog(self) -> None:
-        """「📂 加载配置」：按修改时间倒序列出，选中后交给 :meth:`apply_preset`。"""
+        """「📂 加载配置」：按修改时间倒序展示可搜索选择器，选中后交给 :meth:`apply_preset`。"""
         presets, skipped = preset_store.scan_presets()
         if not presets:
             QMessageBox.information(self, "加载配置", "配置目录中还没有可用配置。")
             return
-        labels = [preset.display for preset in presets]
-        choice, accepted = QInputDialog.getItem(
-            self, "加载配置", "选择配置（按修改时间倒序）：", labels, 0, False)
-        if not accepted or choice not in labels:
+        chosen = PresetPickerDialog.pick(
+            self,
+            presets,
+            title="加载配置",
+            action_text="加载",
+            preview_reader=self._read_preview_settings,
+        )
+        if chosen is None:
             return
-        self.apply_preset(presets[labels.index(choice)], skipped=skipped)
+        self.apply_preset(chosen, skipped=skipped)
 
     def apply_preset(self, preset, skipped: int = 0) -> None:
-        """加载配置：DBC 映射 → 自动解析 → 解析完成后恢复勾选 → 应用导出策略。"""
+        """加载配置：DBC 映射 → 自动解析 → 解析完成后恢复勾选 → 应用导出策略与预览设置。"""
         self.current_preset_name = preset.name
         self._sync_preset_pill()
         preview_settings = self._read_preview_settings(preset.path)
         if preview_settings:
-            self._preview_view_settings = preview_settings
-            self._preview_settings_from_preset = True
+            self._apply_preview_settings_snapshot(preview_settings)
         else:
             self._preview_settings_from_preset = False
         missing = self.apply_dbc_map(preset.dbc_by_channel)
@@ -4668,6 +5676,7 @@ class MainWindow(QMainWindow):
                        if getattr(preset, "warnings", None) else "")
         if KERNEL_READY and (self.entries or self.dbc_by_channel):
             self._pending_restore = {"name": preset.name, "selected": preset.selected,
+                                     "preview": preview_settings,
                                      "skipped": skipped, "warnings": list(getattr(preset, "warnings", []) or [])}
             self._notify(
                 f"正在加载配置「{preset.name}」（DBC {len(self.dbc_by_channel)} 个，"
@@ -4679,6 +5688,77 @@ class MainWindow(QMainWindow):
         if not KERNEL_READY:
             message += "；内核未就绪，暂无法恢复信号勾选"
         self._notify(message, level="success", toast=True)
+
+    def save_last_workspace(self) -> Path | None:
+        """保存当前工作区快照（BLF 列表 / DBC 绑定 / 已选信号 / 预览设置），供下次启动自动恢复。"""
+        payload = {
+            "version": 1,
+            "saved_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "workspace_mode": self._workspace_mode,
+            "preset_name": self.current_preset_name or "",
+            "blf_paths": [e.path for e in self.entries],
+            "dbc_by_channel": {str(int(ch)): str(p) for ch, p in self.dbc_by_channel.items()},
+            "selected": self.build_selection(),
+            "export": self.current_export_policy(),
+            "preview": self._collect_full_preview_settings(),
+        }
+        return preset_store.save_last_workspace(payload)
+
+    def restore_last_workspace(self) -> bool:
+        """读取并恢复上次保存的工作区快照（文件已移动/删除的静默跳过）。"""
+        snap = preset_store.read_last_workspace()
+        if not snap:
+            return False
+        blf_paths = [str(p) for p in (snap.get("blf_paths") or []) if isinstance(p, str) and os.path.isfile(p)]
+        raw_dbc = snap.get("dbc_by_channel") if isinstance(snap.get("dbc_by_channel"), dict) else {}
+        dbc_map: dict[int, str] = {}
+        for k, v in raw_dbc.items():
+            try:
+                ch = int(k)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(v, str) and v.strip():
+                dbc_map[ch] = v
+        preview_settings = snap.get("preview") if isinstance(snap.get("preview"), dict) else {}
+        selected = snap.get("selected") if isinstance(snap.get("selected"), dict) else {}
+        export = snap.get("export") if isinstance(snap.get("export"), dict) else None
+        if not blf_paths and not dbc_map and not preview_settings:
+            return False
+        if snap.get("preset_name"):
+            self.current_preset_name = str(snap["preset_name"])
+            self._sync_preset_pill()
+        if preview_settings:
+            self._apply_preview_settings_snapshot(preview_settings)
+        if export:
+            self.apply_export_policy(export)
+        if blf_paths:
+            self.add_blf_paths(blf_paths)
+        if dbc_map:
+            self.apply_dbc_map(dbc_map)
+        if KERNEL_READY and (self.entries or self.dbc_by_channel):
+            self._pending_restore = {
+                "name": self.current_preset_name or "上次工作区",
+                "selected": selected,
+                "preview": preview_settings,
+                "skipped": 0,
+                "warnings": [],
+                "is_workspace_restore": True,
+            }
+            self.start_parse_signals()
+        self._notify("已恢复上次工作区", level="info", toast=False)
+        return True
+
+    def maybe_restore_last_workspace(self) -> bool:
+        """启动阶段按设置决定是否自动恢复上次工作区。"""
+        if not self._restore_last_workspace_enabled:
+            return False
+        if os.environ.get("FBLF_NO_RESTORE_WORKSPACE"):
+            return False
+        try:
+            return self.restore_last_workspace()
+        except Exception as exc:  # noqa: BLE001 - 恢复失败绝不能阻断启动
+            logger.warning("[GUI] 恢复上次工作区失败：%s", exc)
+            return False
 
     def import_config_dialog(self) -> None:
         """从外部 JSON 文件导入共享配置并立即应用。"""
@@ -4703,12 +5783,15 @@ class MainWindow(QMainWindow):
         if not presets:
             QMessageBox.information(self, "导出配置", "配置目录中还没有可导出的配置，请先保存配置。")
             return
-        labels = [preset.display for preset in presets]
-        choice, accepted = QInputDialog.getItem(
-            self, "导出配置", "选择要导出的配置：", labels, 0, False)
-        if not accepted or choice not in labels:
+        preset = PresetPickerDialog.pick(
+            self,
+            presets,
+            title="导出配置",
+            action_text="导出…",
+            preview_reader=self._read_preview_settings,
+        )
+        if preset is None:
             return
-        preset = presets[labels.index(choice)]
         start_dir = self._pref_dir("last_preset_dir", str(Path.home()))
         dst, _flt = QFileDialog.getSaveFileName(
             self, "导出配置 JSON", str(Path(start_dir) / f"{preset.name}.json"),
@@ -4726,17 +5809,20 @@ class MainWindow(QMainWindow):
         self._notify(f"配置「{preset.name}」已导出", level="success", toast=True)
 
     def delete_config_dialog(self) -> None:
-        """「🗑 删除配置」：选择 + 二次确认后删除文件。"""
+        """「🗑 删除配置」：可搜索选择 + 二次确认后删除文件。"""
         presets, _skipped = preset_store.scan_presets()
         if not presets:
             QMessageBox.information(self, "删除配置", "配置目录中还没有可删除的配置。")
             return
-        labels = [preset.display for preset in presets]
-        choice, accepted = QInputDialog.getItem(
-            self, "删除配置", "选择要删除的配置：", labels, 0, False)
-        if not accepted or choice not in labels:
+        preset = PresetPickerDialog.pick(
+            self,
+            presets,
+            title="删除配置",
+            action_text="删除",
+            preview_reader=self._read_preview_settings,
+        )
+        if preset is None:
             return
-        preset = presets[labels.index(choice)]
         answer = QMessageBox.question(
             self, "确认删除", f"确定删除配置「{preset.name}」吗？\n\n{preset.path}\n\n此操作不可撤销。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -4794,6 +5880,7 @@ class MainWindow(QMainWindow):
         self._refresh_dbc_label()
         self._sync_select_all_checkbox()
         self._sync_selected_panel()
+        self._refresh_frequent_suggestions()
         self.last_restore = {"restored": restored, "missed": missed}
         return restored, missed
 
@@ -5057,17 +6144,32 @@ class MainWindow(QMainWindow):
         self._check_snapshot = None
         pending, self._pending_restore = self._pending_restore, None
         if pending is not None:
+            prev_cfg = pending.get("preview")
+            if isinstance(prev_cfg, dict) and prev_cfg:
+                saved_order = prev_cfg.get("selected_order") or prev_cfg.get("order")
+                if isinstance(saved_order, list):
+                    self._selected_order = list(dict.fromkeys(str(k) for k in saved_order if k))
+                saved_pre_vis = prev_cfg.get("pre_load_visible")
+                if isinstance(saved_pre_vis, dict):
+                    self._pre_load_visible = {str(k): bool(v) for k, v in saved_pre_vis.items()}
             restored, missed = self._restore_selection(pending.get("selected") or {})
-            message = (f"配置「{pending.get('name', '')}」已加载："
-                       f"DBC {len(self.dbc_by_channel)} 个"
-                       f"（缺失 {len(self.missing_dbc_channels)} 个）、恢复信号 {restored} 个")
-            if missed:
-                message += f"（{missed} 个未匹配）"
-            if pending.get("skipped"):
-                message += f"；已跳过 {pending['skipped']} 个无法解析的配置"
-            if pending.get("warnings"):
-                message += f"；参数已修正：{'；'.join(pending['warnings'])}"
-            self._notify(message, level="success", toast=True)
+            if isinstance(prev_cfg, dict) and prev_cfg and hasattr(self, "preview_workspace"):
+                self.preview_workspace.apply_plot_settings(prev_cfg)
+            if pending.get("is_workspace_restore"):
+                self._notify(
+                    f"已恢复上次工作区：文件 {len(self.entries)} 个 · DBC {len(self.dbc_by_channel)} 个 · 已选 {restored} 个信号",
+                    level="info", toast=True)
+            else:
+                message = (f"配置「{pending.get('name', '')}」已加载："
+                           f"DBC {len(self.dbc_by_channel)} 个"
+                           f"（缺失 {len(self.missing_dbc_channels)} 个）、恢复信号 {restored} 个")
+                if missed:
+                    message += f"（{missed} 个未匹配）"
+                if pending.get("skipped"):
+                    message += f"；已跳过 {pending['skipped']} 个无法解析的配置"
+                if pending.get("warnings"):
+                    message += f"；参数已修正：{'；'.join(pending['warnings'])}"
+                self._notify(message, level="success", toast=True)
         else:
             count_ch = len(channels_in)
             err_ch = sum(1 for v in channels_in.values() if v.get("dbc_error"))
@@ -5464,6 +6566,7 @@ class MainWindow(QMainWindow):
         self._refresh_dbc_label()
         self._sync_select_all_checkbox()
         self._sync_selected_panel()
+        self._refresh_frequent_suggestions()
 
     def _on_search_changed(self, text: str) -> None:
         if not self._filter_sync_guard and hasattr(self, "preview_search_edit"):
@@ -5588,6 +6691,11 @@ class MainWindow(QMainWindow):
             ls_map = ws.line_styles_by_key() if (ws is not None and has_data) else None
             load_set = ws.loading_keys() if (ws is not None and has_data) else set()
             grp_map = ws.group_map_for_legend() if (ws is not None and hasattr(ws, "group_map_for_legend")) else None
+            unit_map = (
+                {k: ws.canvas.effective_unit(k) for k in self._selected_order}
+                if (ws is not None and hasattr(ws.canvas, "effective_unit") and ws.canvas.unit_overrides())
+                else None
+            )
             self.selected_panel.update_visuals(
                 visible_keys if has_data else {k for k in self._selected_order if self._pre_load_visible.get(k, True)},
                 color_map if has_data else self._pre_load_color_map(),
@@ -5596,16 +6704,93 @@ class MainWindow(QMainWindow):
                 line_style_map=ls_map,
                 loading_keys=load_set,
                 group_map=grp_map,
+                unit_map=unit_map,
             )
 
     def _pre_load_color_map(self) -> dict[str, str]:
-        palette = theme_tokens.current().series_palette
-        if not palette:
-            return {}
+        ws = getattr(self, "preview_workspace", None)
+        pid = ws.palette_id() if (ws is not None and hasattr(ws, "palette_id")) else color_palettes.DEFAULT_PALETTE_ID
+        mode = theme_tokens.get_mode()
         return {
-            key: palette[idx % len(palette)]
+            key: color_palettes.color_and_pen_for_index(pid, idx, mode)[0]
             for idx, key in enumerate(self._selected_order)
         }
+
+    def _catalog_signal_keys(self) -> list[str]:
+        """收集当前信号树中全部可用信号 key（供高频建议与计算信号自动补全）。"""
+        keys: list[str] = []
+        for row in range(self.signal_model.rowCount()):
+            ch_item = self.signal_model.item(row)
+            if ch_item is None:
+                continue
+            for msg_item in self._iter_messages(ch_item):
+                for idx in range(msg_item.rowCount()):
+                    sig_item = msg_item.child(idx)
+                    if sig_item is None or sig_item.data(NODE_ROLE) != NODE_SIGNAL:
+                        continue
+                    key = self._signal_item_key(sig_item)
+                    if key:
+                        keys.append(key)
+        return keys
+
+    def _refresh_frequent_suggestions(self) -> None:
+        bar = getattr(self, "frequent_signals_bar", None)
+        if bar is None:
+            return
+        if not self._show_frequent_signals_enabled:
+            bar.set_feature_enabled(False)
+            return
+        bar.set_feature_enabled(True)
+        catalog = self._catalog_signal_keys()
+        if not catalog:
+            bar.set_suggestions([])
+            return
+        excluded = set(self._selected_order)
+        items = self._signal_history.suggest(catalog, exclude_keys=excluded, limit=8)
+        bar.set_suggestions(items)
+
+    def _on_frequent_signal_clicked(self, key: str) -> None:
+        if not key:
+            return
+        self._signal_history.record([key], weight=1.0)
+        self._on_signals_dragged_in([key], -1)
+        self._refresh_frequent_suggestions()
+
+    def _on_frequent_signal_dismissed(self, key: str) -> None:
+        self._signal_history.dismiss(key)
+        self._refresh_frequent_suggestions()
+        self._notify("已隐藏该常用信号建议", level="info", toast=True)
+
+    def _on_frequent_bar_hide_requested(self) -> None:
+        self._show_frequent_signals_enabled = False
+        theme_tokens.save_ui_prefs({"show_frequent_signals": False})
+        if hasattr(self, "frequent_signals_bar"):
+            self.frequent_signals_bar.set_feature_enabled(False)
+        if hasattr(self, "chk_frequent_signals"):
+            self._settings_sync_guard = True
+            try:
+                self.chk_frequent_signals.setChecked(False)
+            finally:
+                self._settings_sync_guard = False
+        self._notify("已关闭常用信号建议（可在全局设置重新开启）", level="info", toast=True)
+
+    def _on_ref_line_deleted(self, line: object) -> None:
+        """删除参考线后在 Toast 通知栏提供一键撤销。"""
+        if not isinstance(line, ReferenceLine):
+            return
+        desc = line.label.strip() or f"Y={line.value:g}"
+        self._notify(
+            f"已删除参考线「{desc}」",
+            level="info",
+            toast=True,
+            action_text="撤销",
+            on_action=lambda ln=line: self._undo_delete_ref_line(ln),
+        )
+
+    def _undo_delete_ref_line(self, line: ReferenceLine) -> None:
+        if hasattr(self, "preview_workspace"):
+            self.preview_workspace.add_reference_line(line)
+            self._notify("已恢复参考线", level="success", toast=True)
 
     def _find_signal_item(self, key: str) -> QStandardItem | None:
         """按 ``ch{ch}/{msg}/{sig}`` 精确查找树中的信号节点。"""
@@ -5656,6 +6841,23 @@ class MainWindow(QMainWindow):
                     }
                     tree_order.append(key)
 
+        # 合入当前工作区注册的计算信号（ƒ），使其在「已选信号」栏与普通信号统一排序、显隐、配色
+        ws = getattr(self, "preview_workspace", None)
+        if ws is not None and hasattr(ws, "computed_specs"):
+            for spec in ws.computed_specs():
+                if spec.key not in by_key:
+                    by_key[spec.key] = {
+                        "key": spec.key,
+                        "channel": 0,
+                        "message": "计算信号",
+                        "signal": spec.name,
+                        "unit": spec.unit,
+                        "computed": True,
+                        "expr": spec.expr,
+                        "missing_reason": ws.computed_error(spec.key),
+                    }
+                    tree_order.append(spec.key)
+
         kept = [k for k in self._selected_order if k in by_key]
         kept_set = set(kept)
         for k in tree_order:
@@ -5690,14 +6892,16 @@ class MainWindow(QMainWindow):
         load_set = ws.loading_keys() if has_data else set()
         grp_map = ws.group_map_for_legend() if (ws is not None and hasattr(ws, "group_map_for_legend")) else {}
         known_keys = set(ws.canvas.keys()) if has_data else set()
+        unit_overrides = ws.canvas.unit_overrides() if (ws is not None and hasattr(ws.canvas, "unit_overrides")) else {}
         items: list[dict] = []
         for entry in entries:
             key = entry["key"]
             grp = grp_map.get(key)
+            eff_entry = {**entry, "unit": unit_overrides[key]} if key in unit_overrides else entry
             if has_data:
                 in_session = key in known_keys
                 items.append({
-                    **entry,
+                    **eff_entry,
                     "color": color_map.get(key, ""),
                     "line_style": ls_map.get(key, "line"),
                     "visible": key in vis_keys,
@@ -5708,7 +6912,7 @@ class MainWindow(QMainWindow):
                 })
             else:
                 items.append({
-                    **entry,
+                    **eff_entry,
                     "color": color_map.get(key, ""),
                     "line_style": "line",
                     "visible": bool(self._pre_load_visible.get(key, True)),
@@ -5857,6 +7061,8 @@ class MainWindow(QMainWindow):
                 )
         self._sync_plot_state_to_tree()
         self._sync_selected_panel()
+        self._signal_history.record(matched, weight=0.6)
+        self._refresh_frequent_suggestions()
         self._notify(f"已添加 {len(matched)} 个信号至已选列表")
 
     def _on_selected_visibility_toggled(self, key: str, visible: bool) -> None:
@@ -5888,13 +7094,28 @@ class MainWindow(QMainWindow):
             self._sync_selected_panel()
 
     def _on_selected_remove_requested(self, keys: list[str]) -> None:
-        """从「已选信号」栏移出（同步取消 DBC 信号树勾选，并从画布隐藏）。"""
+        """从「已选信号」栏移出（同步取消 DBC 信号树勾选，并从画布隐藏；支持 Toast 一键撤销）。"""
         remove_set = {str(k) for k in (keys or []) if k}
         if not remove_set:
             return
+        prev_order = list(self._selected_order)
+        prev_vis = dict(self._pre_load_visible)
+        removed_ordered = [k for k in prev_order if k in remove_set] or list(remove_set)
+        removed_calc_specs: dict[str, dict] = {}
+        if hasattr(self, "preview_workspace"):
+            existing_calcs = {s.key: s for s in self.preview_workspace.computed_specs()}
+            for key in remove_set:
+                if key.startswith("calc/") and key in existing_calcs:
+                    removed_calc_specs[key] = dict(existing_calcs[key].to_dict())
+
         self._checks_guard = True
         try:
             for key in remove_set:
+                if key.startswith("calc/"):
+                    if hasattr(self, "preview_workspace"):
+                        self.preview_workspace.remove_computed_signal(key)
+                    self._pre_load_visible.pop(key, None)
+                    continue
                 sig_item = self._find_signal_item(key)
                 if sig_item is not None and self._is_checkable(sig_item):
                     sig_item.setCheckState(Qt.CheckState.Unchecked)
@@ -5908,6 +7129,56 @@ class MainWindow(QMainWindow):
         self._sync_select_all_checkbox()
         self._refresh_action_state()
         self._sync_preview_after_batch_check(changed_keys=list(remove_set), checked=False)
+
+        def _undo_remove() -> None:
+            self._checks_guard = True
+            try:
+                for key in removed_ordered:
+                    if key.startswith("calc/"):
+                        spec_dict = removed_calc_specs.get(key)
+                        if spec_dict and hasattr(self, "preview_workspace"):
+                            spec = computed_expr.ComputedSignalSpec.from_dict(spec_dict)
+                            if spec is not None:
+                                self.preview_workspace.register_computed_signal(spec)
+                        continue
+                    sig_item = self._find_signal_item(key)
+                    if sig_item is not None and self._is_checkable(sig_item):
+                        sig_item.setCheckState(Qt.CheckState.Checked)
+            finally:
+                self._checks_guard = False
+            restored_order: list[str] = []
+            current_set = set(self._selected_order) | set(removed_ordered)
+            for k in prev_order:
+                if k in current_set and k not in restored_order:
+                    restored_order.append(k)
+            for k in self._selected_order + removed_ordered:
+                if k not in restored_order:
+                    restored_order.append(k)
+            self._selected_order = restored_order
+            for k in removed_ordered:
+                if k in prev_vis:
+                    self._pre_load_visible[k] = prev_vis[k]
+            self._cascade_checks()
+            if self.signal_proxy._only_checked:  # noqa: SLF001
+                self.signal_proxy.invalidateFilter()
+            self._sync_select_all_checkbox()
+            self._refresh_action_state()
+            self._sync_preview_after_batch_check(changed_keys=list(removed_ordered), checked=True)
+            self._notify("已撤销移出信号", level="info", toast=True, duration_ms=2500)
+
+        if len(removed_ordered) == 1:
+            short = removed_ordered[0].rsplit("/", 1)[-1]
+            msg = f"已移出信号「{short}」"
+        else:
+            msg = f"已移出 {len(removed_ordered)} 个信号"
+        self._notify(
+            msg,
+            level="info",
+            toast=True,
+            action_text="撤销",
+            on_action=_undo_remove,
+            duration_ms=5000,
+        )
 
     def _on_selected_clear_all(self) -> None:
         self._selected_order.clear()
@@ -5946,6 +7217,87 @@ class MainWindow(QMainWindow):
                 if k not in ordered:
                     ordered.append(k)
             ws.reorder_keys(ordered)
+
+    def _available_signals_for_computed(self) -> list[dict]:
+        """收集可供计算公式引用的信号列表（已选信号优先置顶，其次为当前 DBC 全部信号）。"""
+        seen: set[str] = set()
+        items: list[dict] = []
+        for entry in self._all_checked_signal_entries():
+            k = str(entry.get("key") or "")
+            if k and k not in seen:
+                seen.add(k)
+                items.append(entry)
+        for row in range(self.signal_model.rowCount()):
+            ch_item = self.signal_model.item(row)
+            if ch_item is None:
+                continue
+            ch = int(ch_item.data(CH_ROLE) or 0)
+            for msg_item in self._iter_messages(ch_item):
+                msg_name = str(msg_item.data(MSG_ROLE) or "")
+                for idx in range(msg_item.rowCount()):
+                    sig_item = msg_item.child(idx)
+                    if sig_item is None or sig_item.data(NODE_ROLE) != NODE_SIGNAL:
+                        continue
+                    key = self._signal_item_key(sig_item)
+                    if not key or key in seen:
+                        continue
+                    seen.add(key)
+                    sig_name = str(sig_item.data(SIG_ROLE) or "")
+                    text = sig_item.text()
+                    unit = text[text.rfind("[") + 1:-1].strip() if ("[" in text and text.endswith("]")) else ""
+                    items.append({
+                        "key": key,
+                        "channel": ch,
+                        "message": msg_name,
+                        "signal": sig_name,
+                        "unit": unit,
+                    })
+        return items
+
+    def _open_computed_signal_dialog(self, existing_key: str | None = None) -> None:
+        ws = getattr(self, "preview_workspace", None)
+        if ws is None:
+            return
+        avail = self._available_signals_for_computed()
+        if not avail:
+            self._notify("请先加载 DBC 并解析信号，再创建计算信号", level="warning", toast=True)
+            return
+        existing = ws.computed_spec(existing_key) if existing_key else None
+        preview_fn = (
+            ws._session.preview_computed_signal  # noqa: SLF001
+            if (ws._session is not None and hasattr(ws._session, "preview_computed_signal"))  # noqa: SLF001
+            else None
+        )
+        dlg = computed_expr.ComputedSignalDialog(
+            available_signals=avail,
+            existing=existing,
+            preview_fn=preview_fn,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        spec = dlg.current_spec()
+        cat_keys = [s["key"] for s in avail]
+        ok, err = ws.register_computed_signal(spec, catalog_keys=cat_keys)
+        if spec.key not in self._selected_order:
+            self._selected_order.append(spec.key)
+        self._pre_load_visible[spec.key] = True
+        self._sync_selected_panel()
+        if ok:
+            self._notify(f"计算信号「ƒ {spec.name}」已添加", level="success", toast=True)
+        else:
+            self._notify(f"计算信号「ƒ {spec.name}」已保存，但暂无法求值：{err}", level="warning", toast=True)
+
+    def _delete_computed_signal(self, key: str) -> None:
+        if not key:
+            return
+        ws = getattr(self, "preview_workspace", None)
+        if ws is not None:
+            ws.remove_computed_signal(key)
+        self._selected_order = [k for k in self._selected_order if k != key]
+        self._pre_load_visible.pop(key, None)
+        self._sync_selected_panel()
+        self._notify("已删除计算信号", level="info", toast=True)
 
     def _locate_signal_in_tree(self, key: str) -> None:
         sig_item = self._find_signal_item(key)
@@ -6396,6 +7748,7 @@ class MainWindow(QMainWindow):
         if not out_dir:
             return
         self._remember_dir("last_out_dir", out_dir)
+        self._signal_history.record(self._selection_keys(selection), weight=1.0)
         config = {
             "blf_paths": [e.path for e in self.entries],
             "dbc_by_channel": self._merged_dbc_map(),
@@ -6859,6 +8212,7 @@ class MainWindow(QMainWindow):
                 f"有 {len(errors)} 个文件失败：{os.path.basename(str(first.get('file', '')))} "
                 f"{first.get('code', '')} {first.get('message', '')}",
                 level="warning", toast=True, duration_ms=6000)
+        self._alert_if_background()
 
     def _on_convert_failed(self, message: str) -> None:
         """失败/取消回调：取消回待命，失败发红字 ToastBanner（不弹窗）。"""
@@ -6940,7 +8294,16 @@ class MainWindow(QMainWindow):
         allowed, current = self._plot_guard()
         if not allowed:
             return
-        effective_sel = selection or current
+        if selection is None and (
+            len(self._view_tabs) > 1
+            or (hasattr(self, "preview_workspace") and self.preview_workspace.computed_specs())
+        ):
+            union_sel = self._union_selection_across_tabs()
+            effective_sel = union_sel or current
+            self._active_tab_keys_for_open = list(self._selected_order) or self._selection_keys(current)
+        else:
+            effective_sel = selection or current
+            self._active_tab_keys_for_open = None
         selected_keys = self._selection_keys(effective_sel)
         if (not self.quiet_dialogs and selection is None
                 and preferred_visible is None and len(selected_keys) > 50):
@@ -6957,6 +8320,7 @@ class MainWindow(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 return
         self._plot_selection = effective_sel
+        self._signal_history.record(selected_keys, weight=1.2)
         self._plot_action = "preview"
         self._plot_out_path = None
         self._plot_time_format = self._current_time_format()
@@ -6983,9 +8347,10 @@ class MainWindow(QMainWindow):
             and int(last_cfg.get("cache_budget_mb") or 0) == int(cur_cfg.get("cache_budget_mb") or 0)
         )
         if same_source:
-            selected_set = set(selected_keys)
-            ordered_selected = [k for k in self._selected_order if k in selected_set]
-            for k in selected_keys:
+            active_keys = self._active_tab_keys_for_open or selected_keys
+            active_set = set(active_keys)
+            ordered_selected = [k for k in self._selected_order if k in active_set]
+            for k in active_keys:
                 if k not in ordered_selected:
                     ordered_selected.append(k)
             if ws.sync_selected_keys_incremental(
@@ -6994,6 +8359,7 @@ class MainWindow(QMainWindow):
                 self._last_preview_config = cur_cfg
                 self._plot_preferred_visible = None
                 self._pending_eye_key = None
+                self._active_tab_keys_for_open = None
                 self._sync_selected_panel()
                 self._notify(f"已增量刷新预览（{len(ordered_selected)} 个信号）")
                 return
@@ -7050,10 +8416,14 @@ class MainWindow(QMainWindow):
         config = self._preview_session_config(selection, time_format)
         selected_keys = self._selection_keys(selection)
         selected_set = set(selected_keys)
-        ordered_selected = [k for k in self._selected_order if k in selected_set]
-        for k in selected_keys:
-            if k not in ordered_selected:
-                ordered_selected.append(k)
+        tab_scope = self._active_tab_keys_for_open
+        if tab_scope:
+            ordered_selected = [k for k in tab_scope if k in selected_set]
+        else:
+            ordered_selected = [k for k in self._selected_order if k in selected_set]
+            for k in selected_keys:
+                if k not in ordered_selected:
+                    ordered_selected.append(k)
         if self._plot_preferred_visible is not None:
             initial_keys = [k for k in self._plot_preferred_visible if k in selected_set]
         else:
@@ -7317,6 +8687,7 @@ class MainWindow(QMainWindow):
         if action == "preview":
             if isinstance(report, dict) and report.get("session") is not None:
                 self._open_preview_session(report)
+                self._alert_if_background()
             else:
                 self._finish_plot_failed("打开预览会话失败：内核返回为空")
             return
@@ -7346,6 +8717,7 @@ class MainWindow(QMainWindow):
                 on_action=self._open_last_output,
                 duration_ms=5500,
             )
+            self._alert_if_background()
             return
         if not isinstance(report, dict) or not report.get("ok"):
             self._finish_plot_failed("取数失败：内核返回 ok=False")
@@ -7434,10 +8806,13 @@ class MainWindow(QMainWindow):
         elif not self._preview_settings_from_preset:
             view_settings = {key: value for key, value in view_settings.items()
                              if key not in ("visible", "order")}
+        active_tab_keys = self._active_tab_keys_for_open
+        self._active_tab_keys_for_open = None
         try:
             self.preview_workspace.set_session(
                 session, info=info, stats=result.get("stats") or [], config=config,
                 initial_keys=initial_keys,
+                active_tab_keys=active_tab_keys,
                 format_meta=result.get("format_meta") or {},
                 settings=view_settings,
                 time_format=time_format,
@@ -7613,6 +8988,7 @@ class MainWindow(QMainWindow):
     ) -> bool:
         blf_or_dirs: list[str] = []
         dbc_paths: list[str] = []
+        json_paths: list[str] = []
         for local in paths:
             if not local:
                 continue
@@ -7620,6 +8996,8 @@ class MainWindow(QMainWindow):
                 blf_or_dirs.append(local)
             elif local.lower().endswith(".dbc"):
                 dbc_paths.append(local)
+            elif os.path.isfile(local) and local.lower().endswith(".json"):
+                json_paths.append(local)
         handled = False
         if blf_or_dirs:
             self.add_blf_paths(blf_or_dirs)
@@ -7642,6 +9020,17 @@ class MainWindow(QMainWindow):
                             target_ch = int(ch_val)
                 if target_ch is not None:
                     self.bind_dbc_to_channel(target_ch, dbc_path)
+        if json_paths:
+            handled = True
+            for jp in json_paths:
+                try:
+                    preset = preset_store.import_preset_file(jp)
+                except preset_store.PresetError as exc:
+                    self._notify(f"拖入的配置 JSON 无效：{exc}", level="warning", toast=True)
+                    continue
+                self.apply_preset(preset)
+                self._notify(f"已拖入并应用配置「{preset.name}」", level="success", toast=True)
+                break
         return handled
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt 命名
@@ -7650,6 +9039,7 @@ class MainWindow(QMainWindow):
             return
         has_blf = False
         has_dbc = False
+        has_json = False
         for url in event.mimeData().urls():
             local = url.toLocalFile()
             if not local:
@@ -7658,7 +9048,9 @@ class MainWindow(QMainWindow):
                 has_blf = True
             elif local.lower().endswith(".dbc"):
                 has_dbc = True
-        if has_blf or has_dbc:
+            elif os.path.isfile(local) and local.lower().endswith(".json"):
+                has_json = True
+        if has_blf or has_dbc or has_json:
             if has_blf and self._workspace_mode == "preview" and self._sidebar_collapsed.get("blf"):
                 self.set_sidebar_section_collapsed("blf", False)
             if has_dbc and self._workspace_mode == "preview" and self._sidebar_collapsed.get("dbc"):
@@ -7755,9 +9147,11 @@ class MainWindow(QMainWindow):
                     drawer.close_drawer(animate=False)
                 except RuntimeError:
                     pass
+        if not self._suppress_workspace_save and self._restore_last_workspace_enabled:
+            self.save_last_workspace()
         self._save_window_prefs()
-        workers = (self.convert_worker, self.scan_worker, self.dbc_worker, self.plot_worker)
-        self.convert_worker = self.scan_worker = self.dbc_worker = self.plot_worker = None
+        workers = (self.convert_worker, self.scan_worker, self.dbc_worker, self.plot_worker, self._update_worker)
+        self.convert_worker = self.scan_worker = self.dbc_worker = self.plot_worker = self._update_worker = None
         for worker in workers:
             _reap_or_orphan_worker(worker, wait_ms=3000)
         if hasattr(self, "preview_workspace"):
@@ -9321,6 +10715,8 @@ def _main_impl(argv: list[str] | None = None) -> int:
     else:
         window.lbl_status.setText("就绪：拖入 BLF 文件并在通道上右键「添加 DBC…」，再点击「解析信号」"
                                   if KERNEL_READY else KERNEL_MISSING_TEXT)
+        QTimer.singleShot(80, window.maybe_restore_last_workspace)
+        QTimer.singleShot(2500, window.maybe_auto_check_updates)
     rc = int(app.exec())
     _destroy_window(window)
     return rc

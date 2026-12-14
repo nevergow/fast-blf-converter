@@ -22,6 +22,7 @@ use pyo3::types::{PyDict, PyList};
 use rayon::prelude::*;
 use serde_json::json;
 
+use crate::computed::{self, ComputedSpec};
 use crate::decoder::{
     decode_signal_bytes_opt, DecodePlan, MessagePlan, Progress, Selection, SignalPlan,
 };
@@ -513,6 +514,17 @@ struct PrefetchStatus {
     message: String,
 }
 
+struct ComputedSignalData {
+    key: String,
+    name: String,
+    unit: Option<String>,
+    expr_text: String,
+    times: Vec<f64>,
+    values: Vec<f64>,
+    stats: SignalStats,
+    pyramid: SignalPyramid,
+}
+
 struct SessionState {
     /// 不可变快照（`Arc`）：`compute_view` 只在锁内 clone 它，真正读盘全在锁外。
     meta: Arc<CacheMeta>,
@@ -544,6 +556,8 @@ struct SessionState {
     view_error_first: Option<String>,
     /// 按信号配置的异常值剔除规则（`key -> OutlierFilter`）。
     signal_filters: HashMap<String, OutlierFilter>,
+    /// v0.11：用户在会话内定义的计算信号（`calc/... -> ComputedSignalData`）。
+    computed: HashMap<String, Arc<ComputedSignalData>>,
     closed: bool,
 }
 
@@ -726,6 +740,7 @@ impl SessionInner {
             pyramid_bytes: state.pyramid_bytes,
             pyramid_budget_bytes: PYRAMID_BUDGET_LIMIT,
             prefetch_busy: state.prefetch.busy,
+            computed: state.computed.values().cloned().collect(),
         }
     }
 
@@ -1144,6 +1159,25 @@ impl SessionInner {
                 }
             }
         }
+        // v0.11：合并激活的计算信号（零磁盘 I/O，基于原始样本金字塔与二分窗口）
+        for comp in &snapshot.computed {
+            let flt = snapshot.signal_filters.get(&comp.key);
+            let (values, left, right) = query_computed_view(
+                comp,
+                flt,
+                raw_t0,
+                raw_t1,
+                raw_min,
+                format,
+                n_out,
+            );
+            pending.push(PendingSeries {
+                key: comp.key.clone(),
+                values,
+                left,
+                right,
+            });
+        }
 
         let mut out_t: Vec<f64> = Vec::new();
         let mut out_series: Vec<ViewSeries> = pending
@@ -1217,7 +1251,12 @@ impl SessionInner {
         for key in &used {
             state.touch_pyramid(key);
         }
+        let mut active_computed: Vec<Arc<ComputedSignalData>> = Vec::new();
         for key in &state.active {
+            if let Some(comp) = state.computed.get(key) {
+                active_computed.push(Arc::clone(comp));
+                continue;
+            }
             let Some(&index) = self.catalog_by_key.get(key) else {
                 continue;
             };
@@ -1243,6 +1282,7 @@ impl SessionInner {
             format: state.time_format,
             meta: Arc::clone(&state.meta),
             by_message,
+            computed: active_computed,
             time_indices,
             signal_filters: state.signal_filters.clone(),
             pending,
@@ -1260,6 +1300,12 @@ impl SessionInner {
                 return Ok((0, 0));
             }
             for key in keys {
+                if state.computed.contains_key(key) {
+                    if state.active.insert(key.clone()) {
+                        added += 1;
+                    }
+                    continue;
+                }
                 let Some(&catalog_index) = self.catalog_by_key.get(key) else {
                     continue;
                 };
@@ -1330,6 +1376,98 @@ impl SessionInner {
         max_val: Option<f64>,
         threshold: Option<f64>,
     ) -> Result<(Option<OutlierFilter>, SignalStats, bool), CoreError> {
+        let computed_opt = {
+            let state = self.lock_state();
+            state.computed.get(key).cloned()
+        };
+        if let Some(comp) = computed_opt {
+            let mode_norm = mode.trim().to_ascii_lowercase();
+            let new_filter: Option<OutlierFilter> = match mode_norm.as_str() {
+                "" | "off" | "none" => None,
+                "range" => {
+                    let lo = min_val.filter(|v| v.is_finite());
+                    let hi = max_val.filter(|v| v.is_finite());
+                    if let (Some(a), Some(b)) = (lo, hi) {
+                        if a > b {
+                            return Err(CoreError::bad_config(format!(
+                                "异常值有效区间非法：下限 {a} 大于上限 {b}"
+                            )));
+                        }
+                    }
+                    if lo.is_none() && hi.is_none() {
+                        None
+                    } else {
+                        Some(OutlierFilter::Range { min: lo, max: hi })
+                    }
+                }
+                "spike" => {
+                    let thr = threshold.unwrap_or(0.0);
+                    if !thr.is_finite() || thr <= 0.0 {
+                        return Err(CoreError::bad_config(
+                            "尖峰突变阈值必须为正数（例如 10.0）",
+                        ));
+                    }
+                    Some(OutlierFilter::Spike { threshold: thr })
+                }
+                "mad" => {
+                    let k = threshold.unwrap_or(3.5);
+                    if !k.is_finite() || k <= 0.0 {
+                        return Err(CoreError::bad_config(
+                            "离群统计倍数 k 必须为正数（例如 3.5）",
+                        ));
+                    }
+                    let mut finite: Vec<f64> =
+                        comp.values.iter().copied().filter(|v| v.is_finite()).collect();
+                    let (lo, hi) = if finite.is_empty() {
+                        (f64::NEG_INFINITY, f64::INFINITY)
+                    } else {
+                        finite.sort_by(f64::total_cmp);
+                        let med = finite[finite.len() / 2];
+                        let mut devs: Vec<f64> = finite.iter().map(|v| (v - med).abs()).collect();
+                        devs.sort_by(f64::total_cmp);
+                        let mad = devs[devs.len() / 2];
+                        let scale = 1.4826 * mad;
+                        if scale <= 1e-12 {
+                            (med, med)
+                        } else {
+                            (med - k * scale, med + k * scale)
+                        }
+                    };
+                    Some(OutlierFilter::Mad { k, lo, hi })
+                }
+                other => {
+                    return Err(CoreError::bad_config(format!(
+                        "不支持的异常值剔除模式：`{other}`（合法值：off / range / spike / mad）"
+                    )));
+                }
+            };
+            let mut filtered_pairs: Vec<(f64, f64)> = comp
+                .times
+                .iter()
+                .copied()
+                .zip(comp.values.iter().copied())
+                .collect();
+            let orig_len = filtered_pairs.len() as u64;
+            filter_time_value_stream(&mut filtered_pairs, new_filter.as_ref());
+            let mut stats = compute_slice_stats(
+                &filtered_pairs.iter().map(|&(_, v)| v).collect::<Vec<f64>>(),
+            );
+            stats.filtered_count = orig_len.saturating_sub(stats.count);
+            let mut state = self.lock_state();
+            if state.closed {
+                return Ok((None, SignalStats::default(), true));
+            }
+            match &new_filter {
+                Some(flt) => {
+                    state.signal_filters.insert(key.to_string(), flt.clone());
+                }
+                None => {
+                    state.signal_filters.remove(key);
+                }
+            }
+            return Ok((new_filter, stats, false));
+        }
+
         let Some(&cat_idx) = self.catalog_by_key.get(key) else {
             return Err(CoreError::bad_config(format!(
                 "未知信号 key：{key}（无法设置异常值过滤）"
@@ -1451,9 +1589,16 @@ impl SessionInner {
         } else {
             keys.to_vec()
         };
+        let known_computed: HashSet<String> = {
+            let state = self.lock_state();
+            state.computed.keys().cloned().collect()
+        };
         let unknown: Vec<&str> = wanted
             .iter()
-            .filter(|key| !self.catalog_by_key.contains_key(key.as_str()))
+            .filter(|key| {
+                !self.catalog_by_key.contains_key(key.as_str())
+                    && !known_computed.contains(key.as_str())
+            })
             .map(String::as_str)
             .collect();
         if !unknown.is_empty() {
@@ -1521,7 +1666,13 @@ impl SessionInner {
         let state = self.lock_state();
         let mut out = Vec::with_capacity(wanted.len());
         for key in wanted {
-            if let Some(entry) = state.pyramids.get(&key) {
+            if let Some(comp) = state.computed.get(&key) {
+                out.push(StatRow {
+                    key,
+                    stats: comp.stats,
+                    pending: false,
+                });
+            } else if let Some(entry) = state.pyramids.get(&key) {
                 out.push(StatRow {
                     key,
                     stats: entry.stats,
@@ -1557,7 +1708,7 @@ impl SessionInner {
         grid_w: usize,
         grid_h: usize,
     ) -> Result<XyData, CoreError> {
-        let (closed, dir, format, meta, time_indices, signal_filters) = {
+        let (closed, dir, format, meta, time_indices, signal_filters, computed_map) = {
             let state = self.lock_state();
             (
                 state.closed,
@@ -1566,6 +1717,7 @@ impl SessionInner {
                 Arc::clone(&state.meta),
                 state.time_indices.clone(),
                 state.signal_filters.clone(),
+                state.computed.clone(),
             )
         };
         let empty = |truncated: bool| XyData {
@@ -1576,18 +1728,6 @@ impl SessionInner {
             truncated,
         };
         if closed || y_keys.is_empty() {
-            return Ok(empty(false));
-        }
-        let Some(&x_idx) = self.catalog_by_key.get(x_key) else {
-            return Ok(empty(false));
-        };
-        let x_cat = &self.catalog[x_idx];
-        let Some(x_meta) =
-            meta.segment_for_signal(x_cat.channel, x_cat.frame_id, &x_cat.signal.name)
-        else {
-            return Ok(empty(true));
-        };
-        if x_meta.frames == 0 {
             return Ok(empty(false));
         }
 
@@ -1603,31 +1743,52 @@ impl SessionInner {
             return Ok(empty(true));
         }
 
-        // 读取 X 信号在 [raw_t0, raw_t1] 范围内的时间序列（前/后各多取 1 帧作 ZOH/线性插值锚点）。
-        let x_coarse = time_indices
-            .get(&(x_cat.channel, x_cat.frame_id))
-            .map(|a| a.as_ref());
-        let mut x_samples = read_signal_window_samples(
-            &dir,
-            x_meta,
-            &x_cat.signal,
-            raw_t0,
-            raw_t1,
-            true,
-            true,
-            x_coarse,
-        )?;
+        let mut x_samples = if let Some(x_comp) = computed_map.get(x_key) {
+            read_computed_window_samples(x_comp, raw_t0, raw_t1, true, true)
+        } else {
+            let Some(&x_idx) = self.catalog_by_key.get(x_key) else {
+                return Ok(empty(false));
+            };
+            let x_cat = &self.catalog[x_idx];
+            let Some(x_meta) =
+                meta.segment_for_signal(x_cat.channel, x_cat.frame_id, &x_cat.signal.name)
+            else {
+                return Ok(empty(true));
+            };
+            if x_meta.frames == 0 {
+                return Ok(empty(false));
+            }
+            let x_coarse = time_indices
+                .get(&(x_cat.channel, x_cat.frame_id))
+                .map(|a| a.as_ref());
+            read_signal_window_samples(
+                &dir,
+                x_meta,
+                &x_cat.signal,
+                raw_t0,
+                raw_t1,
+                true,
+                true,
+                x_coarse,
+            )?
+        };
         filter_time_value_stream(&mut x_samples, signal_filters.get(x_key));
         if x_samples.is_empty() {
             return Ok(empty(false));
         }
 
-        // 按报文分组 Y 信号（同报文只读一遍 .bin），保留调用方顺序。
+        // 按报文分组 Y 信号（同报文只读一遍 .bin），保留调用方顺序；计算信号直接从内存读取。
         let mut by_msg: BTreeMap<(u32, u32), Vec<(usize, String, Arc<SignalPlan>)>> =
             BTreeMap::new();
+        let mut computed_y: Vec<(usize, String, Arc<ComputedSignalData>)> = Vec::new();
         let mut any_missing = false;
         let mut valid_count = 0usize;
         for (ord, yk) in y_keys.iter().enumerate() {
+            if let Some(y_comp) = computed_map.get(yk) {
+                computed_y.push((ord, yk.clone(), Arc::clone(y_comp)));
+                valid_count += 1;
+                continue;
+            }
             let Some(&y_idx) = self.catalog_by_key.get(yk) else {
                 continue;
             };
@@ -1749,6 +1910,20 @@ impl SessionInner {
                 ordered.push((ord, item));
             }
         }
+        for (ord, yk, y_comp) in computed_y {
+            let mut y_stream = read_computed_window_samples(&y_comp, raw_t0, raw_t1, false, false);
+            filter_time_value_stream(&mut y_stream, signal_filters.get(&yk));
+            let (item, xmin, xmax) = align_and_decimate_xy(
+                &yk, &x_samples, &y_stream, linear, raw_min, format, cap_points, gw, gh,
+            );
+            if xmin.is_finite() && xmin < global_xmin {
+                global_xmin = xmin;
+            }
+            if xmax.is_finite() && xmax > global_xmax {
+                global_xmax = xmax;
+            }
+            ordered.push((ord, item));
+        }
         ordered.sort_by_key(|(ord, _)| *ord);
         let series: Vec<XySeriesItem> = ordered.into_iter().map(|(_, item)| item).collect();
         Ok(XyData {
@@ -1759,6 +1934,422 @@ impl SessionInner {
             truncated: any_missing,
         })
     }
+
+    /// v0.11：解析 JSON 规范并在原始帧缓存样本上求值计算信号。
+    fn evaluate_computed_from_json(&self, spec_json: &str) -> Result<ComputedSignalData, CoreError> {
+        let spec: ComputedSpec = serde_json::from_str(spec_json).map_err(|err| {
+            CoreError::bad_config(format!("计算信号 JSON 规范解析失败：{err}"))
+        })?;
+        if spec.key.trim().is_empty() || spec.name.trim().is_empty() {
+            return Err(CoreError::bad_config("计算信号必须提供非空的 key 与名称"));
+        }
+        let ref_keys = computed::collect_referenced_keys(&spec);
+        if ref_keys.is_empty() {
+            return Err(CoreError::bad_config("计算公式至少需要引用一个输入信号"));
+        }
+        let (dir, meta, existing_computed) = {
+            let state = self.lock_state();
+            if state.closed {
+                return Err(CoreError::bad_config("预览会话已关闭"));
+            }
+            (state.dir.clone(), Arc::clone(&state.meta), state.computed.clone())
+        };
+
+        // 按报文分组读取原始样本（同报文多个信号只读一遍 .bin；已定义的计算信号支持链式引用）
+        let mut by_msg: BTreeMap<(u32, u32), Vec<(String, Arc<SignalPlan>)>> = BTreeMap::new();
+        let mut raw_streams: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
+        for key in &ref_keys {
+            if key == &spec.key {
+                return Err(CoreError::bad_config(format!(
+                    "计算信号 `{key}` 不能递归引用自身"
+                )));
+            }
+            if let Some(comp) = existing_computed.get(key) {
+                let pairs: Vec<(f64, f64)> = comp
+                    .times
+                    .iter()
+                    .copied()
+                    .zip(comp.values.iter().copied())
+                    .collect();
+                raw_streams.insert(key.clone(), pairs);
+                continue;
+            }
+            let Some(&idx) = self.catalog_by_key.get(key.as_str()) else {
+                return Err(CoreError::bad_config(format!(
+                    "计算公式引用的信号 `{key}` 不存在于当前 DBC 中"
+                )));
+            };
+            let cat = &self.catalog[idx];
+            if meta
+                .segment_for_signal(cat.channel, cat.frame_id, &cat.signal.name)
+                .is_none()
+            {
+                return Err(CoreError::bad_config(format!(
+                    "输入信号 `{key}` 尚未进入帧缓存，请先勾选该信号并刷新预览"
+                )));
+            }
+            by_msg
+                .entry((cat.channel, cat.frame_id))
+                .or_default()
+                .push((key.clone(), Arc::clone(&cat.signal)));
+        }
+
+        for ((ch, fid), sigs) in by_msg {
+            if ch == crate::mdf3::MDF_VIRTUAL_CHANNEL {
+                for (key, sig) in sigs {
+                    let Some(seg_meta) = meta.segment_for_signal(ch, fid, &sig.name) else {
+                        continue;
+                    };
+                    let samples = read_all_signal_samples_single(&dir, seg_meta, &sig)?;
+                    raw_streams.insert(key, samples);
+                }
+            } else if let Some(msg_meta) = meta.message(ch, fid) {
+                let plans: Vec<Arc<SignalPlan>> = sigs.iter().map(|(_, s)| Arc::clone(s)).collect();
+                let mut batches = read_all_signal_samples_multi(&dir, msg_meta, &plans)?;
+                for (slot, (key, _)) in sigs.into_iter().enumerate() {
+                    raw_streams.insert(key, std::mem::take(&mut batches[slot]));
+                }
+            }
+        }
+
+        let (times, values) = computed::evaluate_computed_signal(&spec, &raw_streams)?;
+        let (pyramid, stats) = build_computed_pyramid_and_stats(&values);
+        Ok(ComputedSignalData {
+            key: spec.key,
+            name: spec.name,
+            unit: spec.unit.filter(|u| !u.trim().is_empty()),
+            expr_text: spec.expr_text,
+            times,
+            values,
+            stats,
+            pyramid,
+        })
+    }
+}
+
+fn read_all_signal_samples_single(
+    dir: &Path,
+    meta: &CachedMessageMeta,
+    signal: &SignalPlan,
+) -> Result<Vec<(f64, f64)>, CoreError> {
+    if meta.frames == 0 {
+        return Ok(Vec::new());
+    }
+    let path = meta.path(dir);
+    let file = File::open(&path).map_err(|err| {
+        CoreError::blf_parse(format!("打开帧缓存失败：{}（{err}）", meta.file))
+    })?;
+    let mut out = Vec::with_capacity((meta.frames as usize).min(1_000_000));
+    let mut pos = 0u64;
+    while pos < meta.frames {
+        let take = ((meta.frames - pos) as usize).min(16_384);
+        let recs = frame_cache::read_records_range_file(&file, meta, pos, take, &path)?;
+        for rec in &recs {
+            if !rec.timestamp.is_finite() {
+                continue;
+            }
+            if let Some(val) = frame_cache::decode_cached_record(meta, signal, rec) {
+                if val.is_finite() {
+                    out.push((rec.timestamp, val));
+                }
+            }
+        }
+        pos += take as u64;
+    }
+    Ok(out)
+}
+
+fn read_all_signal_samples_multi(
+    dir: &Path,
+    meta: &CachedMessageMeta,
+    signals: &[Arc<SignalPlan>],
+) -> Result<Vec<Vec<(f64, f64)>>, CoreError> {
+    if meta.frames == 0 || signals.is_empty() {
+        return Ok(vec![Vec::new(); signals.len()]);
+    }
+    let path = meta.path(dir);
+    let file = File::open(&path).map_err(|err| {
+        CoreError::blf_parse(format!("打开帧缓存失败：{}（{err}）", meta.file))
+    })?;
+    let cap = (meta.frames as usize).min(1_000_000);
+    let mut streams: Vec<Vec<(f64, f64)>> = (0..signals.len())
+        .map(|_| Vec::with_capacity(cap))
+        .collect();
+    let mut pos = 0u64;
+    while pos < meta.frames {
+        let take = ((meta.frames - pos) as usize).min(16_384);
+        let recs = frame_cache::read_records_range_file(&file, meta, pos, take, &path)?;
+        for rec in &recs {
+            if !rec.timestamp.is_finite() {
+                continue;
+            }
+            for (slot, sig) in signals.iter().enumerate() {
+                if let Some(val) = frame_cache::decode_cached_record(meta, sig, rec) {
+                    if val.is_finite() {
+                        streams[slot].push((rec.timestamp, val));
+                    }
+                }
+            }
+        }
+        pos += take as u64;
+    }
+    Ok(streams)
+}
+
+fn compute_slice_stats(values: &[f64]) -> SignalStats {
+    let mut count = 0u64;
+    let mut vmin = f64::INFINITY;
+    let mut vmax = f64::NEG_INFINITY;
+    let mut sum = 0.0f64;
+    let mut first = f64::NAN;
+    let mut last = f64::NAN;
+    for &v in values {
+        if !v.is_finite() {
+            continue;
+        }
+        if count == 0 {
+            first = v;
+        }
+        last = v;
+        if v < vmin {
+            vmin = v;
+        }
+        if v > vmax {
+            vmax = v;
+        }
+        sum += v;
+        count += 1;
+    }
+    if count == 0 {
+        return SignalStats::default();
+    }
+    SignalStats {
+        count,
+        vmin,
+        vmax,
+        mean: sum / count as f64,
+        first,
+        last,
+        filtered_count: 0,
+    }
+}
+
+fn build_computed_pyramid_and_stats(values: &[f64]) -> (SignalPyramid, SignalStats) {
+    let stats = compute_slice_stats(values);
+    let frames = values.len() as u64;
+    if frames == 0 {
+        return (SignalPyramid { levels: Vec::new() }, stats);
+    }
+    let base_buckets = frames.div_ceil(10) as usize;
+    let mut base = LevelBuilder::new(10, base_buckets);
+    for (idx, &v) in values.iter().enumerate() {
+        if v.is_finite() {
+            base.push(idx as u64, v);
+        }
+    }
+    let mut levels = vec![base.finish()];
+    while let Some(prev) = levels.last() {
+        if prev.len() <= 1 {
+            break;
+        }
+        levels.push(reduce_level(prev));
+    }
+    (SignalPyramid { levels }, stats)
+}
+
+fn read_computed_window_samples(
+    comp: &ComputedSignalData,
+    raw_t0: f64,
+    raw_t1: f64,
+    include_prev: bool,
+    include_next: bool,
+) -> Vec<(f64, f64)> {
+    let n = comp.times.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut start = comp.times.partition_point(|&t| t < raw_t0);
+    let mut end = comp.times.partition_point(|&t| t <= raw_t1);
+    if include_prev && start > 0 {
+        start -= 1;
+    }
+    if include_next && end < n {
+        end += 1;
+    }
+    if end <= start {
+        return Vec::new();
+    }
+    let total = end - start;
+    let step = (total / XY_MAX_SCAN_FRAMES as usize).max(1);
+    let mut out = Vec::with_capacity((total / step).saturating_add(2));
+    for (offset, idx) in (start..end).enumerate() {
+        let is_edge = idx == start || idx + 1 == end;
+        if is_edge || offset % step == 0 {
+            out.push((comp.times[idx], comp.values[idx]));
+        }
+    }
+    out
+}
+
+fn query_computed_range_agg(
+    comp: &ComputedSignalData,
+    filter: Option<&OutlierFilter>,
+    start: usize,
+    end_inclusive: usize,
+) -> BucketAgg {
+    let mut agg = BucketAgg::empty();
+    if filter.is_none() && end_inclusive >= start + 20 && !comp.pyramid.levels.is_empty() {
+        // 用最高可整块覆盖的金字塔层加速宽窗口查询
+        let span = (end_inclusive - start + 1) as u64;
+        let level_opt = comp
+            .pyramid
+            .levels
+            .iter()
+            .rev()
+            .find(|lv| lv.bucket_size <= span / 2);
+        if let Some(lv) = level_opt {
+            let bs = lv.bucket_size as usize;
+            let first_full = start.div_ceil(bs);
+            let last_full = (end_inclusive + 1) / bs;
+            if first_full < last_full {
+                for idx in start..(first_full * bs).min(end_inclusive + 1) {
+                    let v = comp.values[idx];
+                    if v.is_finite() {
+                        agg.merge(f32_min_cover(v), f32_max_cover(v), v, 1);
+                    }
+                }
+                for b in first_full..last_full {
+                    let cnt = lv.count[b] as u64;
+                    if cnt > 0 {
+                        agg.merge(lv.min[b], lv.max[b], lv.sum[b], cnt);
+                    }
+                }
+                for idx in (last_full * bs)..=end_inclusive {
+                    let v = comp.values[idx];
+                    if v.is_finite() {
+                        agg.merge(f32_min_cover(v), f32_max_cover(v), v, 1);
+                    }
+                }
+                return agg;
+            }
+        }
+    }
+    if let Some(flt) = filter {
+        if flt.is_spike() {
+            let mut slice: Vec<(f64, f64)> = (start..=end_inclusive)
+                .map(|i| (comp.times[i], comp.values[i]))
+                .collect();
+            filter_time_value_stream(&mut slice, Some(flt));
+            for (_, v) in slice {
+                if v.is_finite() {
+                    agg.merge(f32_min_cover(v), f32_max_cover(v), v, 1);
+                }
+            }
+            return agg;
+        }
+        for idx in start..=end_inclusive {
+            let v = comp.values[idx];
+            if flt.accept_point(v) {
+                agg.merge(f32_min_cover(v), f32_max_cover(v), v, 1);
+            }
+        }
+        return agg;
+    }
+    for idx in start..=end_inclusive {
+        let v = comp.values[idx];
+        if v.is_finite() {
+            agg.merge(f32_min_cover(v), f32_max_cover(v), v, 1);
+        }
+    }
+    agg
+}
+
+fn query_computed_view(
+    comp: &ComputedSignalData,
+    filter: Option<&OutlierFilter>,
+    raw_t0: f64,
+    raw_t1: f64,
+    raw_min: f64,
+    format: TimeFormat,
+    n_out: usize,
+) -> (Vec<Option<BucketAgg>>, Option<(f64, f64)>, Option<(f64, f64)>) {
+    let n = comp.times.len();
+    if n == 0 || n_out == 0 {
+        return (vec![None; n_out], None, None);
+    }
+    let first = comp.times.partition_point(|&t| t < raw_t0);
+    let last_exclusive = comp.times.partition_point(|&t| t <= raw_t1);
+
+    let accept_val = |v: f64| -> bool {
+        if !v.is_finite() {
+            return false;
+        }
+        match filter {
+            Some(flt) => flt.accept_point(v),
+            None => true,
+        }
+    };
+
+    let left = if first > 0 {
+        let mut idx = first - 1;
+        let mut found = None;
+        for _ in 0..64 {
+            if accept_val(comp.values[idx]) {
+                found = Some((from_raw_seconds(comp.times[idx], raw_min, format), comp.values[idx]));
+                break;
+            }
+            if idx == 0 {
+                break;
+            }
+            idx -= 1;
+        }
+        found
+    } else {
+        None
+    };
+
+    let right = if last_exclusive < n {
+        let mut idx = last_exclusive;
+        let mut found = None;
+        for _ in 0..64 {
+            if idx >= n {
+                break;
+            }
+            if accept_val(comp.values[idx]) {
+                found = Some((from_raw_seconds(comp.times[idx], raw_min, format), comp.values[idx]));
+                break;
+            }
+            idx += 1;
+        }
+        found
+    } else {
+        None
+    };
+
+    if last_exclusive <= first {
+        return (vec![None; n_out], left, right);
+    }
+
+    let span = raw_t1 - raw_t0;
+    let mut values = Vec::with_capacity(n_out);
+    let mut prev_pos = first;
+    for bucket in 0..n_out {
+        let edge_t = raw_t0 + ((bucket + 1) as f64) * span / (n_out as f64);
+        let next_pos = if bucket + 1 == n_out {
+            last_exclusive
+        } else {
+            let rel = comp.times[prev_pos..last_exclusive].partition_point(|&t| t <= edge_t);
+            prev_pos + rel
+        };
+        if next_pos <= prev_pos {
+            values.push(None);
+        } else {
+            let agg = query_computed_range_agg(comp, filter, prev_pos, next_pos - 1);
+            values.push(if agg.count == 0 { None } else { Some(agg) });
+        }
+        prev_pos = next_pos;
+    }
+    (values, left, right)
 }
 
 struct XySeriesItem {
@@ -2028,6 +2619,7 @@ struct ViewSnapshot {
     format: TimeFormat,
     meta: Arc<CacheMeta>,
     by_message: BTreeMap<(u32, u32), Vec<(String, Arc<PyramidEntry>, Arc<SignalPlan>)>>,
+    computed: Vec<Arc<ComputedSignalData>>,
     time_indices: HashMap<(u32, u32), Arc<CoarseTimeIndex>>,
     signal_filters: HashMap<String, OutlierFilter>,
     /// `active` 中尚无金字塔的信号数（未就绪 = 真缺数据）。
@@ -2064,6 +2656,7 @@ struct InfoSnapshot {
     /// 当前生效的预算（测试下会被压小，见 [`PYRAMID_BUDGET_LIMIT`]）。
     pyramid_budget_bytes: u64,
     prefetch_busy: bool,
+    computed: Vec<Arc<ComputedSignalData>>,
 }
 
 impl InfoSnapshot {
@@ -2264,6 +2857,7 @@ pub fn open_session_cancellable(
         view_errors: 0,
         view_error_first: None,
         signal_filters: HashMap::new(),
+        computed: HashMap::new(),
         closed: false,
     };
 
@@ -2377,6 +2971,18 @@ impl PlotSession {
             item.set_item("key", &signal.key)?;
             signals.append(item)?;
         }
+        for comp in &snapshot.computed {
+            let item = PyDict::new(py);
+            item.set_item("channel", 0u32)?;
+            item.set_item("message", "计算信号")?;
+            item.set_item("signal", &comp.name)?;
+            item.set_item("unit", comp.unit.as_deref())?;
+            item.set_item("cached", true)?;
+            item.set_item("computed", true)?;
+            item.set_item("expr_text", &comp.expr_text)?;
+            item.set_item("key", &comp.key)?;
+            signals.append(item)?;
+        }
         out.set_item("signals", signals)?;
         out.set_item("warnings", snapshot.warnings)?;
         out.set_item("pyramid_bytes", snapshot.pyramid_bytes)?;
@@ -2418,8 +3024,26 @@ impl PlotSession {
 
         let signals = PyList::empty(py);
         let mut seen = HashSet::with_capacity(target_keys.len());
+        let comp_by_key: HashMap<&str, &Arc<ComputedSignalData>> = snapshot
+            .computed
+            .iter()
+            .map(|c| (c.key.as_str(), c))
+            .collect();
         for key in &target_keys {
             if !seen.insert(key.as_str()) {
+                continue;
+            }
+            if let Some(comp) = comp_by_key.get(key.as_str()) {
+                let item = PyDict::new(py);
+                item.set_item("channel", 0u32)?;
+                item.set_item("message", "计算信号")?;
+                item.set_item("signal", &comp.name)?;
+                item.set_item("unit", comp.unit.as_deref())?;
+                item.set_item("cached", true)?;
+                item.set_item("computed", true)?;
+                item.set_item("expr_text", &comp.expr_text)?;
+                item.set_item("key", &comp.key)?;
+                signals.append(item)?;
                 continue;
             }
             let Some(&idx) = self.inner.catalog_by_key.get(key.as_str()) else {
@@ -2779,6 +3403,78 @@ impl PlotSession {
     ///
     /// Rust 侧（测试/嵌入）也直接调用它而没有 `Python` 参数，因此这里用
     /// `try_attach` 取 GIL 令牌后**立刻 detach** 再取 state 锁：绝不在持 GIL 时等锁。
+    /// v0.11：添加或更新一个基于原始样本计算的虚拟信号，构建金字塔并立即可绘。
+    pub fn add_computed_signal<'py>(
+        &self,
+        py: Python<'py>,
+        spec_json: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let json_owned = spec_json.to_string();
+        let inner = Arc::clone(&self.inner);
+        let data = py.detach(move || {
+            catch_session_panic("add_computed_signal", || {
+                let comp = inner.evaluate_computed_from_json(&json_owned)?;
+                let mut state = inner.lock_state();
+                if state.closed {
+                    return Err(CoreError::bad_config("预览会话已关闭"));
+                }
+                let arc = Arc::new(comp);
+                state.computed.insert(arc.key.clone(), Arc::clone(&arc));
+                state.active.insert(arc.key.clone());
+                Ok(arc)
+            })
+        })?;
+        let out = PyDict::new(py);
+        out.set_item("ok", true)?;
+        out.set_item("key", &data.key)?;
+        out.set_item("name", &data.name)?;
+        out.set_item("unit", data.unit.as_deref())?;
+        out.set_item("count", data.stats.count)?;
+        out.set_item("vmin", data.stats.vmin)?;
+        out.set_item("vmax", data.stats.vmax)?;
+        out.set_item("mean", data.stats.mean)?;
+        out.set_item("first", data.stats.first)?;
+        out.set_item("last", data.stats.last)?;
+        Ok(out)
+    }
+
+    /// v0.11：预览计算信号统计信息（不注册到会话，供公式编辑器实时校验用）。
+    pub fn preview_computed_signal<'py>(
+        &self,
+        py: Python<'py>,
+        spec_json: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let json_owned = spec_json.to_string();
+        let inner = Arc::clone(&self.inner);
+        let data = py.detach(move || {
+            catch_session_panic("preview_computed_signal", || {
+                inner.evaluate_computed_from_json(&json_owned)
+            })
+        })?;
+        let out = PyDict::new(py);
+        out.set_item("ok", true)?;
+        out.set_item("count", data.stats.count)?;
+        out.set_item("vmin", data.stats.vmin)?;
+        out.set_item("vmax", data.stats.vmax)?;
+        out.set_item("mean", data.stats.mean)?;
+        out.set_item("first", data.stats.first)?;
+        out.set_item("last", data.stats.last)?;
+        Ok(out)
+    }
+
+    /// v0.11：删除已注册的计算信号。
+    pub fn remove_computed_signal(&self, py: Python<'_>, key: &str) -> PyResult<bool> {
+        let key_owned = key.to_string();
+        let inner = Arc::clone(&self.inner);
+        let existed = py.detach(move || {
+            let mut state = inner.lock_state();
+            state.active.remove(&key_owned);
+            state.signal_filters.remove(&key_owned);
+            state.computed.remove(&key_owned).is_some()
+        });
+        Ok(existed)
+    }
+
     pub fn close(&self) {
         let inner = Arc::clone(&self.inner);
         let attempted = Python::try_attach(|py| {
@@ -4896,6 +5592,7 @@ mod tests {
             view_errors: 0,
             view_error_first: None,
             signal_filters: HashMap::new(),
+            computed: HashMap::new(),
             closed: false,
         };
         Arc::new(SessionInner {
@@ -5216,5 +5913,67 @@ mod tests {
         assert_eq!(st_off.filtered_count, 0);
         assert_eq!(st_off.count, 60);
         assert!((st_off.vmax - 65535.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn computed_signal_raw_eval_view_stats_and_xy_in_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // write_b2_segment 写入 raw = (i * 7 + seed * 13) % 1000；
+        // 取 frames = 50、seed_a = 10（偏移 130）、seed_b = 5（偏移 65），均不发生 %1000 回绕，故 A - B 恒等于 65.0。
+        let seg_a = write_b2_segment(dir.path(), "ch1_id256.bin", 0x100, 50, 10);
+        let seg_b = write_b2_segment(dir.path(), "ch1_id257.bin", 0x101, 50, 5);
+        let key_a = "ch1/Msg0/Sig".to_string();
+        let key_b = "ch1/Msg1/Sig".to_string();
+        let inner = b2_session(dir.path(), vec![seg_a, seg_b], &[key_a.clone(), key_b.clone()]);
+
+        let spec_json = serde_json::json!({
+            "key": "calc/delta",
+            "name": "Delta",
+            "unit": "degC",
+            "expr_text": "A - B",
+            "align": { "mode": "union" },
+            "ast": {
+                "op": "binary",
+                "fn_name": "sub",
+                "left": { "op": "var", "key": key_a },
+                "right": { "op": "var", "key": key_b }
+            }
+        })
+        .to_string();
+        let comp = inner
+            .evaluate_computed_from_json(&spec_json)
+            .expect("计算信号求值不应失败");
+        assert_eq!(comp.stats.count, 50);
+        assert!((comp.stats.vmin - 65.0).abs() < 1e-6);
+        assert!((comp.stats.vmax - 65.0).abs() < 1e-6);
+        assert!((comp.stats.mean - 65.0).abs() < 1e-6);
+
+        {
+            let mut st = inner.lock_state();
+            st.computed.insert(comp.key.clone(), Arc::new(comp));
+            st.active.insert("calc/delta".to_string());
+        }
+        let view = inner.compute_view(0.0, 0.06, 50).expect("计算信号 view");
+        assert_eq!(view.series.len(), 1);
+        assert_eq!(view.series[0].key, "calc/delta");
+        assert!(view.series[0]
+            .mean
+            .iter()
+            .filter(|v| v.is_finite())
+            .all(|v| (*v - 65.0).abs() < 1e-5));
+
+        let stats = inner
+            .stats_impl(&["calc/delta".to_string()])
+            .expect("计算信号 stats");
+        assert_eq!(stats.len(), 1);
+        assert!(!stats[0].pending);
+        assert_eq!(stats[0].stats.count, 50);
+
+        let xy = inner
+            .compute_xy_series(&key_a, &["calc/delta".to_string()], 0.0, 0.06, "zoh", 500, 400, 300)
+            .expect("计算信号 X-Y");
+        assert_eq!(xy.series.len(), 1);
+        assert!(!xy.series[0].y.is_empty());
+        assert!(xy.series[0].y.iter().all(|v| (*v - 65.0).abs() < 1e-5));
     }
 }
