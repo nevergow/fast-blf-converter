@@ -1448,8 +1448,9 @@ def test_v091_ref_lines_common_axis_csv_absolute_and_xy_mode(qapp, tmp_path: Pat
         assert rows[0][0] == "timestamp_abs"
         assert rows[1][0].startswith("2026-01-15 10:00:")
 
-        # 4) 切换至 X-Y 自定义信号轴视图并导出
+        # 4) 切换至 X-Y 自定义信号轴视图，点击绘制并导出
         ws.set_x_mode("xy")
+        ws.plot_xy_now()
         qapp.processEvents()
         assert ws._stage_stack.currentWidget() is ws.xy_canvas
         assert len(ws.xy_canvas.series_data()) >= 1

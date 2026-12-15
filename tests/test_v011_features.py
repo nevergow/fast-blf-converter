@@ -113,13 +113,13 @@ def _check_keys(win: gui_main.MainWindow, keys: list[str]) -> None:
 # =========================================================================
 
 def test_item1_version_and_diagnostics(qapp, tmp_path, monkeypatch):
-    assert core.version() == "0.11.0"
-    assert gui_main.app_version() == "0.11.0"
+    assert core.version() == "0.11.1"
+    assert gui_main.app_version() == "0.11.1"
     win = _make_window(tmp_path, monkeypatch)
     try:
-        assert "v0.11.0" in win.windowTitle()
+        assert "v0.11.1" in win.windowTitle()
         diag = win._collect_diagnostics_text()
-        assert "0.11.0" in diag
+        assert "0.11.1" in diag
         assert "Config Dir:" in diag
         assert "Log Dir:" in diag
         assert hasattr(win, "btn_settings_check_update")
@@ -196,6 +196,29 @@ def test_item2_updater_version_sha_and_configs_preservation(tmp_path):
     bat_text = bat_path.read_text(encoding="utf-8")
     assert "/XD configs" in bat_text
     assert "FastBLFConverter.exe" in bat_text
+
+    # GitHub API 403 限流时的网页端点解析降级测试
+    sample_html = (
+        '<div class="markdown-body my-3"><h2>发布说明</h2>'
+        '<table><tr><td>FastBLFConverter-portable.zip</td>'
+        '<td>0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef</td></tr></table>'
+        '</div>'
+    )
+    sample_assets = (
+        '<a href="/nevergow/fast-blf-converter/releases/download/v0.11.1/FastBLFConverter-portable.zip">win</a>'
+        '<a href="/nevergow/fast-blf-converter/releases/download/v0.11.1/FastBLFConverter-macos-arm64.dmg">mac</a>'
+    )
+    web_info = updater.parse_web_release_html(
+        "https://github.com/nevergow/fast-blf-converter/releases/tag/v0.11.1",
+        sample_html,
+        sample_assets,
+        platform_name="win32",
+    )
+    assert web_info is not None
+    assert web_info.tag_name == "v0.11.1"
+    assert web_info.asset_name == "FastBLFConverter-portable.zip"
+    assert web_info.asset_url.endswith("/v0.11.1/FastBLFConverter-portable.zip")
+    assert web_info.expected_sha256 == "0123456789abcdef" * 4
 
 
 # =========================================================================
@@ -319,6 +342,37 @@ def test_item4_palettes_overflow_and_canvas_recolor(qapp):
     canvas.set_palette("aaas", recolor_all=True)
     assert canvas._styles["s1"].color != "#112233"
     assert canvas.palette_id() == "aaas"
+
+    # 双标签页曲线取色对话框（Tab 1 配色方案色块 / Tab 2 自定义颜色）
+    from PySide6.QtGui import QColor
+
+    dlg = plot_view.CurveColorPickerDialog("#112233", palette_id="npg")
+    try:
+        assert dlg.tabs.count() == 2
+        assert dlg.tabs.tabText(0) == "配色方案"
+        assert dlg.tabs.tabText(1) == "自定义颜色"
+        assert dlg.tabs.currentIndex() == 0
+        assert len(dlg._swatch_buttons) == len(color_palettes.get_palette("npg").colors)
+
+        # 点选色板中的某个色块，同步更新结果与第 2 页自定义取色器
+        target_hex = dlg._swatch_buttons[2][0]
+        dlg._select_palette_color(target_hex)
+        assert dlg.selected_color().name().upper() == target_hex
+        assert dlg.custom_dialog.currentColor().name().upper() == target_hex
+
+        # 切换到 64 色方案，色块网格动态刷新
+        for i in range(dlg.combo_palette.count()):
+            if dlg.combo_palette.itemData(i) == "glasbey64":
+                dlg.combo_palette.setCurrentIndex(i)
+                break
+        assert len(dlg._swatch_buttons) == 64
+
+        # 在第 2 页修改自定义颜色同步生效
+        dlg.tabs.setCurrentIndex(1)
+        dlg.custom_dialog.setCurrentColor(QColor("#AA55CC"))
+        assert dlg.selected_color().name().upper() == "#AA55CC"
+    finally:
+        dlg.close()
 
 
 # =========================================================================
@@ -685,12 +739,22 @@ def test_item10_ux_polish(qapp, tmp_path, monkeypatch):
 
 
 # =========================================================================
-# Item 11：第一性原理 X-Y 信号选择（先选 X 轴再选 Y 轴 / 一键互换 / 可选叠加 Y）
+# Item 11：第一性原理 X-Y 信号选择（先选 X 再选 Y / 显式「绘制」按钮 / 一键互换 / 叠加 Y）
+#          + 计算信号弹窗防崩溃 + 新建空白标签页快速选择已加载信号
 # =========================================================================
 
 def test_item11_first_principles_xy_selector(qapp, tmp_path, monkeypatch):
     win = _make_window(tmp_path, monkeypatch)
     try:
+        # 1) 验证已选信号栏头部已移除易遮挡的 btn_add_computed，计算信号对话框对单/多信号均可正常弹出
+        assert not hasattr(win.selected_panel, "btn_add_computed")
+        dlg_one = computed_expr.ComputedSignalDialog(
+            available_signals=[{"key": "ch1/VehSpd/Spd", "signal": "Spd", "message": "VehSpd", "unit": "km/h"}],
+            parent=win,
+        )
+        assert dlg_one.windowTitle() == "新建计算信号 (ƒ)"
+        dlg_one.close()
+
         session = core.open_plot_session({
             "blf_paths": [str(MULTI_BLF)],
             "dbc_by_channel": {1: str(DEMO_DBC)},
@@ -703,40 +767,46 @@ def test_item11_first_principles_xy_selector(qapp, tmp_path, monkeypatch):
             ws = win.preview_workspace
             ws.set_session(session, info, config={"time_format": "relative_s"})
 
-            # 工具栏一键进入 X-Y 模式，置顶直接选择条出现，且默认干净 1 对 1（非全量堆叠）
+            # 2) 工具栏一键进入 X-Y 模式：显示控制条但不自动触发重算，等待点击「绘制」
             ws.set_x_mode("xy")
             assert ws._stage_stack.currentWidget() is ws.xy_canvas
             assert not ws._xy_bar.isHidden()
             assert ws._btn_xy_mode.isChecked()
-            assert len(ws.xy_canvas.series_data()) == 1
+            assert ws.xy_canvas.series_data() == []  # 尚未点「绘制」，不自动计算
 
-            # 明确先选 X 轴、再选 Y 轴
+            # 选 X 轴、选 Y 轴也不自动重算；点击「绘制」后精准绘制 1 对 1
             ws.set_xy_signal("ch1/VehSpd/Spd")
             ws.set_xy_y_signal("ch1/BattTemp/Temp1")
-            assert ws._xy_x_key == "ch1/VehSpd/Spd"
-            assert ws._xy_y_keys == ["ch1/BattTemp/Temp1"]
-            assert [s["key"] for s in ws.xy_canvas.series_data()] == ["ch1/BattTemp/Temp1"]
+            assert ws.xy_canvas.series_data() == []
             assert ws.combo_xy_bar_x.currentData() == "ch1/VehSpd/Spd"
             assert ws.combo_xy_bar_y.currentData() == "ch1/BattTemp/Temp1"
             assert ws.axis_view_panel.combo_x_signal.currentData() == "ch1/VehSpd/Spd"
             assert ws.axis_view_panel.combo_y_signal.currentData() == "ch1/BattTemp/Temp1"
 
-            # 一键互换 X <-> Y
+            ws.plot_xy_now()
+            assert [s["key"] for s in ws.xy_canvas.series_data()] == ["ch1/BattTemp/Temp1"]
+
+            # 一键互换 X <-> Y 后标记待重新绘制，点击「绘制」更新曲线
             ws.swap_xy_signals()
             assert ws._xy_x_key == "ch1/BattTemp/Temp1"
             assert ws._xy_y_keys == ["ch1/VehSpd/Spd"]
+            assert "●" in ws.btn_xy_bar_plot.text()
+            ws.plot_xy_now()
             assert [s["key"] for s in ws.xy_canvas.series_data()] == ["ch1/VehSpd/Spd"]
+            assert ws.btn_xy_bar_plot.text() == "绘制"
 
             # 可选叠加第 2 条 Y 信号与清空叠加
             ws.toggle_xy_extra_y("ch1/BattTemp/Temp2", True)
             assert ws._xy_y_keys == ["ch1/VehSpd/Spd", "ch1/BattTemp/Temp2"]
-            assert len(ws.xy_canvas.series_data()) == 2
             assert "叠加 +1" in ws.btn_xy_bar_extra_y.text()
+            ws.plot_xy_now()
+            assert len(ws.xy_canvas.series_data()) == 2
             ws.clear_xy_extra_y()
+            ws.plot_xy_now()
             assert ws._xy_y_keys == ["ch1/VehSpd/Spd"]
             assert len(ws.xy_canvas.series_data()) == 1
 
-            # 选 Y == 当前 X 时自动互换而非空白
+            # 选 Y == 当前 X 时自动互换
             ws.set_xy_y_signal("ch1/BattTemp/Temp1")
             assert ws._xy_x_key == "ch1/VehSpd/Spd"
             assert ws._xy_y_keys == ["ch1/BattTemp/Temp1"]
@@ -746,6 +816,16 @@ def test_item11_first_principles_xy_selector(qapp, tmp_path, monkeypatch):
             assert ws._x_mode == "time"
             assert ws._xy_bar.isHidden()
             assert not ws._btn_xy_mode.isChecked()
+
+            # 3) 新建空白标签页时自动展示「从已加载信号快速添加」内联选择器
+            _populate_demo_tree(win, DEMO_DBC)
+            win.create_view_tab("快速视图")
+            assert ws._stage_stack.currentWidget() is ws._empty_tab_picker
+            assert ws._empty_tab_picker.list_widget.count() >= 2
+            # 选中一条已加载信号后一键添加，立刻切回画布展示
+            ws._empty_tab_picker.signals_chosen.emit(["ch1/VehSpd/Spd"])
+            assert "ch1/VehSpd/Spd" in win._selected_order
+            assert ws._stage_stack.currentWidget() is ws.scroll
         finally:
             win.preview_workspace.clear_session()
     finally:

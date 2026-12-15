@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import hashlib
+import html as html_mod
 import json
 import os
 import re
@@ -25,6 +26,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
@@ -42,11 +44,156 @@ from PySide6.QtWidgets import (
 
 GITHUB_REPO = "nevergow/fast-blf-converter"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+GITHUB_WEB_LATEST = f"https://github.com/{GITHUB_REPO}/releases/latest"
+GITHUB_WEB_EXPANDED_ASSETS = f"https://github.com/{GITHUB_REPO}/releases/expanded_assets/{{tag}}"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
 CHECK_INTERVAL_SECONDS = 86400.0
 USER_AGENT = "FastBLFConverter-Updater/1.0"
 
 _HEX64_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
+_TAG_FROM_URL_RE = re.compile(r"/releases/tag/([^/?#]+)")
+_ASSET_HREF_RE = re.compile(r'href="(/' + re.escape(GITHUB_REPO) + r'/releases/download/[^"]+)"')
+
+
+class _MarkdownBodyExtractor(HTMLParser):
+    """从 GitHub Release 网页 HTML 中提取第一个 ``markdown-body`` 区块的纯文本（保留换行与表格行）。"""
+
+    _BLOCK_TAGS = frozenset({"p", "div", "li", "tr", "br", "h1", "h2", "h3", "h4", "pre"})
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._depth = 0
+        self._done = False
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._done:
+            return
+        if self._depth == 0:
+            cls = dict(attrs).get("class") or ""
+            if "markdown-body" in cls.split():
+                self._depth = 1
+                return
+        else:
+            self._depth += 1
+            if tag in ("td", "th"):
+                self._parts.append(" | ")
+            elif tag == "br":
+                self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._done or self._depth == 0:
+            return
+        if tag in self._BLOCK_TAGS:
+            self._parts.append("\n")
+        self._depth -= 1
+        if self._depth == 0:
+            self._done = True
+
+    def handle_data(self, data: str) -> None:
+        if self._depth > 0 and not self._done:
+            self._parts.append(data)
+
+    def text(self) -> str:
+        raw = html_mod.unescape("".join(self._parts))
+        lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in raw.splitlines()]
+        cleaned: list[str] = []
+        for ln in lines:
+            if not ln and (not cleaned or not cleaned[-1]):
+                continue
+            cleaned.append(ln)
+        return "\n".join(cleaned).strip()
+
+
+def parse_web_release_html(
+    final_url: str,
+    page_html: str,
+    assets_html: str = "",
+    *,
+    platform_name: str | None = None,
+) -> ReleaseInfo | None:
+    """从 GitHub Release 网页与 ``expanded_assets`` 片段解析 :class:`ReleaseInfo`（无 API 频率限制）。"""
+    m = _TAG_FROM_URL_RE.search(str(final_url or ""))
+    if not m:
+        return None
+    tag = urllib.request.unquote(m.group(1)).strip()
+    if not tag:
+        return None
+    ver = tag[1:] if tag.lower().startswith("v") else tag
+
+    parser = _MarkdownBodyExtractor()
+    parser.feed(page_html or "")
+    body = parser.text()
+
+    # 从 expanded_assets（或主页面）提取附件下载链接
+    hrefs = _ASSET_HREF_RE.findall(assets_html or "") or _ASSET_HREF_RE.findall(page_html or "")
+    assets: list[dict] = []
+    seen_names: set[str] = set()
+    for href in hrefs:
+        fname = urllib.request.unquote(href.rsplit("/", 1)[-1]).strip()
+        if not fname or fname in seen_names:
+            continue
+        seen_names.add(fname)
+        assets.append({
+            "name": fname,
+            "browser_download_url": f"https://github.com{href}",
+            "size": 0,
+        })
+    asset = select_platform_asset(assets, platform_name=platform_name)
+    asset_name = str(asset.get("name") or "") if asset else ""
+    asset_url = str(asset.get("browser_download_url") or "") if asset else ""
+    # SHA-256 优先从纯文本正文提取，其次直接在原 HTML 中按文件名就近匹配
+    sha = extract_sha256_from_notes(body, asset_name) if asset_name else ""
+    if asset_name and not sha:
+        sha = extract_sha256_from_notes(page_html or "", asset_name)
+    return ReleaseInfo(
+        tag_name=tag,
+        version=ver,
+        name=tag,
+        body=body,
+        html_url=final_url if final_url.startswith("http") else f"{GITHUB_RELEASES_URL}/tag/{tag}",
+        published_at="",
+        asset_name=asset_name,
+        asset_url=asset_url,
+        asset_size=0,
+        expected_sha256=sha,
+    )
+
+
+def fetch_latest_release_via_web(
+    *,
+    timeout: float = 8.0,
+    web_url: str = GITHUB_WEB_LATEST,
+    platform_name: str | None = None,
+) -> ReleaseInfo | None:
+    """通过 GitHub 网页端点（``/releases/latest`` + ``expanded_assets``）获取最新版本，规避 API 403 限流。"""
+    req = urllib.request.Request(
+        web_url,
+        headers={
+            "Accept": "text/html,application/xhtml+xml",
+            "User-Agent": USER_AGENT,
+        },
+    )
+    with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+        final_url = resp.geturl()
+        page_html = resp.read().decode("utf-8", errors="replace")
+
+    m = _TAG_FROM_URL_RE.search(str(final_url or ""))
+    assets_html = ""
+    if m:
+        tag = urllib.request.unquote(m.group(1)).strip()
+        try:
+            req_assets = urllib.request.Request(
+                GITHUB_WEB_EXPANDED_ASSETS.format(tag=tag),
+                headers={"Accept": "text/html", "User-Agent": USER_AGENT},
+            )
+            with urllib.request.urlopen(req_assets, timeout=float(timeout)) as resp2:
+                assets_html = resp2.read().decode("utf-8", errors="replace")
+        except Exception:  # noqa: BLE001 - 附件片段拉取失败仍可回退网页跳转下载
+            assets_html = ""
+    return parse_web_release_html(
+        final_url, page_html, assets_html, platform_name=platform_name
+    )
 
 
 @dataclass(frozen=True)
@@ -178,7 +325,7 @@ def fetch_latest_release(
     api_url: str = GITHUB_API_LATEST,
     platform_name: str | None = None,
 ) -> ReleaseInfo | None:
-    """向 GitHub Releases API 拉取最新正式版本信息。"""
+    """向 GitHub Releases 拉取最新正式版本信息；若 API 遭遇 403/429 限流，自动降级至网页端点。"""
     req = urllib.request.Request(
         api_url,
         headers={
@@ -186,10 +333,17 @@ def fetch_latest_release(
             "User-Agent": USER_AGENT,
         },
     )
-    with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-    data = json.loads(raw)
-    return parse_release_payload(data, platform_name=platform_name)
+    try:
+        with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw)
+        return parse_release_payload(data, platform_name=platform_name)
+    except urllib.error.HTTPError as exc:
+        if api_url == GITHUB_API_LATEST and exc.code in (403, 429, 500, 502, 503, 504):
+            return fetch_latest_release_via_web(
+                timeout=timeout, platform_name=platform_name
+            )
+        raise
 
 
 def compute_file_sha256(path: Path) -> str:

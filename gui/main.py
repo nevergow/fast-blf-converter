@@ -66,8 +66,9 @@ try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path �
     import updater as app_updater
     import view_tabs
     from plot_view import (
-        ExportProgressDialog, PreviewWindow, PreviewWorkspace, ReferenceLine, SIGNAL_DRAG_MIME,
-        SelectedSignalsPanel, TriStateCheckBox, WORKSPACE_DEFAULT_MAX_VISIBLE,
+        ExportProgressDialog, LoadedSignalsPickerDialog, PreviewWindow, PreviewWorkspace,
+        ReferenceLine, SIGNAL_DRAG_MIME, SelectedSignalsPanel, TriStateCheckBox,
+        WORKSPACE_DEFAULT_MAX_VISIBLE,
     )
     import report_html as report_builder
     from log_setup import LOGGER_NAME, log_dir, log_path, setup_logging, shutdown_logging
@@ -85,8 +86,9 @@ except ImportError:  # 作为包导入（gui.main）时
     from gui import updater as app_updater
     from gui import view_tabs
     from gui.plot_view import (
-        ExportProgressDialog, PreviewWindow, PreviewWorkspace, ReferenceLine, SIGNAL_DRAG_MIME,
-        SelectedSignalsPanel, TriStateCheckBox, WORKSPACE_DEFAULT_MAX_VISIBLE,
+        ExportProgressDialog, LoadedSignalsPickerDialog, PreviewWindow, PreviewWorkspace,
+        ReferenceLine, SIGNAL_DRAG_MIME, SelectedSignalsPanel, TriStateCheckBox,
+        WORKSPACE_DEFAULT_MAX_VISIBLE,
     )
     from gui import report_html as report_builder
     from gui.log_setup import LOGGER_NAME, log_dir, log_path, setup_logging, shutdown_logging
@@ -4033,6 +4035,7 @@ class MainWindow(QMainWindow):
         self.selected_panel.signals_dropped.connect(self._on_signals_dragged_in)
         self.selected_panel.order_changed.connect(self._on_selected_order_changed)
         self.selected_panel.locate_requested.connect(self._locate_signal_in_tree)
+        self.selected_panel.quick_add_loaded_requested.connect(self._open_quick_add_loaded_dialog)
         self.selected_panel.computed_add_requested.connect(lambda: self._open_computed_signal_dialog(None))
         self.selected_panel.computed_edit_requested.connect(self._open_computed_signal_dialog)
         self.selected_panel.computed_delete_requested.connect(self._delete_computed_signal)
@@ -4045,6 +4048,8 @@ class MainWindow(QMainWindow):
         self.preview_workspace.signals_dropped.connect(
             lambda keys: self._on_signals_dragged_in(keys, -1)
         )
+        self.preview_workspace.quick_add_signals_requested.connect(self._on_quick_add_loaded_signals)
+        self.preview_workspace.copy_from_tab_requested.connect(self._on_copy_signals_from_tab)
         self.preview_workspace.export_html_requested.connect(self.start_export_html)
         self.preview_workspace.refresh_requested.connect(self.start_plot_preview)
         self.preview_workspace.plot_state_changed.connect(self._sync_plot_state_to_tree)
@@ -5517,10 +5522,79 @@ class MainWindow(QMainWindow):
                 link_time_axis=self._link_time_axis,
                 linked_viewport=linked_viewport,
             )
+            if ws.has_data() and not tab.selected_keys:
+                self._refresh_empty_tab_quick_picker()
             self._preview_view_settings = ws.plot_settings()
         self._sync_plot_state_to_tree()
         self._sync_selected_panel()
         self._refresh_frequent_suggestions()
+
+    def _collect_quick_loaded_candidates(self) -> tuple[list[dict], list[tuple[int, str, int]]]:
+        """收集当前共享 PlotSession 中已加载/缓存的候选信号与其它非空视图列表。"""
+        ws = getattr(self, "preview_workspace", None)
+        if ws is None or not ws.has_data():
+            return [], []
+        other_tab_keys: set[str] = set()
+        other_tabs: list[tuple[int, str, int]] = []
+        for idx, t in enumerate(self._view_tabs):
+            if idx == self._active_tab_index:
+                continue
+            cnt = len(t.selected_keys)
+            if cnt > 0:
+                other_tabs.append((idx, t.title, cnt))
+                other_tab_keys.update(t.selected_keys)
+        items = ws.loaded_session_signal_items(
+            exclude_keys=set(self._selected_order),
+            other_tab_keys=other_tab_keys,
+        )
+        return items, other_tabs
+
+    def _refresh_empty_tab_quick_picker(self) -> None:
+        ws = getattr(self, "preview_workspace", None)
+        if ws is None or not ws.has_data():
+            return
+        items, other_tabs = self._collect_quick_loaded_candidates()
+        ws.show_empty_tab_picker(items, other_tabs=other_tabs)
+
+    def _on_quick_add_loaded_signals(self, keys: list[str]) -> None:
+        valid = [str(k) for k in (keys or []) if k]
+        if not valid:
+            return
+        self._on_signals_dragged_in(valid, -1)
+        self._notify(f"已添加 {len(valid)} 个已加载信号到当前视图", level="success", toast=True)
+
+    def _on_copy_signals_from_tab(self, src_idx: int) -> None:
+        if not (0 <= src_idx < len(self._view_tabs)) or src_idx == self._active_tab_index:
+            return
+        src = self._view_tabs[src_idx]
+        keys = list(src.selected_keys or [])
+        if not keys:
+            return
+        self._on_signals_dragged_in(keys, -1)
+        self._notify(
+            f"已从「{src.title}」复制 {len(keys)} 个信号到当前视图",
+            level="success",
+            toast=True,
+        )
+
+    def _open_quick_add_loaded_dialog(self) -> None:
+        ws = getattr(self, "preview_workspace", None)
+        if ws is None or not ws.has_data():
+            self._notify("请先开始预览载入会话，再从已加载信号快速添加", level="info", toast=True)
+            return
+        items, other_tabs = self._collect_quick_loaded_candidates()
+        if not items and not other_tabs:
+            self._notify("当前会话中所有已加载信号均已在本视图中", level="info", toast=True)
+            return
+        if self.quiet_dialogs:
+            return
+        dlg = LoadedSignalsPickerDialog(items, other_tabs=other_tabs, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        if dlg.copy_tab_index is not None:
+            self._on_copy_signals_from_tab(dlg.copy_tab_index)
+        elif dlg.chosen_keys:
+            self._on_quick_add_loaded_signals(dlg.chosen_keys)
 
     def _write_preview_settings(self, path: Path) -> None:
         """把完整预览设置附加到预设 JSON（不改 schema / 其它字段）。"""
@@ -6955,7 +7029,15 @@ class MainWindow(QMainWindow):
         checked_keys = set(self._selection_keys(self.build_selection()))
         if ws.has_data():
             if not checked_keys:
-                ws.clear_session()
+                if len(self._view_tabs) > 1 and ws._session is not None:  # noqa: SLF001
+                    # 多标签页下清空当前页不销毁共享 PlotSession，保持会话并显示「从已加载信号快速添加」
+                    self._snapshot_active_tab()
+                    cur_tab = self._view_tabs[self._active_tab_index]
+                    cur_tab.selected_keys = []
+                    ws.apply_tab_state(cur_tab)
+                    self._refresh_empty_tab_quick_picker()
+                else:
+                    ws.clear_session()
             else:
                 known = list(ws.canvas.keys())
                 known_set = set(known)
@@ -6968,7 +7050,13 @@ class MainWindow(QMainWindow):
                     if in_session:
                         ws.set_signals_visible(in_session, True)
                     if missing:
-                        ws.mark_inputs_stale("已勾选新信号，点击「刷新预览」以将其载入波形画布。")
+                        # 优先通过共享 PlotSession 增量同步（零重解析直接绘制，适用于新建标签页与跨页添信号）
+                        synced = ws.sync_selected_keys_incremental(
+                            self.build_selection(),
+                            list(self._selected_order),
+                        )
+                        if not synced:
+                            ws.mark_inputs_stale("已勾选新信号，点击「刷新预览」以将其载入波形画布。")
         self._sync_plot_state_to_tree()
         self._sync_selected_panel()
 
@@ -7056,9 +7144,14 @@ class MainWindow(QMainWindow):
                 ws.set_signals_visible(in_session, True)
                 ws.reorder_keys([k for k in self._selected_order if k in known])
             if missing:
-                ws.mark_inputs_stale(
-                    f"已拖入 {len(missing)} 个新信号，点击「刷新预览」以载入波形。"
+                synced = ws.sync_selected_keys_incremental(
+                    self.build_selection(),
+                    list(self._selected_order),
                 )
+                if not synced:
+                    ws.mark_inputs_stale(
+                        f"已拖入 {len(missing)} 个新信号，点击「刷新预览」以载入波形。"
+                    )
         self._sync_plot_state_to_tree()
         self._sync_selected_panel()
         self._signal_history.record(matched, weight=0.6)
@@ -7365,8 +7458,16 @@ class MainWindow(QMainWindow):
                     else:
                         self.preview_workspace.set_signals_visible(in_session, is_checked)
                 if is_checked and missing_from_session:
-                    self.preview_workspace.mark_inputs_stale(
-                        "已勾选新信号，点击「刷新预览」以将其载入波形画布。")
+                    for k in missing_from_session:
+                        if k not in self._selected_order:
+                            self._selected_order.append(k)
+                    synced = self.preview_workspace.sync_selected_keys_incremental(
+                        self.build_selection(),
+                        list(self._selected_order),
+                    )
+                    if not synced:
+                        self.preview_workspace.mark_inputs_stale(
+                            "已勾选新信号，点击「刷新预览」以将其载入波形画布。")
                 self._sync_plot_state_to_tree()
         self._sync_selected_panel()
 

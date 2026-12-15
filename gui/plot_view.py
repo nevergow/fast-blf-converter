@@ -48,7 +48,7 @@ from PySide6.QtWidgets import (
     QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMenu, QProgressBar, QPushButton, QScrollArea,
     QSizePolicy, QSlider, QSplitter, QStackedWidget, QStyle, QStyledItemDelegate,
-    QStyleOptionViewItem, QToolButton, QToolTip, QVBoxLayout, QWidget,
+    QStyleOptionViewItem, QTabWidget, QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
 try:
@@ -5143,6 +5143,282 @@ def _csv_timestamp_header(time_format: str, t_min_str: str | None) -> str:
     return "timestamp_s"
 
 
+class _ColorTileButton(QToolButton):
+    """支持单击选中与双击确认的颜色色块按钮。"""
+
+    double_clicked = Signal(str)
+
+    def __init__(self, hex_color: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._hex = str(hex_color)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit(self._hex)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
+class CurveColorPickerDialog(QDialog):
+    """双标签页曲线取色对话框：
+    * 第 1 页「配色方案」：列出当前选中配色方案的全部颜色（亦可切换浏览 21 套方案），单击预览、双击立选；
+    * 第 2 页「自定义颜色」：内嵌完整自定义调色板（色轮 / HSV / RGB / HTML 十六进制），与既有体验一致。
+    """
+
+    def __init__(
+        self,
+        current_color: QColor | str,
+        *,
+        palette_id: str | None = None,
+        title: str = "选择曲线颜色",
+        initial_tab: int = 0,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("curveColorPickerDialog")
+        self.setWindowTitle(title)
+        self.resize(520, 470)
+        self.setMinimumSize(460, 420)
+
+        col = QColor(current_color) if isinstance(current_color, str) else QColor(current_color)
+        if not col.isValid():
+            col = QColor(series_color(0, palette_id))
+        self._color: QColor = col
+        self._palette_id: str = color_palettes.get_palette(palette_id).id
+        self._guard: bool = False
+        self._swatch_buttons: list[tuple[str, _ColorTileButton]] = []
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(10)
+
+        # ---- 顶部当前选中颜色预览条 ----
+        preview_row = QHBoxLayout()
+        preview_row.setSpacing(10)
+        self._preview_swatch = QLabel(self)
+        self._preview_swatch.setFixedSize(28, 22)
+        preview_row.addWidget(self._preview_swatch, 0)
+
+        self._preview_hex = QLabel("", self)
+        self._preview_hex.setStyleSheet("font-family: monospace; font-weight: 600;")
+        preview_row.addWidget(self._preview_hex, 0)
+
+        self._preview_desc = QLabel("", self)
+        self._preview_desc.setObjectName("hintLabel")
+        preview_row.addWidget(self._preview_desc, 1)
+        root.addLayout(preview_row)
+
+        # ---- 双标签页 ----
+        self.tabs = QTabWidget(self)
+        self.tabs.setObjectName("colorPickerTabs")
+
+        # Tab 1：配色方案色板
+        tab_pal = QWidget(self.tabs)
+        tp_lay = QVBoxLayout(tab_pal)
+        tp_lay.setContentsMargins(10, 10, 10, 10)
+        tp_lay.setSpacing(10)
+
+        pal_hdr = QHBoxLayout()
+        pal_hdr.setSpacing(8)
+        lbl_pal = QLabel("配色方案：", tab_pal)
+        lbl_pal.setObjectName("styleFieldLabel")
+        pal_hdr.addWidget(lbl_pal, 0)
+
+        self.combo_palette = QComboBox(tab_pal)
+        self.combo_palette.setObjectName("styleTimeCombo")
+        self.combo_palette.setIconSize(QSize(56, 12))
+        self._populate_palettes()
+        self.combo_palette.currentIndexChanged.connect(self._on_palette_combo_changed)
+        pal_hdr.addWidget(self.combo_palette, 1)
+        tp_lay.addLayout(pal_hdr)
+
+        self._lbl_pal_info = QLabel("", tab_pal)
+        self._lbl_pal_info.setObjectName("hintLabel")
+        self._lbl_pal_info.setWordWrap(True)
+        tp_lay.addWidget(self._lbl_pal_info)
+
+        self._swatch_scroll = QScrollArea(tab_pal)
+        self._swatch_scroll.setWidgetResizable(True)
+        self._swatch_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._swatch_host = QWidget(self._swatch_scroll)
+        self._swatch_grid = QGridLayout(self._swatch_host)
+        self._swatch_grid.setContentsMargins(2, 2, 2, 2)
+        self._swatch_grid.setSpacing(8)
+        self._swatch_scroll.setWidget(self._swatch_host)
+        tp_lay.addWidget(self._swatch_scroll, 1)
+
+        hint_pal = QLabel("提示：单击选中颜色，双击色块直接确认；可切换上方下拉浏览全部 21 套方案。", tab_pal)
+        hint_pal.setObjectName("hintLabel")
+        hint_pal.setWordWrap(True)
+        tp_lay.addWidget(hint_pal)
+        self.tabs.addTab(tab_pal, "配色方案")
+
+        # Tab 2：自定义颜色（内嵌完整 QColorDialog）
+        tab_custom = QWidget(self.tabs)
+        tc_lay = QVBoxLayout(tab_custom)
+        tc_lay.setContentsMargins(4, 6, 4, 4)
+        tc_lay.setSpacing(0)
+        self.custom_dialog = QColorDialog(self._color, tab_custom)
+        self.custom_dialog.setWindowFlags(Qt.WindowType.Widget)
+        self.custom_dialog.setOptions(
+            QColorDialog.ColorDialogOption.NoButtons
+            | QColorDialog.ColorDialogOption.DontUseNativeDialog
+        )
+        self.custom_dialog.currentColorChanged.connect(self._on_custom_color_changed)
+        tc_lay.addWidget(self.custom_dialog, 1)
+        self.tabs.addTab(tab_custom, "自定义颜色")
+
+        self.tabs.setCurrentIndex(1 if initial_tab == 1 else 0)
+        root.addWidget(self.tabs, 1)
+
+        # ---- 底部确认 / 取消 ----
+        footer = QHBoxLayout()
+        footer.addStretch(1)
+        self.btn_cancel = QPushButton("取消", self)
+        self.btn_cancel.setObjectName("ghostButton")
+        self.btn_cancel.setFixedHeight(30)
+        self.btn_cancel.clicked.connect(self.reject)
+        self.btn_ok = QPushButton("确定", self)
+        self.btn_ok.setObjectName("primaryButton")
+        self.btn_ok.setFixedHeight(30)
+        self.btn_ok.setDefault(True)
+        self.btn_ok.clicked.connect(self.accept)
+        footer.addWidget(self.btn_cancel)
+        footer.addWidget(self.btn_ok)
+        root.addLayout(footer)
+
+        self._rebuild_palette_swatches()
+        self._sync_preview()
+
+    def _populate_palettes(self) -> None:
+        self._guard = True
+        try:
+            self.combo_palette.clear()
+            mode = theme_tokens.get_mode()
+            target_idx = 0
+            for idx, spec in enumerate(color_palettes.PALETTES):
+                icon = color_palettes.palette_strip_icon(spec.id, mode, width=56, height=12)
+                label = f"{spec.category} · {spec.name}（{len(spec.colors)}色）"
+                self.combo_palette.addItem(icon, label, spec.id)
+                if spec.id == self._palette_id:
+                    target_idx = idx
+            self.combo_palette.setCurrentIndex(target_idx)
+        finally:
+            self._guard = False
+
+    def _on_palette_combo_changed(self, index: int) -> None:
+        if self._guard:
+            return
+        pid = str(self.combo_palette.itemData(index) or "")
+        if pid:
+            self._palette_id = color_palettes.get_palette(pid).id
+            self._rebuild_palette_swatches()
+
+    def _rebuild_palette_swatches(self) -> None:
+        while self._swatch_grid.count() > 0:
+            item = self._swatch_grid.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._swatch_buttons.clear()
+
+        spec = color_palettes.get_palette(self._palette_id)
+        mode = theme_tokens.get_mode()
+        colors = color_palettes.palette_colors(spec.id, mode)
+        self._lbl_pal_info.setText(
+            f"{spec.name} · 共 {len(colors)} 色"
+            + (f" — {spec.description}" if spec.description else "")
+        )
+
+        cols = 8
+        for idx, hex_col in enumerate(colors):
+            btn = _ColorTileButton(hex_col, self._swatch_host)
+            btn.setFixedSize(44, 34)
+            btn.setToolTip(f"#{idx + 1} · {hex_col.upper()}（单击选中，双击确认）")
+            btn.clicked.connect(lambda _c=False, h=hex_col: self._select_palette_color(h))
+            btn.double_clicked.connect(self._accept_palette_color)
+            self._swatch_grid.addWidget(btn, idx // cols, idx % cols)
+            self._swatch_buttons.append((hex_col.upper(), btn))
+        self._swatch_grid.setRowStretch((len(colors) + cols - 1) // cols + 1, 1)
+        self._refresh_swatch_borders()
+
+    def _refresh_swatch_borders(self) -> None:
+        cur_hex = self._color.name().upper()
+        pal = theme_tokens.current()
+        for hex_col, btn in self._swatch_buttons:
+            active = hex_col == cur_hex
+            border = f"2.5px solid {pal.text_primary}" if active else f"1px solid {pal.border}"
+            btn.setStyleSheet(
+                f"QToolButton {{ background-color: {hex_col}; border: {border}; border-radius: 6px; }}"
+                f"QToolButton:hover {{ border: 2px solid {pal.accent}; }}"
+            )
+
+    def _select_palette_color(self, hex_col: str) -> None:
+        c = QColor(hex_col)
+        if not c.isValid():
+            return
+        self._color = c
+        self._guard = True
+        try:
+            self.custom_dialog.setCurrentColor(c)
+        finally:
+            self._guard = False
+        self._refresh_swatch_borders()
+        self._sync_preview(source="来自当前配色方案")
+
+    def _accept_palette_color(self, hex_col: str) -> None:
+        self._select_palette_color(hex_col)
+        self.accept()
+
+    def _on_custom_color_changed(self, color: QColor) -> None:
+        if self._guard or not color.isValid():
+            return
+        self._color = QColor(color)
+        self._refresh_swatch_borders()
+        self._sync_preview(source="自定义颜色")
+
+    def _sync_preview(self, *, source: str = "") -> None:
+        hex_txt = self._color.name().upper()
+        pal = theme_tokens.current()
+        self._preview_swatch.setStyleSheet(
+            f"background-color: {hex_txt}; border: 1px solid {pal.border}; border-radius: 4px;"
+        )
+        self._preview_hex.setText(hex_txt)
+        if source:
+            self._preview_desc.setText(source)
+        else:
+            spec = color_palettes.get_palette(self._palette_id)
+            in_pal = any(h == hex_txt for h, _ in self._swatch_buttons)
+            self._preview_desc.setText(f"当前配色方案：{spec.name}" if in_pal else "当前颜色")
+
+    def selected_color(self) -> QColor:
+        return QColor(self._color)
+
+    @classmethod
+    def pick_color(
+        cls,
+        current_color: QColor | str,
+        *,
+        palette_id: str | None = None,
+        title: str = "选择曲线颜色",
+        initial_tab: int = 0,
+        parent: QWidget | None = None,
+    ) -> QColor | None:
+        dlg = cls(
+            current_color,
+            palette_id=palette_id,
+            title=title,
+            initial_tab=initial_tab,
+            parent=parent,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            col = dlg.selected_color()
+            return col if col.isValid() else None
+        return None
+
+
 class ReferenceLineDialog(QDialog):
     """添加 / 编辑平行判定参考线对话框（目标信号、Y 数值、标签、颜色、线型、粗细）。"""
 
@@ -8070,8 +8346,14 @@ class ChartStyleDrawer(QWidget):
             return
         item = self._series_by_key.get(self._selected_key) or {}
         current = QColor(str(item.get("color") or series_color(0, self._palette_id)))
-        chosen = QColorDialog.getColor(current, self, "选择曲线颜色")
-        if chosen.isValid():
+        chosen = CurveColorPickerDialog.pick_color(
+            current,
+            palette_id=self._palette_id,
+            title="选择曲线颜色",
+            initial_tab=1,
+            parent=self,
+        )
+        if chosen is not None and chosen.isValid():
             hex_col = chosen.name().upper()
             self._add_recent_color(hex_col)
             self.sync_series_state(self._selected_key, color=hex_col)
@@ -8454,6 +8736,7 @@ class AxisViewPanel(QFrame):
     xy_signal_changed = Signal(str)        # x_key
     xy_y_signal_changed = Signal(str)      # primary y_key
     xy_swap_requested = Signal()           # swap X <-> Y
+    xy_plot_requested = Signal()           # explicit draw/recompute X-Y
     xy_align_changed = Signal(str)         # "zoh" | "linear"
     xy_style_changed = Signal(str)         # "scatter" | "line"
     add_ref_line_requested = Signal()
@@ -8618,6 +8901,15 @@ class AxisViewPanel(QFrame):
         self.combo_xy_style.currentIndexChanged.connect(self._on_xy_style_changed)
         xy_opt_row.addWidget(self.combo_xy_style, 1)
         xy_lay.addLayout(xy_opt_row)
+
+        self.btn_xy_plot = QPushButton("绘制 X-Y 图", self._xy_wrap)
+        self.btn_xy_plot.setObjectName("primaryButton")
+        self.btn_xy_plot.setFixedHeight(28)
+        self.btn_xy_plot.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_xy_plot.setToolTip("按当前所选 X 轴与 Y 轴信号计算并绘制 X-Y 关系图")
+        self.btn_xy_plot.clicked.connect(self.xy_plot_requested.emit)
+        xy_lay.addWidget(self.btn_xy_plot)
+
         self._xy_wrap.setVisible(False)
         lay.addWidget(self._xy_wrap)
 
@@ -8854,10 +9146,13 @@ class AxisViewPanel(QFrame):
                 self.combo_y_signal.addItem("暂无可选信号", "")
                 self.combo_y_signal.setEnabled(False)
                 self.btn_xy_swap.setEnabled(False)
+                self.btn_xy_plot.setEnabled(False)
                 return
             self.combo_x_signal.setEnabled(True)
-            self.combo_y_signal.setEnabled(len(series_items) >= 2)
-            self.btn_xy_swap.setEnabled(len(series_items) >= 2)
+            has_two = len(series_items) >= 2
+            self.combo_y_signal.setEnabled(has_two)
+            self.btn_xy_swap.setEnabled(has_two)
+            self.btn_xy_plot.setEnabled(has_two)
             x_idx = 0
             y_idx = -1
             if len(series_items) < 2:
@@ -9754,6 +10049,7 @@ class SelectedSignalsPanel(QFrame):
     display_settings_requested = Signal(str)
     set_xy_x_requested = Signal(str)
     set_xy_y_requested = Signal(str)
+    quick_add_loaded_requested = Signal()
     computed_add_requested = Signal()
     computed_edit_requested = Signal(str)
     computed_delete_requested = Signal(str)
@@ -9777,6 +10073,7 @@ class SelectedSignalsPanel(QFrame):
         self._session_active: bool = False
         self._collapsed: bool = False
         self._guard: bool = False
+        self._palette_id: str = color_palettes.DEFAULT_PALETTE_ID
         self._last_cursor_payload: dict | None = None
 
         outer = QVBoxLayout(self)
@@ -9812,15 +10109,6 @@ class SelectedSignalsPanel(QFrame):
         self.chk_all_visible.setToolTip("一键在画布显示或隐藏全部已选信号（不取消导出勾选）")
         self.chk_all_visible.clicked.connect(self._on_all_visible_clicked)
         h_row.addWidget(self.chk_all_visible, 0)
-
-        self.btn_add_computed = QToolButton(header)
-        self.btn_add_computed.setObjectName("styleCustomColorBtn")
-        self.btn_add_computed.setText("ƒ 计算")
-        self.btn_add_computed.setFixedHeight(22)
-        self.btn_add_computed.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_add_computed.setToolTip("新建计算信号（支持 A-B、功率、微分、积分、低通滤波等公式）")
-        self.btn_add_computed.clicked.connect(self.computed_add_requested.emit)
-        h_row.addWidget(self.btn_add_computed, 0)
 
         self.btn_style_toggle = QToolButton(header)
         self.btn_style_toggle.setObjectName("panelActionBtn")
@@ -9890,7 +10178,10 @@ class SelectedSignalsPanel(QFrame):
         outer.addWidget(self.list, 1)
 
         # 空态提示浮层（透传鼠标事件，拖拽到任意位置均可命中 dropEvent）
-        self._empty_label = QLabel("在左侧双击、勾选或拖拽 DBC 信号至此\n右侧图例实时显示各信号 Y 值", self.list.viewport())
+        self._empty_label = QLabel(
+            "在左侧双击、勾选或拖拽 DBC 信号至此\n右键可新建计算信号 (ƒ) 或从已加载信号快速添加",
+            self.list.viewport(),
+        )
         self._empty_label.setObjectName("selectedEmptyHint")
         self._empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._empty_label.setWordWrap(True)
@@ -10204,16 +10495,30 @@ class SelectedSignalsPanel(QFrame):
         self._order = list(new_order)
         self.order_changed.emit(list(new_order))
 
+    def set_palette_id(self, palette_id: str | None) -> None:
+        self._palette_id = color_palettes.get_palette(palette_id).id
+
     def _pick_color(self, key: str) -> None:
         li = self._items_by_key.get(key)
         cur_hex = str(li.data(_SEL_COLOR_ROLE) or "") if li is not None else ""
-        current = QColor(cur_hex) if (cur_hex and QColor(cur_hex).isValid()) else QColor(series_color(0))
-        chosen = QColorDialog.getColor(current, self, "选择曲线颜色")
-        if chosen.isValid():
+        current = (
+            QColor(cur_hex)
+            if (cur_hex and QColor(cur_hex).isValid())
+            else QColor(series_color(0, self._palette_id))
+        )
+        chosen = CurveColorPickerDialog.pick_color(
+            current,
+            palette_id=self._palette_id,
+            title="选择曲线颜色",
+            initial_tab=0,
+            parent=self,
+        )
+        if chosen is not None and chosen.isValid():
+            hex_col = chosen.name().upper()
             if li is not None:
-                li.setData(_SEL_COLOR_ROLE, chosen.name())
+                li.setData(_SEL_COLOR_ROLE, hex_col)
                 self.list.viewport().update()
-            self.color_changed.emit(key, chosen.name())
+            self.color_changed.emit(key, hex_col)
 
     def _on_context_menu(self, pos: QPoint) -> None:
         item = self.list.itemAt(pos)
@@ -10260,6 +10565,10 @@ class SelectedSignalsPanel(QFrame):
                 act_edit_comp = menu.addAction(ui_icons.icon("gear", size=14), "编辑计算公式 (ƒ)…")
                 act_del_comp = menu.addAction(ui_icons.icon("trash", size=14), "删除计算信号")
             act_new_comp = menu.addAction(ui_icons.icon("plus-circle", size=14), "新建计算信号 (ƒ)…")
+            act_quick_loaded = (
+                menu.addAction(ui_icons.icon("waveform", size=14), "从已加载信号快速添加…")
+                if self._session_active else None
+            )
             if len(sel_keys) >= 2:
                 act_group = menu.addAction(
                     ui_icons.icon("sliders-h", size=14),
@@ -10315,6 +10624,8 @@ class SelectedSignalsPanel(QFrame):
                 self.computed_delete_requested.emit(key)
             elif chosen is act_new_comp:
                 self.computed_add_requested.emit()
+            elif act_quick_loaded is not None and chosen is act_quick_loaded:
+                self.quick_add_loaded_requested.emit()
             elif act_group is not None and chosen is act_group:
                 self.group_create_requested.emit(sel_keys)
             elif act_rename_grp is not None and chosen is act_rename_grp and grp_name:
@@ -10331,6 +10642,12 @@ class SelectedSignalsPanel(QFrame):
                 self.clear_all_requested.emit()
         elif self._order:
             menu.addSeparator()
+            act_new_comp = menu.addAction(ui_icons.icon("plus-circle", size=14), "新建计算信号 (ƒ)…")
+            act_quick_loaded = (
+                menu.addAction(ui_icons.icon("waveform", size=14), "从已加载信号快速添加…")
+                if self._session_active else None
+            )
+            menu.addSeparator()
             hidden_keys = [
                 k for k in self._order
                 if (li := self._items_by_key.get(k)) is not None and not bool(li.data(_SEL_VIS_ROLE))
@@ -10343,14 +10660,28 @@ class SelectedSignalsPanel(QFrame):
             chosen = menu.exec(self.list.viewport().mapToGlobal(pos))
             if chosen is act_units:
                 self.set_show_units(not self.show_units(), emit=True)
+            elif chosen is act_new_comp:
+                self.computed_add_requested.emit()
+            elif act_quick_loaded is not None and chosen is act_quick_loaded:
+                self.quick_add_loaded_requested.emit()
             elif act_rm_hidden is not None and chosen is act_rm_hidden:
                 self.remove_requested.emit(hidden_keys)
             elif chosen is act_clear:
                 self.clear_all_requested.emit()
         else:
+            menu.addSeparator()
+            act_new_comp = menu.addAction(ui_icons.icon("plus-circle", size=14), "新建计算信号 (ƒ)…")
+            act_quick_loaded = (
+                menu.addAction(ui_icons.icon("waveform", size=14), "从已加载信号快速添加…")
+                if self._session_active else None
+            )
             chosen = menu.exec(self.list.viewport().mapToGlobal(pos))
             if chosen is act_units:
                 self.set_show_units(not self.show_units(), emit=True)
+            elif chosen is act_new_comp:
+                self.computed_add_requested.emit()
+            elif act_quick_loaded is not None and chosen is act_quick_loaded:
+                self.quick_add_loaded_requested.emit()
 
     def is_collapsed(self) -> bool:
         return bool(self._collapsed)
@@ -10927,6 +11258,276 @@ class XyPlotCanvas(QWidget):
         super().leaveEvent(event)
 
 
+class LoadedSignalsQuickPicker(QWidget):
+    """快速从当前会话已加载/已缓存的信号中批量挑选并加入当前视图（新建空白标签页内联 / 右键弹窗共用）。"""
+
+    signals_chosen = Signal(list)        # list[str] 选中的 signal keys
+    copy_tab_requested = Signal(int)     # int 源标签页索引
+
+    def __init__(self, parent: QWidget | None = None, *, embedded: bool = True) -> None:
+        super().__init__(parent)
+        self.setObjectName("loadedSignalsQuickPicker")
+        self._embedded = bool(embedded)
+        self._all_items: list[dict] = []
+        self._checked_keys: set[str] = set()
+        self._guard: bool = False
+
+        outer = QVBoxLayout(self)
+        if embedded:
+            outer.setContentsMargins(28, 24, 28, 24)
+            outer.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        else:
+            outer.setContentsMargins(0, 0, 0, 0)
+
+        card = QFrame(self)
+        card.setObjectName("quickPickerCard" if embedded else "quickPickerPlain")
+        if embedded:
+            card.setMaximumWidth(640)
+            card.setMinimumWidth(420)
+            card.setMaximumHeight(520)
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(18 if embedded else 0, 16 if embedded else 0,
+                              18 if embedded else 0, 14 if embedded else 0)
+        cl.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        self.lbl_title = QLabel("从已加载信号快速添加到当前视图", card)
+        self.lbl_title.setObjectName("plotEmptyText")
+        hdr.addWidget(self.lbl_title, 1)
+        self.lbl_badge = QLabel("", card)
+        self.lbl_badge.setObjectName("panelSubtleBadge")
+        hdr.addWidget(self.lbl_badge, 0)
+        cl.addLayout(hdr)
+
+        # 快速从已有标签页复制信号的行（仅当存在其他有信号的标签页时显示）
+        self._tab_copy_wrap = QWidget(card)
+        tc_lay = QHBoxLayout(self._tab_copy_wrap)
+        tc_lay.setContentsMargins(0, 0, 0, 0)
+        tc_lay.setSpacing(6)
+        lbl_copy = QLabel("从已有视图复制：", self._tab_copy_wrap)
+        lbl_copy.setObjectName("hintLabel")
+        tc_lay.addWidget(lbl_copy, 0)
+        self._tab_btns_lay = QHBoxLayout()
+        self._tab_btns_lay.setContentsMargins(0, 0, 0, 0)
+        self._tab_btns_lay.setSpacing(5)
+        tc_lay.addLayout(self._tab_btns_lay, 0)
+        tc_lay.addStretch(1)
+        self._tab_copy_wrap.setVisible(False)
+        cl.addWidget(self._tab_copy_wrap)
+
+        # 搜索 + 全选/清空
+        search_row = QHBoxLayout()
+        search_row.setSpacing(6)
+        self.edit_search = QLineEdit(card)
+        self.edit_search.setPlaceholderText("搜索已加载信号名、报文或单位…")
+        self.edit_search.setClearButtonEnabled(True)
+        self.edit_search.textChanged.connect(self._rebuild_list)
+        search_row.addWidget(self.edit_search, 1)
+
+        self.btn_sel_all = QToolButton(card)
+        self.btn_sel_all.setObjectName("axisRefActionBtn")
+        self.btn_sel_all.setText("全选当前")
+        self.btn_sel_all.setFixedHeight(26)
+        self.btn_sel_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sel_all.clicked.connect(self._check_all_visible)
+        search_row.addWidget(self.btn_sel_all, 0)
+
+        self.btn_sel_none = QToolButton(card)
+        self.btn_sel_none.setObjectName("axisRefActionBtn")
+        self.btn_sel_none.setText("清空勾选")
+        self.btn_sel_none.setFixedHeight(26)
+        self.btn_sel_none.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sel_none.clicked.connect(self._uncheck_all)
+        search_row.addWidget(self.btn_sel_none, 0)
+        cl.addLayout(search_row)
+
+        self.list_widget = QListWidget(card)
+        self.list_widget.setMinimumHeight(200)
+        self.list_widget.itemChanged.connect(self._on_item_changed)
+        self.list_widget.itemDoubleClicked.connect(self._on_item_double_clicked)
+        cl.addWidget(self.list_widget, 1)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(8)
+        self.lbl_hint = QLabel("已缓存信号零重解析秒开 · 双击单条立即可添，也可从左侧 DBC 树勾选新信号", card)
+        self.lbl_hint.setObjectName("hintLabel")
+        self.lbl_hint.setWordWrap(True)
+        footer.addWidget(self.lbl_hint, 1)
+
+        self.btn_add = QPushButton("添加到当前视图", card)
+        self.btn_add.setObjectName("primaryButton")
+        self.btn_add.setFixedHeight(30)
+        self.btn_add.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_add.setEnabled(False)
+        self.btn_add.clicked.connect(self._emit_selected)
+        footer.addWidget(self.btn_add, 0)
+        cl.addLayout(footer)
+
+        outer.addWidget(card)
+
+    def set_candidates(
+        self,
+        items: list[dict],
+        *,
+        other_tabs: list[tuple[int, str, int]] | None = None,
+    ) -> None:
+        """填充已加载信号列表与已有视图快捷复制按钮。
+
+        ``items`` 每项含 ``{"key", "signal", "message", "unit", "in_other_tabs", "cached"}``；
+        ``other_tabs`` 每项为 ``(tab_index, title, signal_count)``。
+        """
+        self._all_items = list(items or [])
+        self._checked_keys.clear()
+        self.edit_search.blockSignals(True)
+        try:
+            self.edit_search.clear()
+        finally:
+            self.edit_search.blockSignals(False)
+        self.lbl_badge.setText(f"{len(self._all_items)} 个已加载")
+
+        # 刷新已有视图复制按钮
+        while self._tab_btns_lay.count() > 0:
+            it = self._tab_btns_lay.takeAt(0)
+            w = it.widget() if it is not None else None
+            if w is not None:
+                w.deleteLater()
+        tabs_list = [t for t in (other_tabs or []) if t[2] > 0]
+        for tidx, title, cnt in tabs_list[:6]:
+            btn = QToolButton(self._tab_copy_wrap)
+            btn.setObjectName("frequentChip")
+            btn.setText(f"{title} ({cnt})")
+            btn.setFixedHeight(22)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(f"把「{title}」中的 {cnt} 个信号一键复制到当前视图")
+            btn.clicked.connect(lambda _c=False, idx=tidx: self.copy_tab_requested.emit(idx))
+            self._tab_btns_lay.addWidget(btn)
+        self._tab_copy_wrap.setVisible(bool(tabs_list))
+        self._rebuild_list("")
+
+    def _rebuild_list(self, query: str) -> None:
+        needle = str(query or "").strip().lower()
+        self._guard = True
+        try:
+            self.list_widget.clear()
+            for entry in self._all_items:
+                key = str(entry.get("key") or "")
+                sig = str(entry.get("signal") or key)
+                msg = str(entry.get("message") or "")
+                unit = str(entry.get("unit") or "").strip()
+                in_other = bool(entry.get("in_other_tabs"))
+                hay = f"{sig} {msg} {unit} {key}".lower()
+                if needle and needle not in hay:
+                    continue
+                unit_txt = f" [{unit}]" if unit else ""
+                meta_parts = [p for p in (msg, "已在其他视图" if in_other else "已缓存") if p]
+                label = f"{sig}{unit_txt}   ·   {' · '.join(meta_parts)}" if meta_parts else f"{sig}{unit_txt}"
+                item = QListWidgetItem(label)
+                item.setData(Qt.ItemDataRole.UserRole, key)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(
+                    Qt.CheckState.Checked if key in self._checked_keys else Qt.CheckState.Unchecked
+                )
+                item.setToolTip(f"{key}（双击立即添加，或勾选多个后点下方按钮）")
+                self.list_widget.addItem(item)
+        finally:
+            self._guard = False
+        self._sync_add_button()
+
+    def _on_item_changed(self, item: QListWidgetItem) -> None:
+        if self._guard or item is None:
+            return
+        key = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if not key:
+            return
+        if item.checkState() == Qt.CheckState.Checked:
+            self._checked_keys.add(key)
+        else:
+            self._checked_keys.discard(key)
+        self._sync_add_button()
+
+    def _on_item_double_clicked(self, item: QListWidgetItem) -> None:
+        if item is None:
+            return
+        key = str(item.data(Qt.ItemDataRole.UserRole) or "")
+        if key:
+            self.signals_chosen.emit([key])
+
+    def _check_all_visible(self) -> None:
+        self._guard = True
+        try:
+            for row in range(self.list_widget.count()):
+                it = self.list_widget.item(row)
+                if it is None:
+                    continue
+                key = str(it.data(Qt.ItemDataRole.UserRole) or "")
+                it.setCheckState(Qt.CheckState.Checked)
+                if key:
+                    self._checked_keys.add(key)
+        finally:
+            self._guard = False
+        self._sync_add_button()
+
+    def _uncheck_all(self) -> None:
+        self._checked_keys.clear()
+        self._guard = True
+        try:
+            for row in range(self.list_widget.count()):
+                it = self.list_widget.item(row)
+                if it is not None:
+                    it.setCheckState(Qt.CheckState.Unchecked)
+        finally:
+            self._guard = False
+        self._sync_add_button()
+
+    def _sync_add_button(self) -> None:
+        n = len(self._checked_keys)
+        self.btn_add.setEnabled(n > 0)
+        self.btn_add.setText(f"添加到当前视图 ({n})" if n > 0 else "添加到当前视图")
+
+    def _emit_selected(self) -> None:
+        ordered = [
+            str(e["key"]) for e in self._all_items
+            if str(e.get("key") or "") in self._checked_keys
+        ]
+        if ordered:
+            self.signals_chosen.emit(ordered)
+
+
+class LoadedSignalsPickerDialog(QDialog):
+    """右键「从已加载信号快速添加…」弹出的轻量选择框。"""
+
+    def __init__(
+        self,
+        items: list[dict],
+        *,
+        other_tabs: list[tuple[int, str, int]] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("从已加载信号快速添加")
+        self.resize(540, 440)
+        self.setMinimumSize(420, 340)
+        self.chosen_keys: list[str] = []
+        self.copy_tab_index: int | None = None
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        self.picker = LoadedSignalsQuickPicker(self, embedded=False)
+        self.picker.set_candidates(items, other_tabs=other_tabs)
+        self.picker.signals_chosen.connect(self._on_chosen)
+        self.picker.copy_tab_requested.connect(self._on_copy_tab)
+        lay.addWidget(self.picker, 1)
+
+    def _on_chosen(self, keys: list[str]) -> None:
+        self.chosen_keys = list(keys)
+        self.accept()
+
+    def _on_copy_tab(self, tab_idx: int) -> None:
+        self.copy_tab_index = int(tab_idx)
+        self.accept()
+
+
 # ---------------------------------------------------------------------------
 # 新增组件 4：PreviewWorkspace（嵌入主窗口的预览工作区 · Tier-2 工具栏 + 零底栏）
 # ---------------------------------------------------------------------------
@@ -10940,6 +11541,8 @@ class PreviewWorkspace(QWidget):
     start_preview_requested = Signal()
     cancel_preview_requested = Signal()
     signals_dropped = Signal(list)
+    quick_add_signals_requested = Signal(list)
+    copy_from_tab_requested = Signal(int)
     plot_state_changed = Signal(set, dict)
     settings_changed = Signal(dict)
     time_format_changed = Signal(str)
@@ -11005,6 +11608,8 @@ class PreviewWorkspace(QWidget):
         self._xy_align: str = "zoh"
         self._xy_style: str = "scatter"
         self._xy_bar_guard: bool = False
+        self._xy_dirty: bool = True
+        self._xy_has_plotted: bool = False
         self._computed_specs: dict[str, computed_expr.ComputedSignalSpec] = {}
         self._computed_errors: dict[str, str] = {}
 
@@ -11381,6 +11986,15 @@ class PreviewWorkspace(QWidget):
         self.combo_xy_bar_align.currentIndexChanged.connect(self._on_xy_bar_align_changed)
         xyb.addWidget(self.combo_xy_bar_align, 0)
 
+        self.btn_xy_bar_plot = QPushButton("绘制", self._xy_bar)
+        self.btn_xy_bar_plot.setObjectName("primaryButton")
+        self.btn_xy_bar_plot.setFixedHeight(26)
+        self.btn_xy_bar_plot.setMinimumWidth(68)
+        self.btn_xy_bar_plot.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_xy_bar_plot.setToolTip("按所选 X 轴与 Y 轴信号计算并绘制 X-Y 图（避免每次改选自动重算）")
+        self.btn_xy_bar_plot.clicked.connect(self.plot_xy_now)
+        xyb.addWidget(self.btn_xy_bar_plot, 0)
+
         xyb.addStretch(1)
         self._xy_bar.setVisible(False)
         main_v.addWidget(self._xy_bar, 0)
@@ -11433,6 +12047,12 @@ class PreviewWorkspace(QWidget):
         self.xy_canvas = XyPlotCanvas(self._stage_stack)
         self.xy_canvas.context_menu_requested.connect(self._on_canvas_context_menu)
         self._stage_stack.addWidget(self.xy_canvas)
+
+        # Page 3：空白新标签页的「从已加载信号快速添加」内联选择器
+        self._empty_tab_picker = LoadedSignalsQuickPicker(self._stage_stack, embedded=True)
+        self._empty_tab_picker.signals_chosen.connect(self.quick_add_signals_requested.emit)
+        self._empty_tab_picker.copy_tab_requested.connect(self.copy_from_tab_requested.emit)
+        self._stage_stack.addWidget(self._empty_tab_picker)
 
         self._stage_stack.setCurrentIndex(0)
         main_v.addWidget(self._stage_stack, 1)
@@ -11537,6 +12157,7 @@ class PreviewWorkspace(QWidget):
         self.axis_view_panel.xy_signal_changed.connect(self.set_xy_signal)
         self.axis_view_panel.xy_y_signal_changed.connect(self.set_xy_y_signal)
         self.axis_view_panel.xy_swap_requested.connect(self.swap_xy_signals)
+        self.axis_view_panel.xy_plot_requested.connect(self.plot_xy_now)
         self.axis_view_panel.xy_align_changed.connect(self.set_xy_align)
         self.axis_view_panel.xy_style_changed.connect(self.set_xy_style)
 
@@ -11566,6 +12187,7 @@ class PreviewWorkspace(QWidget):
         self.axis_view_panel.set_palette_id(self._palette_id)
         self.style_drawer.set_palette_id(self._palette_id)
         self.curve_popover.style_panel.set_palette_id(self._palette_id)
+        self.selected_panel.set_palette_id(self._palette_id)
         self._sync_mode_buttons()
         self._set_toolbar_enabled(False)
         self._sync_right_pane_layout()
@@ -11916,12 +12538,14 @@ class PreviewWorkspace(QWidget):
                 self.combo_xy_bar_y.setEnabled(False)
                 self.btn_xy_bar_swap.setEnabled(False)
                 self.btn_xy_bar_extra_y.setEnabled(False)
+                self.btn_xy_bar_plot.setEnabled(False)
             else:
                 self.combo_xy_bar_x.setEnabled(True)
                 has_two = len(items) >= 2
                 self.combo_xy_bar_y.setEnabled(has_two)
                 self.btn_xy_bar_swap.setEnabled(has_two)
                 self.btn_xy_bar_extra_y.setEnabled(len(items) >= 3)
+                self.btn_xy_bar_plot.setEnabled(has_two)
                 if not has_two:
                     self.combo_xy_bar_y.addItem("请再添加 1 个信号", "")
                 x_idx = 0
@@ -11976,6 +12600,12 @@ class PreviewWorkspace(QWidget):
                 if self.combo_xy_bar_align.itemData(idx) == self._xy_align:
                     self.combo_xy_bar_align.setCurrentIndex(idx)
                     break
+            if self._xy_dirty and self._xy_has_plotted:
+                self.btn_xy_bar_plot.setText("绘制 ●")
+                self.axis_view_panel.btn_xy_plot.setText("重新绘制 X-Y 图 ●")
+            else:
+                self.btn_xy_bar_plot.setText("绘制")
+                self.axis_view_panel.btn_xy_plot.setText("绘制 X-Y 图")
         finally:
             self._xy_bar_guard = False
         self._sync_mode_buttons()
@@ -12256,7 +12886,19 @@ class PreviewWorkspace(QWidget):
                 self._resolve_xy_selection()
                 self._stage_stack.setCurrentWidget(self.xy_canvas)
                 self._sync_xy_controls()
-                self._refresh_xy_view(reset_view=True)
+                # 不在切入 X-Y 时自动触发重算；等待用户确认 X/Y 后点击「绘制」
+                if not self._xy_has_plotted:
+                    msg = (
+                        "当前仅加载了 1 个信号 · 请至少勾选 2 个信号，再分别选择 X 轴与 Y 轴信号"
+                        if len(self.canvas.keys()) < 2
+                        else "请在上方选择 X 轴与 Y 轴信号，然后点击「绘制」生成 X-Y 图"
+                    )
+                    self.xy_canvas.set_xy_data(
+                        x_label="", x_unit="", series=[],
+                        draw_style=self._xy_style, align_mode=self._xy_align,
+                        ref_lines=self.canvas.reference_lines(), reset_view=True,
+                        empty_message=msg,
+                    )
             else:
                 self._xy_bar.setVisible(False)
                 self._stage_stack.setCurrentWidget(self.scroll)
@@ -12265,8 +12907,21 @@ class PreviewWorkspace(QWidget):
             self._xy_bar.setVisible(False)
         self._update_minimap_visibility()
 
+    def plot_xy_now(self) -> None:
+        """显式触发 X-Y 关系图计算与绘制（由「绘制」按钮调用）。"""
+        if not self.has_data():
+            return
+        if self._x_mode != "xy":
+            self._x_mode = "xy"
+            self.axis_view_panel.set_state(x_mode="xy")
+            self._stage_stack.setCurrentWidget(self.xy_canvas)
+        self._xy_dirty = False
+        self._xy_has_plotted = True
+        self._refresh_xy_view(reset_view=True)
+        self._sync_xy_controls()
+
     def set_xy_signal(self, x_key: str) -> None:
-        """设置 X-Y 模式的 X 轴信号；若与当前主 Y 相同则自动互换，保持直观可用。"""
+        """设置 X-Y 模式的 X 轴信号；仅更新选项并标记待绘制，不自动重算。"""
         key = str(x_key or "").strip()
         if not key:
             return
@@ -12276,12 +12931,11 @@ class PreviewWorkspace(QWidget):
         else:
             self._xy_y_keys = [k for k in self._xy_y_keys if k != key]
         self._xy_x_key = key
+        self._xy_dirty = True
         self._sync_xy_controls()
-        if self._x_mode == "xy" and self.has_data():
-            self._refresh_xy_view(reset_view=True)
 
     def set_xy_y_signal(self, y_key: str) -> None:
-        """直接设置 X-Y 模式的主 Y 轴信号；若与当前 X 相同则自动互换。"""
+        """直接设置 X-Y 模式的主 Y 轴信号；仅更新选项并标记待绘制，不自动重算。"""
         key = str(y_key or "").strip()
         if not key:
             return
@@ -12291,12 +12945,11 @@ class PreviewWorkspace(QWidget):
             self._xy_x_key = prev_primary_y
             extras = [k for k in extras if k != prev_primary_y]
         self._xy_y_keys = [key, *extras]
+        self._xy_dirty = True
         self._sync_xy_controls()
-        if self._x_mode == "xy" and self.has_data():
-            self._refresh_xy_view(reset_view=True)
 
     def toggle_xy_extra_y(self, y_key: str, enabled: bool) -> None:
-        """在当前主 Y 基础上叠加/移除额外 Y 轴信号。"""
+        """在当前主 Y 基础上叠加/移除额外 Y 轴信号（等待点击「绘制」更新）。"""
         key = str(y_key or "").strip()
         if not key or key == self._xy_x_key:
             return
@@ -12309,19 +12962,17 @@ class PreviewWorkspace(QWidget):
             if enabled and key != primary:
                 extras.append(key)
             self._xy_y_keys = [primary, *extras]
+        self._xy_dirty = True
         self._sync_xy_controls()
-        if self._x_mode == "xy" and self.has_data():
-            self._refresh_xy_view(reset_view=False)
 
     def clear_xy_extra_y(self) -> None:
         if len(self._xy_y_keys) > 1:
             self._xy_y_keys = [self._xy_y_keys[0]]
+            self._xy_dirty = True
             self._sync_xy_controls()
-            if self._x_mode == "xy" and self.has_data():
-                self._refresh_xy_view(reset_view=False)
 
     def swap_xy_signals(self) -> None:
-        """一键互换 X 轴与主 Y 轴信号。"""
+        """一键互换 X 轴与主 Y 轴信号（等待点击「绘制」更新）。"""
         x_key, y_keys = self._resolve_xy_selection()
         if not x_key or not y_keys:
             return
@@ -12329,9 +12980,8 @@ class PreviewWorkspace(QWidget):
         extras = [k for k in y_keys[1:] if k != x_key]
         self._xy_x_key = primary_y
         self._xy_y_keys = [x_key, *extras]
+        self._xy_dirty = True
         self._sync_xy_controls()
-        if self._x_mode == "xy" and self.has_data():
-            self._refresh_xy_view(reset_view=True)
 
     def _on_xy_bar_x_changed(self, index: int) -> None:
         if self._xy_bar_guard:
@@ -12369,9 +13019,8 @@ class PreviewWorkspace(QWidget):
 
     def set_xy_align(self, align_mode: str) -> None:
         self._xy_align = "linear" if str(align_mode) == "linear" else "zoh"
+        self._xy_dirty = True
         self._sync_xy_controls()
-        if self._x_mode == "xy" and self.has_data():
-            self._refresh_xy_view(reset_view=False)
 
     def set_xy_style(self, style: str) -> None:
         self._xy_style = "line" if str(style) == "line" else "scatter"
@@ -12503,6 +13152,7 @@ class PreviewWorkspace(QWidget):
         self.axis_view_panel.set_palette_id(pid)
         self.style_drawer.set_palette_id(pid)
         self.curve_popover.style_panel.set_palette_id(pid)
+        self.selected_panel.set_palette_id(pid)
         self._sync_style_drawer()
         if recolor_all:
             if self._overview_populated and self.canvas.is_full_view():
@@ -12845,6 +13495,8 @@ class PreviewWorkspace(QWidget):
         self.canvas.clear_data()
         self.minimap.clear_overview()
         self.minimap.setVisible(False)
+        self._xy_dirty = True
+        self._xy_has_plotted = False
         self._xy_bar.setVisible(False)
         self.banner.setVisible(False)
         self._stale_bar.setVisible(False)
@@ -13037,6 +13689,8 @@ class PreviewWorkspace(QWidget):
                 self._prefetch_pending_refresh = True
         self._activate_keys(to_activate)
         self.canvas.refresh_view()
+        if self._stage_stack.currentWidget() is self._empty_tab_picker:
+            self._stage_stack.setCurrentWidget(self.xy_canvas if self._x_mode == "xy" else self.scroll)
         self._schedule_prefetch_poll()
         self._sync_style_drawer()
         self._update_inline_notice()
@@ -13051,6 +13705,61 @@ class PreviewWorkspace(QWidget):
         self._sync_style_drawer()
         self._update_inline_notice()
         self._emit_settings()
+
+    def show_empty_tab_picker(
+        self,
+        loaded_items: list[dict],
+        *,
+        other_tabs: list[tuple[int, str, int]] | None = None,
+    ) -> None:
+        """当共享会话已打开但当前标签页尚无信号时，在画布中央显示「从已加载信号快速添加」面板。"""
+        if not self.has_data():
+            return
+        if loaded_items or (other_tabs and any(t[2] > 0 for t in other_tabs)):
+            self._empty_tab_picker.set_candidates(loaded_items, other_tabs=other_tabs)
+            self._xy_bar.setVisible(False)
+            self._stage_stack.setCurrentWidget(self._empty_tab_picker)
+        else:
+            self._stage_stack.setCurrentWidget(self.scroll)
+
+    def loaded_session_signal_items(
+        self,
+        *,
+        exclude_keys: set[str] | None = None,
+        other_tab_keys: set[str] | None = None,
+    ) -> list[dict]:
+        """收集当前 PlotSession 中已缓存/已加载的可选信号列表（其他标签页用到的置顶）。"""
+        excl = set(exclude_keys or set())
+        other = set(other_tab_keys or set())
+        raw_sigs: list[dict] = []
+        if self._session is not None:
+            try:
+                info = self._session.info()
+                raw_sigs = list(info.get("signals") or [])
+            except Exception:  # noqa: BLE001
+                raw_sigs = list(self._info.get("signals") or [])
+        else:
+            raw_sigs = list(self._info.get("signals") or [])
+        items: list[dict] = []
+        seen: set[str] = set()
+        for s in raw_sigs:
+            key = str(s.get("key") or "")
+            if not key or key in excl or key in seen:
+                continue
+            cached = bool(s.get("cached", False))
+            if not cached and key not in other:
+                continue
+            seen.add(key)
+            items.append({
+                "key": key,
+                "signal": str(s.get("signal") or key),
+                "message": str(s.get("message") or ""),
+                "unit": self.canvas.effective_unit(key) or str(s.get("unit") or ""),
+                "cached": cached,
+                "in_other_tabs": key in other,
+            })
+        items.sort(key=lambda it: (0 if it["in_other_tabs"] else 1, it["signal"].lower(), it["key"]))
+        return items
 
     def capture_tab_snapshot(
         self,
@@ -13095,6 +13804,8 @@ class PreviewWorkspace(QWidget):
         self.canvas._y_override.clear()  # noqa: SLF001
         self._computed_specs.clear()
         self._computed_errors.clear()
+        self._xy_dirty = True
+        self._xy_has_plotted = False
 
         if self._session is not None:
             keys = list(tab.selected_keys or [])
@@ -13110,12 +13821,16 @@ class PreviewWorkspace(QWidget):
                 self.canvas._backing_pixmap = None  # noqa: SLF001
                 self.canvas._invalidate_layout()  # noqa: SLF001
                 self.canvas.set_empty_message("当前标签页暂无信号 · 请在左侧 DBC 树勾选或拖入信号")
+                self._xy_bar.setVisible(False)
                 self.apply_plot_settings(ps)
                 self._sync_style_drawer()
                 self._update_inline_notice()
                 self.canvas.update()
                 self._emit_plot_state()
                 return
+
+            if self._stage_stack.currentWidget() is self._empty_tab_picker:
+                self._stage_stack.setCurrentWidget(self.scroll)
 
             pref_vis = ps.get("visible")
             if not isinstance(pref_vis, list):
@@ -13833,6 +14548,7 @@ class PreviewWorkspace(QWidget):
             self.axis_view_panel.set_palette_id(self._palette_id)
             self.style_drawer.set_palette_id(self._palette_id)
             self.curve_popover.style_panel.set_palette_id(self._palette_id)
+            self.selected_panel.set_palette_id(self._palette_id)
         mode = settings.get("mode")
         if mode in {value for _label, value in DISPLAY_MODES}:
             self.canvas.set_mode(str(mode))

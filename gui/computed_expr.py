@@ -570,7 +570,6 @@ class ComputedSignalDialog(QDialog):
                     if self.combo_trigger.itemData(i) == existing.trigger_key:
                         self.combo_trigger.setCurrentIndex(i)
                         break
-        self._on_align_changed()
 
         # ---- 6. 快捷信号检索与插入 ----
         ins_hdr = QHBoxLayout()
@@ -626,7 +625,7 @@ class ComputedSignalDialog(QDialog):
         btn_row.addWidget(self.btn_ok)
         outer.addLayout(btn_row)
 
-        self._validate_live()
+        self._on_align_changed()
 
     @staticmethod
     def _sig_label(s: dict) -> str:
@@ -723,6 +722,8 @@ class ComputedSignalDialog(QDialog):
         )
 
     def _validate_live(self) -> None:
+        if not hasattr(self, "lbl_status") or not hasattr(self, "btn_ok"):
+            return
         spec = self.current_spec()
         if not self.edit_name.text().strip():
             self._compiled_ok = False

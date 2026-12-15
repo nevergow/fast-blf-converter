@@ -1624,6 +1624,12 @@ QFrame#xyControlBar {
     border-bottom: 1px solid #E1E4E8;
 }
 
+QFrame#quickPickerCard {
+    background-color: #FFFFFF;
+    border: 1px solid #DCE1E8;
+    border-radius: 10px;
+}
+
 QFrame#plotBarDivider {
     background-color: #E1E4E8;
     border: none;
