@@ -294,16 +294,52 @@ class ViewTabStrip(QFrame):
     def set_tabs(self, titles: list[str], active_index: int) -> None:
         self._guard = True
         try:
-            while self.tab_bar.count() > 0:
-                self.tab_bar.removeTab(0)
-            for idx, title in enumerate(titles):
-                self.tab_bar.addTab(str(title or f"视图 {idx + 1}"))
-                self.tab_bar.setTabToolTip(
-                    idx, f"{title}（双击改名 · 拖动排序 · 右键复制/关闭）"
-                )
-            self.tab_bar.setTabsClosable(len(titles) > 1)
-            if titles:
-                self.tab_bar.setCurrentIndex(max(0, min(active_index, len(titles) - 1)))
+            normalized = [str(t or f"视图 {idx + 1}") for idx, t in enumerate(titles)]
+            same = (
+                self.tab_bar.count() == len(normalized)
+                and all(self.tab_bar.tabText(i) == normalized[i] for i in range(len(normalized)))
+            )
+            if not same:
+                while self.tab_bar.count() > 0:
+                    self.tab_bar.removeTab(0)
+                for idx, title in enumerate(normalized):
+                    self.tab_bar.addTab(title)
+                    self.tab_bar.setTabToolTip(
+                        idx, f"{title}（双击改名 · 拖动排序 · 右键复制/关闭）"
+                    )
+                self.tab_bar.setTabsClosable(len(normalized) > 1)
+            if normalized:
+                target = max(0, min(active_index, len(normalized) - 1))
+                if self.tab_bar.currentIndex() != target:
+                    self.tab_bar.setCurrentIndex(target)
+        finally:
+            self._guard = False
+
+    def set_current_index(self, active_index: int) -> None:
+        count = self.tab_bar.count()
+        if count <= 0:
+            return
+        target = max(0, min(int(active_index), count - 1))
+        if self.tab_bar.currentIndex() == target:
+            return
+        self._guard = True
+        try:
+            self.tab_bar.setCurrentIndex(target)
+        finally:
+            self._guard = False
+
+    def remove_tab(self, index: int, active_index: int) -> None:
+        if not (0 <= index < self.tab_bar.count()):
+            return
+        self._guard = True
+        try:
+            self.tab_bar.removeTab(index)
+            count = self.tab_bar.count()
+            self.tab_bar.setTabsClosable(count > 1)
+            if count > 0:
+                target = max(0, min(int(active_index), count - 1))
+                if self.tab_bar.currentIndex() != target:
+                    self.tab_bar.setCurrentIndex(target)
         finally:
             self._guard = False
 

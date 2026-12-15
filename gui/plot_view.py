@@ -1021,6 +1021,8 @@ class PlotCanvas(QWidget):
         self._visible: dict[str, bool] = {}
         self._active_keys: set[str] = set()
         self._cache: dict[str, SeriesCache] = {}
+        #: 跨标签页视窗桶缓存：key -> (vp_sig, SeriesCache)，切回已访问标签页时命中则 0 次 FFI 秒画
+        self._tab_cache_store: dict[str, tuple[tuple, SeriesCache]] = {}
 
         self._time_format = time_format or "relative_s"
         self._time_choices = list(TIME_FORMAT_CHOICES)
@@ -1186,6 +1188,7 @@ class PlotCanvas(QWidget):
         self._styles.clear()
         self._visible.clear()
         self._active_keys.clear()
+        self._tab_cache_store.clear()
         self._cache.clear()
         self._geometry.clear()
         self._y_override.clear()
@@ -1481,6 +1484,7 @@ class PlotCanvas(QWidget):
         """关闭会话句柄（缓存文件保留，供下次 ``open_plot_session`` 命中）。"""
         session = self._session
         self._session = None
+        self._tab_cache_store.clear()
         if session is not None:
             try:
                 session.close()
@@ -1615,6 +1619,48 @@ class PlotCanvas(QWidget):
         offset = self._raw_min if self._time_format == "unix_s" else 0.0
         return self._view[0] + offset, self._view[1] + offset
 
+    def _view_cache_sig(self, width_px: int) -> tuple:
+        t0, t1 = self._display_range()
+        return (round(float(t0), 9), round(float(t1), 9), max(1, int(width_px)), str(self._time_format))
+
+    def restore_or_request_view(self) -> None:
+        """切页专用取数：若全部当前可见信号均命中跨标签页同视窗桶缓存，直接零 FFI 秒画，否则正常取数。"""
+        if self._session is None:
+            self.request_view(coarse=False)
+            return
+        width_px = max(1, int(self._actual_width()))
+        vis_active = [k for k in self.visible_keys() if k in self._active_keys]
+        if not vis_active:
+            self._cache = {}
+            self._geometry.clear()
+            self._backing_pixmap = None
+            self._publish_readout()
+            self.update()
+            return
+        t0_r, t1_r, w_cur, tf_cur = self._view_cache_sig(width_px)
+        restored: dict[str, SeriesCache] = {}
+        for k in vis_active:
+            hit = self._tab_cache_store.get(k)
+            if hit is None:
+                self.request_view(coarse=False)
+                return
+            ht0, ht1, hw, htf = hit[0]
+            # 同一时间窗口与口径，且像素宽度差在滚动条宽度（≤24px）以内即直接复用缓存桶
+            if ht0 != t0_r or ht1 != t1_r or htf != tf_cur or abs(hw - w_cur) > 24:
+                self.request_view(coarse=False)
+                return
+            if hit[1] is not None:
+                restored[k] = hit[1]
+        self._last_fetch_width = width_px
+        self._cache = restored
+        self._data_version += 1
+        self._geometry.clear()
+        self._layout_version += 1
+        self._backing_pixmap = None
+        self.view_refreshed.emit()
+        self._publish_readout()
+        self.update()
+
     def request_view(self, *, coarse: bool = False) -> None:
         """请求一次取数（仅窗口变化 / 新信号加载后调用，不在 paintEvent 里）。"""
         width = self._coarse_width() if coarse else self._actual_width()
@@ -1632,6 +1678,18 @@ class PlotCanvas(QWidget):
                 result = {}
             self._view_call_count += 1
             self._cache = self._cache_from_view(result)
+            vp_sig = self._view_cache_sig(width_px)
+            for k in self._active_keys:
+                self._tab_cache_store[k] = (vp_sig, self._cache.get(k))
+            for k, sc in self._cache.items():
+                self._tab_cache_store[k] = (vp_sig, sc)
+            if len(self._tab_cache_store) > 512:
+                active_set = set(self._cache.keys()) | set(self._active_keys)
+                for k in list(self._tab_cache_store.keys()):
+                    if k not in active_set:
+                        self._tab_cache_store.pop(k, None)
+                        if len(self._tab_cache_store) <= 384:
+                            break
         elif self._static_data is not None:
             self._cache = self._cache_from_static()
         else:
@@ -2414,6 +2472,7 @@ class PlotCanvas(QWidget):
             st = res.get("stats")
             if isinstance(st, dict) and st.get("key"):
                 self._stats[key] = dict(st)
+            self._tab_cache_store.pop(key, None)
             if payload is None or res.get("mode") == "off":
                 self._outlier_filters.pop(key, None)
             else:
@@ -6736,10 +6795,17 @@ class PlotScrollArea(QScrollArea):
 # ---------------------------------------------------------------------------
 # 辅助：小色点图标 & SlideDrawer 兼容加载
 # ---------------------------------------------------------------------------
+_COLOR_DOT_ICON_CACHE: dict[tuple[str, int], QIcon] = {}
+
+
 def _color_dot_icon(color_hex: str, size: int = 10) -> QIcon:
-    """生成 2x HiDPI 圆形色点图标（供样式抽屉的目标曲线下拉框使用）。"""
-    dpr = 2
+    """生成 2x HiDPI 圆形色点图标（带内存缓存，避免切页/刷新时重复创建数百个 QPixmap）。"""
     px = max(6, int(size))
+    cache_key = (str(color_hex or "").strip().lower(), px)
+    cached = _COLOR_DOT_ICON_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    dpr = 2
     pm = QPixmap(px * dpr, px * dpr)
     pm.setDevicePixelRatio(float(dpr))
     pm.fill(Qt.GlobalColor.transparent)
@@ -6750,7 +6816,11 @@ def _color_dot_icon(color_hex: str, size: int = 10) -> QIcon:
     margin = 1.0
     painter.drawEllipse(QRectF(margin, margin, px - 2.0 * margin, px - 2.0 * margin))
     painter.end()
-    return QIcon(pm)
+    icon = QIcon(pm)
+    if len(_COLOR_DOT_ICON_CACHE) > 256:
+        _COLOR_DOT_ICON_CACHE.clear()
+    _COLOR_DOT_ICON_CACHE[cache_key] = icon
+    return icon
 
 
 class _FallbackSlideDrawer(QWidget):
@@ -7242,6 +7312,7 @@ class CursorReadoutDrawer(QWidget):
         self._rows: dict[str, _CursorReadoutRow] = {}
         self._row_order: list[str] = []
         self._last_payload: dict = {}
+        self._dirty: bool = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(10, 10, 10, 10)
@@ -7318,6 +7389,12 @@ class CursorReadoutDrawer(QWidget):
 
         self.apply_theme()
 
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        super().showEvent(event)
+        if self._dirty:
+            self._dirty = False
+            self._apply_rows(self._last_payload)
+
     def update_data(self, payload: dict) -> None:
         self._last_payload = dict(payload or {})
         ca = self._last_payload.get("cursor_a")
@@ -7328,7 +7405,6 @@ class CursorReadoutDrawer(QWidget):
         fmt = str(self._last_payload.get("time_format") or "relative_s")
         t_min_str = str(self._last_payload.get("t_min_str") or "")
         raw_min = float(self._last_payload.get("raw_min") or 0.0)
-        rows = list(self._last_payload.get("rows") or [])
 
         def _fmt_t(val: float | None) -> str:
             if val is None or not _finite(val):
@@ -7352,7 +7428,7 @@ class CursorReadoutDrawer(QWidget):
             self._col_a.setText(f"A · {_fmt_t(ca)}")
             self._col_b.setText(f"B · {_fmt_t(cb)}")
             self._col_d.setText("Δ")
-            show_hover = False
+            self._last_show_hover = False
         elif has_a:
             self._lbl_dt.setText(f"A · {_fmt_t(ca)}")
             self._lbl_freq.setText("点击放置 B")
@@ -7362,7 +7438,7 @@ class CursorReadoutDrawer(QWidget):
             self._col_a.setText(f"A · {_fmt_t(ca)}")
             self._col_b.setText("B · —")
             self._col_d.setText("Δ")
-            show_hover = False
+            self._last_show_hover = False
         elif has_b:
             self._lbl_dt.setText(f"B · {_fmt_t(cb)}")
             self._lbl_freq.setText("点击放置 A")
@@ -7372,7 +7448,7 @@ class CursorReadoutDrawer(QWidget):
             self._col_a.setText("A · —")
             self._col_b.setText(f"B · {_fmt_t(cb)}")
             self._col_d.setText("Δ")
-            show_hover = False
+            self._last_show_hover = False
         else:
             self._lbl_dt.setText("点击波形放置 A / B 游标")
             self._lbl_freq.setVisible(False)
@@ -7386,8 +7462,17 @@ class CursorReadoutDrawer(QWidget):
                 self._col_a.setText("A")
             self._col_b.setText("B")
             self._col_d.setText("Δ")
-            show_hover = (hover_t is not None and _finite(hover_t))
+            self._last_show_hover = (hover_t is not None and _finite(hover_t))
 
+        if self.parentWidget() is not None and not self.isVisible():
+            self._dirty = True
+            return
+        self._dirty = False
+        self._apply_rows(self._last_payload)
+
+    def _apply_rows(self, payload: dict) -> None:
+        rows = list(payload.get("rows") or [])
+        show_hover = bool(getattr(self, "_last_show_hover", False))
         keys = [str(r.get("key") or "") for r in rows if r.get("key")]
         if keys != self._row_order:
             self._rebuild_rows(keys)
@@ -11582,6 +11667,9 @@ class PreviewWorkspace(QWidget):
         self._prefetch_idle_ticks = 0
         self._loading_keys: set[str] = set()
         self._cancelled_loading_keys: set[str] = set()
+        self._warm_pyramid_keys: set[str] = set()
+        self._materialized_computed_json: dict[str, str] = {}
+        self._last_drawer_sig: tuple | None = None
         self._prefetch_seen_busy = False
         self._last_time_format_ms = 0.0
         self._solo_backup: dict[str, bool] | None = None
@@ -12463,8 +12551,14 @@ class PreviewWorkspace(QWidget):
             sel = items[0]["key"] if items else None
             if sel is not None:
                 self.canvas.set_selected_key(sel)
-        self.style_drawer.set_series_list(items, selected_key=sel)
-        self.curve_popover.style_panel.set_series_list(items, selected_key=sel)
+        drawer_sig = (
+            tuple((i["key"], i["color"], i["unit"], i["line_style"], i["pen_style"], i["line_width"]) for i in items),
+            sel,
+        )
+        if drawer_sig != self._last_drawer_sig:
+            self._last_drawer_sig = drawer_sig
+            self.style_drawer.set_series_list(items, selected_key=sel)
+            self.curve_popover.style_panel.set_series_list(items, selected_key=sel)
         self.style_drawer.set_global_state(
             show_mean=bool(self.canvas._show_mean),  # noqa: SLF001
             time_format=self._time_format,
@@ -12515,6 +12609,15 @@ class PreviewWorkspace(QWidget):
 
     def _sync_xy_controls(self) -> None:
         """同步顶置 X-Y 轴选择条与右侧「坐标轴与视图」面板中的 X/Y 选项、对齐与样式。"""
+        in_xy = self._x_mode == "xy"
+        self._xy_bar.setVisible(in_xy and self.has_data())
+        self.axis_view_panel.set_state(
+            x_mode=self._x_mode, xy_align=self._xy_align, xy_style=self._xy_style,
+        )
+        if not in_xy:
+            # T-Y 模式下 X-Y 选择条与右侧 X-Y 区域均隐藏，延迟到真正切入 X-Y 时再重建下拉项，切页零开销
+            self._sync_mode_buttons()
+            return
         items = self._xy_candidate_items()
         x_key, y_keys = self._resolve_xy_selection()
         primary_y = y_keys[0] if y_keys else None
@@ -12523,10 +12626,6 @@ class PreviewWorkspace(QWidget):
         self.axis_view_panel.set_x_signal_options(
             items, selected_x_key=x_key, selected_y_key=primary_y,
         )
-        self.axis_view_panel.set_state(
-            x_mode=self._x_mode, xy_align=self._xy_align, xy_style=self._xy_style,
-        )
-        self._xy_bar.setVisible(self._x_mode == "xy" and self.has_data())
         self._xy_bar_guard = True
         try:
             self.combo_xy_bar_x.clear()
@@ -13326,6 +13425,9 @@ class PreviewWorkspace(QWidget):
         self._prefetch_seen_busy = False
         self._prefetch_pending_refresh = False
         self._uncached_keys.clear()
+        self._warm_pyramid_keys.clear()
+        self._materialized_computed_json.clear()
+        self._last_drawer_sig = None
         self._reap_add_worker()
         old_session = self._session
         self._session = None
@@ -13405,6 +13507,7 @@ class PreviewWorkspace(QWidget):
         self._update_inline_notice()
         self._update_minimap_visibility()
         self._schedule_prefetch_poll()
+        self._warm_pyramid_keys.update(self.canvas.active_keys())
         self._activate_keys(self.canvas.visible_keys())
         self.materialize_computed_signals()
         self._emit_plot_state()
@@ -13634,29 +13737,40 @@ class PreviewWorkspace(QWidget):
     def loading_keys(self) -> set[str]:
         return set(self._loading_keys) | set(self._uncached_keys)
 
-    def sync_selected_keys_incremental(self, selected: dict, ordered_keys: list[str],
-                                       preferred_visible: list[str] | None = None) -> bool:
+    def sync_selected_keys_incremental(
+        self,
+        selected: dict,
+        ordered_keys: list[str],
+        preferred_visible: list[str] | None = None,
+        *,
+        defer_ui: bool = False,
+    ) -> bool:
         """智能增量刷新：数据源未变时直接复用现有 PlotSession，仅对新增/移除信号增量加载。"""
         if self._session is None or not ordered_keys:
             return False
         ordered = list(dict.fromkeys(str(k) for k in ordered_keys if k))
-        try:
-            if hasattr(self._session, "info_for_keys"):
-                fresh_info = self._session.info_for_keys(ordered)
-            else:
-                fresh_info = self._session.info()
-        except Exception:  # noqa: BLE001
-            return False
-        sig_by_key = {
-            str(item.get("key")): dict(item)
-            for item in (fresh_info.get("signals") or [])
-            if item.get("key")
-        }
+        # 若所需 key 的元数据已全部在 canvas._signal_meta 中且均已缓存，免去跨 FFI 重建整个 info_for_keys dict
+        meta_map = self.canvas._signal_meta  # noqa: SLF001
+        if all(k in meta_map and meta_map[k].get("cached", True) for k in ordered):
+            sig_by_key = {k: meta_map[k] for k in ordered}
+        else:
+            try:
+                if hasattr(self._session, "info_for_keys"):
+                    fresh_info = self._session.info_for_keys(ordered)
+                else:
+                    fresh_info = self._session.info()
+            except Exception:  # noqa: BLE001
+                return False
+            self._info = dict(fresh_info)
+            sig_by_key = {
+                str(item.get("key")): dict(item)
+                for item in (fresh_info.get("signals") or [])
+                if item.get("key")
+            }
         valid_ordered = [k for k in ordered if k in sig_by_key]
         if not valid_ordered:
             return False
         self._config["selected"] = dict(selected or {})
-        self._info = dict(fresh_info)
         old_set = set(self.canvas.keys())
         new_set = set(valid_ordered)
         removed = [k for k in self.canvas.keys() if k not in new_set]
@@ -13678,8 +13792,14 @@ class PreviewWorkspace(QWidget):
         self.canvas._keys = list(valid_ordered)  # noqa: SLF001
         self.canvas._visible = new_vis_map  # noqa: SLF001
         for k in removed:
-            self.canvas._cache.pop(k, None)  # noqa: SLF001
             self.canvas._y_override.pop(k, None)  # noqa: SLF001
+        # 保留 canvas._cache 供切回旧标签页秒显，仅超 512 条时按非当前页淘汰，防止内存无限增长
+        if len(self.canvas._cache) > 512:  # noqa: SLF001
+            for k in list(self.canvas._cache.keys()):  # noqa: SLF001
+                if k not in new_set:
+                    self.canvas._cache.pop(k, None)  # noqa: SLF001
+                    if len(self.canvas._cache) <= 384:  # noqa: SLF001
+                        break
         self.canvas._invalidate_layout()  # noqa: SLF001
         self.canvas._update_min_height()  # noqa: SLF001
         to_activate = [k for k in valid_ordered if new_vis_map.get(k, False)]
@@ -13687,17 +13807,41 @@ class PreviewWorkspace(QWidget):
             if not sig_by_key[k].get("cached", True):
                 self._uncached_keys.add(k)
                 self._prefetch_pending_refresh = True
-        self._activate_keys(to_activate)
-        self.canvas.refresh_view()
+        # 热金字塔快路径：已在 Rust 内存建好金字塔且已有统计的信号直接同步激活（<0.5ms），避免切回多信号视图时起后台线程再刷一遍
+        active_now = set(self.canvas.active_keys())
+        warm_keys: list[str] = []
+        cold_keys: list[str] = []
+        can_fast = len(self._warm_pyramid_keys) <= 512
+        for k in to_activate:
+            if k in active_now:
+                continue
+            if can_fast and k in self._warm_pyramid_keys:  # noqa: SLF001
+                warm_keys.append(k)
+            else:
+                cold_keys.append(k)
+        if warm_keys and self._session is not None:
+            try:
+                self._session.add_signals(warm_keys)
+                self.canvas.set_active_keys(self.canvas.active_keys() + warm_keys)
+            except Exception:  # noqa: BLE001
+                cold_keys = warm_keys + cold_keys
+        if cold_keys:
+            self._activate_keys(cold_keys)
         if self._stage_stack.currentWidget() is self._empty_tab_picker:
             self._stage_stack.setCurrentWidget(self.xy_canvas if self._x_mode == "xy" else self.scroll)
-        self._schedule_prefetch_poll()
-        self._sync_style_drawer()
-        self._update_inline_notice()
-        self._update_minimap_visibility()
-        self.clear_stale_notice()
-        self._emit_plot_state()
-        self._emit_settings()
+        if not defer_ui:
+            self.canvas.refresh_view()
+            self._schedule_prefetch_poll()
+            self._sync_style_drawer()
+            self._update_inline_notice()
+            self._update_minimap_visibility()
+            self.clear_stale_notice()
+            self._emit_plot_state()
+            self._emit_settings()
+        else:
+            if cold_keys or self._uncached_keys:
+                self._schedule_prefetch_poll()
+            self.clear_stale_notice()
         return True
 
     def reorder_keys(self, new_order: list[str]) -> None:
@@ -13732,21 +13876,26 @@ class PreviewWorkspace(QWidget):
         excl = set(exclude_keys or set())
         other = set(other_tab_keys or set())
         raw_sigs: list[dict] = []
-        if self._session is not None:
+        cached_info_sigs = list((self._info or {}).get("signals") or [])
+        if cached_info_sigs and not self._prefetch_pending_refresh:
+            raw_sigs = cached_info_sigs
+        elif self._session is not None:
             try:
                 info = self._session.info()
+                self._info = dict(info)
                 raw_sigs = list(info.get("signals") or [])
             except Exception:  # noqa: BLE001
-                raw_sigs = list(self._info.get("signals") or [])
+                raw_sigs = cached_info_sigs
         else:
-            raw_sigs = list(self._info.get("signals") or [])
+            raw_sigs = cached_info_sigs
+        warm = self._warm_pyramid_keys
         items: list[dict] = []
         seen: set[str] = set()
         for s in raw_sigs:
             key = str(s.get("key") or "")
             if not key or key in excl or key in seen:
                 continue
-            cached = bool(s.get("cached", False))
+            cached = bool(s.get("cached", False)) or (key in warm)
             if not cached and key not in other:
                 continue
             seen.add(key)
@@ -13796,11 +13945,11 @@ class PreviewWorkspace(QWidget):
         self._solo_backup = None
         self._solo_key = None
 
-        # 先清空属于上一个标签页的参考线、共轴组与单位覆盖，避免串页
-        self.canvas.set_reference_lines([])
-        self.canvas.set_axis_groups({})
-        self.canvas.set_unit_overrides({})
-        self.canvas.set_decimals_overrides({})
+        # 先批量清空属于上一个标签页的参考线、共轴组与单位覆盖，避免 4 次冗余重排与重绘
+        self.canvas._ref_lines.clear()  # noqa: SLF001
+        self.canvas._axis_groups.clear()  # noqa: SLF001
+        self.canvas._unit_overrides.clear()  # noqa: SLF001
+        self.canvas._decimals_overrides.clear()  # noqa: SLF001
         self.canvas._y_override.clear()  # noqa: SLF001
         self._computed_specs.clear()
         self._computed_errors.clear()
@@ -13816,13 +13965,13 @@ class PreviewWorkspace(QWidget):
                     self._deactivate_keys(old_keys)
                 self.canvas._keys = []  # noqa: SLF001
                 self.canvas._visible = {}  # noqa: SLF001
-                self.canvas._cache.clear()  # noqa: SLF001
                 self.canvas._geometry.clear()  # noqa: SLF001
                 self.canvas._backing_pixmap = None  # noqa: SLF001
                 self.canvas._invalidate_layout()  # noqa: SLF001
                 self.canvas.set_empty_message("当前标签页暂无信号 · 请在左侧 DBC 树勾选或拖入信号")
                 self._xy_bar.setVisible(False)
-                self.apply_plot_settings(ps)
+                self.apply_plot_settings(ps, defer_ui=True)
+                self._sync_mode_buttons()
                 self._sync_style_drawer()
                 self._update_inline_notice()
                 self.canvas.update()
@@ -13838,12 +13987,14 @@ class PreviewWorkspace(QWidget):
                 if not pref_vis:
                     pref_vis = keys[:WORKSPACE_DEFAULT_MAX_VISIBLE]
             sel_dict = view_tabs.selection_dict_from_keys(keys)
-            self.sync_selected_keys_incremental(sel_dict, keys, preferred_visible=pref_vis)
-            self.apply_plot_settings(ps)
+            self.sync_selected_keys_incremental(
+                sel_dict, keys, preferred_visible=pref_vis, defer_ui=True,
+            )
+            self.apply_plot_settings(ps, defer_ui=True)
             # 恢复 Y 覆盖
             for k, lohi in (tab.y_overrides or {}).items():
                 if isinstance(lohi, (list, tuple)) and len(lohi) == 2 and k in self.canvas._signal_meta:  # noqa: SLF001
-                    self.canvas.set_y_override(k, float(lohi[0]), float(lohi[1]))
+                    self.canvas._y_override[k] = (float(lohi[0]), float(lohi[1]))  # noqa: SLF001
             # 恢复或联动时间视窗
             target_vp = linked_viewport if (link_time_axis and linked_viewport) else tab.viewport
             if target_vp and len(target_vp) == 2:
@@ -13853,13 +14004,18 @@ class PreviewWorkspace(QWidget):
                 if t1 > t0:
                     self.canvas._view = [t0, t1]  # noqa: SLF001
                     self.canvas._emit_viewport()  # noqa: SLF001
-                    self.canvas.request_view(coarse=False)
+            self.canvas._invalidate_layout()  # noqa: SLF001
+            self.canvas._update_min_height()  # noqa: SLF001
             self._xy_x_key = tab.xy_x_key
             self._xy_y_keys = list(tab.xy_y_keys or [])
             self._xy_align = tab.xy_align
             self._xy_style = tab.xy_style
+            if self._computed_specs:
+                self.materialize_computed_signals(defer_view=True)
             self.set_x_mode(tab.x_mode)
-            self.materialize_computed_signals()
+            if self._x_mode == "time":
+                self.canvas.restore_or_request_view()
+            self._sync_mode_buttons()
             self._sync_style_drawer()
             self._update_inline_notice()
             self._update_minimap_visibility()
@@ -14048,6 +14204,7 @@ class PreviewWorkspace(QWidget):
                 self._prefetch_pending_refresh = True
             else:
                 self._uncached_keys.discard(k)
+                self._warm_pyramid_keys.add(k)
         info = payload.get("info") or {}
         if info:
             self._info = dict(info)
@@ -14383,6 +14540,7 @@ class PreviewWorkspace(QWidget):
         *,
         catalog_keys: list[str] | None = None,
         emit_change: bool = True,
+        defer_view: bool = False,
     ) -> tuple[bool, str]:
         """注册或更新计算信号；若已有活跃 PlotSession 则立刻在 Rust 侧求值并绘出曲线。"""
         self._computed_specs[spec.key] = spec
@@ -14412,7 +14570,14 @@ class PreviewWorkspace(QWidget):
                 if emit_change:
                     self._emit_settings()
                 return False, reason
-            res = self._session.add_computed_signal(spec_json)
+            already_same = self._materialized_computed_json.get(spec.key) == spec_json
+            if already_same:
+                self._session.add_signals([spec.key])
+                res = self.canvas._stats.get(spec.key) or {}  # noqa: SLF001
+            else:
+                res = self._session.add_computed_signal(spec_json)
+                self._materialized_computed_json[spec.key] = spec_json
+                self.canvas._tab_cache_store.pop(spec.key, None)  # noqa: SLF001
         except Exception as exc:  # noqa: BLE001
             reason = str(exc)
             self._computed_errors[spec.key] = reason
@@ -14421,6 +14586,7 @@ class PreviewWorkspace(QWidget):
             return False, reason
 
         self._computed_errors.pop(spec.key, None)
+        self._warm_pyramid_keys.add(spec.key)
         self.canvas._signal_meta[spec.key] = {  # noqa: SLF001
             "key": spec.key,
             "channel": 0,
@@ -14431,15 +14597,16 @@ class PreviewWorkspace(QWidget):
             "computed": True,
             "expr": spec.expr,
         }
-        self.canvas._stats[spec.key] = {  # noqa: SLF001
-            "key": spec.key,
-            "count": int(res.get("count") or 0),
-            "vmin": res.get("vmin"),
-            "vmax": res.get("vmax"),
-            "mean": res.get("mean"),
-            "first": res.get("first"),
-            "last": res.get("last"),
-        }
+        if not already_same or spec.key not in self.canvas._stats:  # noqa: SLF001
+            self.canvas._stats[spec.key] = {  # noqa: SLF001
+                "key": spec.key,
+                "count": int(res.get("count") or 0),
+                "vmin": res.get("vmin"),
+                "vmax": res.get("vmax"),
+                "mean": res.get("mean"),
+                "first": res.get("first"),
+                "last": res.get("last"),
+            }
         if spec.key not in self.canvas._keys:  # noqa: SLF001
             self.canvas._keys.append(spec.key)  # noqa: SLF001
         if spec.key not in self.canvas._styles:  # noqa: SLF001
@@ -14447,8 +14614,11 @@ class PreviewWorkspace(QWidget):
             self.canvas._styles[spec.key] = SeriesStyle(col, pen_style=pen)  # noqa: SLF001
         self.canvas._visible[spec.key] = True  # noqa: SLF001
         self.canvas._active_keys.add(spec.key)  # noqa: SLF001
-        self.canvas._cache.pop(spec.key, None)  # noqa: SLF001
+        if not already_same:
+            self.canvas._cache.pop(spec.key, None)  # noqa: SLF001
         self.canvas._geometry.pop(spec.key, None)  # noqa: SLF001
+        if defer_view:
+            return True, ""
         self.canvas._invalidate_layout()  # noqa: SLF001
         self.canvas._update_min_height()  # noqa: SLF001
         self.canvas.request_view(coarse=False)
@@ -14464,6 +14634,9 @@ class PreviewWorkspace(QWidget):
     def remove_computed_signal(self, key: str) -> bool:
         existed = self._computed_specs.pop(str(key or ""), None) is not None
         self._computed_errors.pop(str(key or ""), None)
+        self._materialized_computed_json.pop(str(key or ""), None)
+        self._warm_pyramid_keys.discard(str(key or ""))
+        self.canvas._tab_cache_store.pop(str(key or ""), None)  # noqa: SLF001
         if self._session is not None and hasattr(self._session, "remove_computed_signal"):
             try:
                 self._session.remove_computed_signal(str(key))
@@ -14487,12 +14660,19 @@ class PreviewWorkspace(QWidget):
         self._emit_settings()
         return existed
 
-    def materialize_computed_signals(self, *, catalog_keys: list[str] | None = None) -> None:
-        """在会话建立或切换标签页后，将全部已定义的计算信号物化到 Rust 会话中。"""
+    def materialize_computed_signals(
+        self,
+        *,
+        catalog_keys: list[str] | None = None,
+        defer_view: bool = False,
+    ) -> None:
+        """在会话建立或切换标签页后，将全部已定义的计算信号物化到 Rust 会话中（相同公式自动复用）。"""
         if not self._computed_specs or self._session is None:
             return
         for spec in list(self._computed_specs.values()):
-            self.register_computed_signal(spec, catalog_keys=catalog_keys, emit_change=False)
+            self.register_computed_signal(
+                spec, catalog_keys=catalog_keys, emit_change=False, defer_view=defer_view,
+            )
 
     def plot_settings(self) -> dict:
         styles: dict[str, dict] = {}
@@ -14538,37 +14718,67 @@ class PreviewWorkspace(QWidget):
             result["computed_signals"] = [s.to_dict() for s in self._computed_specs.values()]
         return result
 
-    def apply_plot_settings(self, settings: dict | None) -> None:
+    def apply_plot_settings(self, settings: dict | None, *, defer_ui: bool = False) -> None:
         if not isinstance(settings, dict):
             return
         pal_id = settings.get("palette_id")
         if isinstance(pal_id, str) and pal_id.strip():
-            self._palette_id = color_palettes.get_palette(pal_id).id
-            self.canvas._palette_id = self._palette_id  # noqa: SLF001
-            self.axis_view_panel.set_palette_id(self._palette_id)
-            self.style_drawer.set_palette_id(self._palette_id)
-            self.curve_popover.style_panel.set_palette_id(self._palette_id)
-            self.selected_panel.set_palette_id(self._palette_id)
+            new_pid = color_palettes.get_palette(pal_id).id
+            if new_pid != self._palette_id:
+                self._palette_id = new_pid
+                self.canvas._palette_id = self._palette_id  # noqa: SLF001
+                self.axis_view_panel.set_palette_id(self._palette_id)
+                self.style_drawer.set_palette_id(self._palette_id)
+                self.curve_popover.style_panel.set_palette_id(self._palette_id)
+                self.selected_panel.set_palette_id(self._palette_id)
         mode = settings.get("mode")
-        if mode in {value for _label, value in DISPLAY_MODES}:
+        if mode in {value for _label, value in DISPLAY_MODES} and str(mode) != self.canvas.mode:
             self.canvas.set_mode(str(mode))
         if "show_units" in settings:
-            self._show_units = bool(settings.get("show_units", True))
-            self.selected_panel.set_show_units(self._show_units, emit=False)
-            self.axis_view_panel.set_state(show_units=self._show_units)
+            new_su = bool(settings.get("show_units", True))
+            if new_su != self._show_units:
+                self._show_units = new_su
+                self.selected_panel.set_show_units(self._show_units, emit=False)
+                self.axis_view_panel.set_state(show_units=self._show_units)
         if "reference_lines" in settings and isinstance(settings.get("reference_lines"), list):
             parsed = [ReferenceLine.from_dict(r) for r in settings["reference_lines"]]
-            self.canvas.set_reference_lines([ln for ln in parsed if ln is not None])
+            valid_refs = [ln for ln in parsed if ln is not None]
+            if defer_ui:
+                self.canvas._ref_lines = valid_refs  # noqa: SLF001
+            else:
+                self.canvas.set_reference_lines(valid_refs)
         if "axis_groups" in settings and isinstance(settings.get("axis_groups"), dict):
-            self.canvas.set_axis_groups(settings["axis_groups"])
+            if defer_ui:
+                self.canvas._axis_groups = {  # noqa: SLF001
+                    str(g): [str(m) for m in ms if m]
+                    for g, ms in settings["axis_groups"].items()
+                    if g and isinstance(ms, list)
+                }
+            else:
+                self.canvas.set_axis_groups(settings["axis_groups"])
         if "outlier_filters" in settings and isinstance(settings.get("outlier_filters"), dict):
             for k, spec in settings["outlier_filters"].items():
                 if k in self.canvas._signal_meta and isinstance(spec, dict):  # noqa: SLF001
-                    self.canvas.set_signal_outlier_filter(str(k), spec)
+                    if self.canvas.outlier_filter(str(k)) != spec:
+                        self.canvas.set_signal_outlier_filter(str(k), spec)
         if "unit_overrides" in settings and isinstance(settings.get("unit_overrides"), dict):
-            self.canvas.set_unit_overrides(settings["unit_overrides"])
+            if defer_ui:
+                self.canvas._unit_overrides = {  # noqa: SLF001
+                    str(k): str(v).strip()
+                    for k, v in settings["unit_overrides"].items()
+                    if isinstance(k, str) and k and v is not None
+                }
+            else:
+                self.canvas.set_unit_overrides(settings["unit_overrides"])
         if "decimals_overrides" in settings and isinstance(settings.get("decimals_overrides"), dict):
-            self.canvas.set_decimals_overrides(settings["decimals_overrides"])
+            if defer_ui:
+                self.canvas._decimals_overrides = {  # noqa: SLF001
+                    str(k): int(v)
+                    for k, v in settings["decimals_overrides"].items()
+                    if isinstance(k, str) and k and isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= int(v) <= 6
+                }
+            else:
+                self.canvas.set_decimals_overrides(settings["decimals_overrides"])
         if "computed_signals" in settings and isinstance(settings.get("computed_signals"), list):
             self._computed_specs.clear()
             self._computed_errors.clear()
@@ -14576,9 +14786,11 @@ class PreviewWorkspace(QWidget):
                 parsed_cs = computed_expr.ComputedSignalSpec.from_dict(raw_cs)
                 if parsed_cs is not None:
                     self._computed_specs[parsed_cs.key] = parsed_cs
-            if self._session is not None:
+            if not defer_ui and self._session is not None:
                 self.materialize_computed_signals()
         self.canvas._apply_settings_to_style(settings)  # noqa: SLF001
+        if defer_ui:
+            return
         self._sync_mode_buttons()
         self._sync_style_drawer()
         self._update_inline_notice()

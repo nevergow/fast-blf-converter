@@ -113,13 +113,18 @@ def _check_keys(win: gui_main.MainWindow, keys: list[str]) -> None:
 # =========================================================================
 
 def test_item1_version_and_diagnostics(qapp, tmp_path, monkeypatch):
-    assert core.version() == "0.11.1"
-    assert gui_main.app_version() == "0.11.1"
+    import re
+    cargo_txt = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_txt)
+    expected = m.group(1) if m else "0.11.2"
+    assert expected == "0.11.2"
+    assert core.version() == expected
+    assert gui_main.app_version() == expected
     win = _make_window(tmp_path, monkeypatch)
     try:
-        assert "v0.11.1" in win.windowTitle()
+        assert f"v{expected}" in win.windowTitle()
         diag = win._collect_diagnostics_text()
-        assert "0.11.1" in diag
+        assert expected in diag
         assert "Config Dir:" in diag
         assert "Log Dir:" in diag
         assert hasattr(win, "btn_settings_check_update")
@@ -509,13 +514,52 @@ def test_item7_multi_tabs_and_shared_session_lazy_switch(qapp, tmp_path, monkeyp
             assert id(win.preview_workspace._session) == sess_id
             assert win.preview_workspace.canvas.keys() == ["ch1/BattTemp/Temp1"]
 
+            # 时间轴联动开关：关闭时切回已访问标签页应命中跨页视窗缓存（0 次 view() FFI，不拉起后台线程）
+            win._on_link_time_toggled(False)
+            win.preview_workspace.canvas.request_view(coarse=False)
+            win.switch_view_tab(0)
+            win.preview_workspace.canvas.request_view(coarse=False)
+            win.switch_view_tab(1)
+            vc_before = win.preview_workspace.canvas._view_call_count
+            win.switch_view_tab(0)
+            assert id(win.preview_workspace._session) == sess_id
+            assert win.preview_workspace.canvas._view_call_count == vc_before
+            assert win.preview_workspace._add_worker is None
+
             # 时间轴联动开关：开启后切换标签页同步 X 视窗
             win._on_link_time_toggled(True)
             win.preview_workspace.canvas._view = (0.05, 0.25)
+            win.switch_view_tab(1)
             win.switch_view_tab(0)
             assert id(win.preview_workspace._session) == sess_id
             vx = win.preview_workspace.canvas._view
             assert math.isclose(vx[0], 0.05, abs_tol=1e-6)
+
+            # Ctrl+W / close_view_tab：关闭当前页回到已访问视图应零 view() FFI、不拉起后台线程，
+            # 且时间轴联动开启时同步保留当前视窗；关闭非当前页不触发任何重绘或 FFI
+            win._on_link_time_toggled(False)
+            win.switch_view_tab(2)
+            win.preview_workspace.canvas.request_view(coarse=False)
+            idx_tmp = win.create_view_tab("临时页")
+            assert idx_tmp == 3
+            idx_bg = win.create_view_tab("后台页", switch=False)
+            assert idx_bg == 4
+            vc_before_bg = win.preview_workspace.canvas._view_call_count
+            assert win.close_view_tab(idx_bg) is True
+            assert win.preview_workspace.canvas._view_call_count == vc_before_bg
+            vc_before_close = win.preview_workspace.canvas._view_call_count
+            assert win.close_view_tab(idx_tmp) is True
+            assert win._active_tab_index == 2
+            assert win.preview_workspace.canvas._view_call_count == vc_before_close
+            assert win.preview_workspace._add_worker is None
+            assert win._selected_order == ["ch1/BattTemp/Temp1"]
+
+            # 时间轴联动开启时，关闭当前页也保留联动视窗
+            win._on_link_time_toggled(True)
+            idx_link = win.create_view_tab("联动关闭页")
+            win.preview_workspace.canvas._view = (0.04, 0.20)
+            assert win.close_view_tab(idx_link) is True
+            assert math.isclose(win.preview_workspace.canvas._view[0], 0.04, abs_tol=1e-6)
         finally:
             win.preview_workspace.clear_session()
 
@@ -746,14 +790,29 @@ def test_item10_ux_polish(qapp, tmp_path, monkeypatch):
 def test_item11_first_principles_xy_selector(qapp, tmp_path, monkeypatch):
     win = _make_window(tmp_path, monkeypatch)
     try:
-        # 1) 验证已选信号栏头部已移除易遮挡的 btn_add_computed，计算信号对话框对单/多信号均可正常弹出
+        # 1) 验证已选信号栏头部已移除易遮挡的 btn_add_computed，计算信号对话框交互与短信号名插入正常
         assert not hasattr(win.selected_panel, "btn_add_computed")
         dlg_one = computed_expr.ComputedSignalDialog(
-            available_signals=[{"key": "ch1/VehSpd/Spd", "signal": "Spd", "message": "VehSpd", "unit": "km/h"}],
+            available_signals=[
+                {"key": "ch1/VehSpd/Spd", "signal": "Spd", "message": "VehSpd", "unit": "km/h"},
+                {"key": "ch1/BattTemp/Temp1", "signal": "Temp1", "message": "BattTemp", "unit": "degC"},
+            ],
             parent=win,
         )
-        assert dlg_one.windowTitle() == "新建计算信号 (ƒ)"
-        dlg_one.close()
+        try:
+            assert dlg_one.windowTitle() == "新建计算信号 (ƒ)"
+            dlg_one._on_clear_expr()
+            assert dlg_one.edit_expr.text() == ""
+            dlg_one._insert_snippet("abs()", -1)
+            dlg_one.list_signals.setCurrentRow(0)
+            dlg_one._on_insert_selected_signal()
+            assert dlg_one.edit_expr.text() == "abs([Spd])"
+            assert dlg_one._compiled_ok is True
+            assert "Spd" in dlg_one.lbl_status.text()
+            dlg_one.btn_toggle_examples.setChecked(True)
+            assert not dlg_one._examples_box.isHidden()
+        finally:
+            dlg_one.close()
 
         session = core.open_plot_session({
             "blf_paths": [str(MULTI_BLF)],

@@ -1944,6 +1944,14 @@ class MainWindow(QMainWindow):
         self._preview_settings_from_preset: bool = False
         self._last_preview_config: dict | None = None
         self._checks_guard = False
+        #: O(1) 信号树索引（key -> QStandardItem/元信息）与已着色/已勾选缓存集合，加速大 DBC 下的标签页切换与关闭。
+        self._sig_item_by_key: dict[str, QStandardItem] = {}
+        self._sig_meta_by_key: dict[str, tuple[int, str, str, str]] = {}
+        self._sig_order_index: dict[str, int] = {}
+        self._sig_checkable_keys: set[str] = set()
+        self._catalog_by_sig_name: dict[str, list[str]] = {}
+        self._checked_keys_cache: set[str] | None = None
+        self._tree_plot_styled_keys: set[str] = set()
         #: 解析前的勾选快照（Step 6a §4：按名字恢复勾选）。
         self._check_snapshot: dict[str, set] | None = None
         #: Step 6c：当前配置名 / 缺失 DBC 的通道 / 加载后待恢复的勾选。
@@ -4369,11 +4377,12 @@ class MainWindow(QMainWindow):
             self.btn_convert_params.setText(label)
         self._sync_export_estimate()
 
-    def _sync_export_estimate(self) -> None:
+    def _sync_export_estimate(self, *, checked: int | None = None) -> None:
         if not hasattr(self, "lbl_export_estimate"):
             return
         files = len(self.entries)
-        checked, _total = self._visible_signal_states()
+        if checked is None:
+            checked, _total = self._visible_signal_states()
         fmt = FORMAT_CHOICES[max(0, self.combo_format.currentIndex())][1].upper()
         split_txt = "按报文拆表" if self.chk_split.isChecked() else "单张宽表"
         self.lbl_export_estimate.setText(
@@ -5034,6 +5043,45 @@ class MainWindow(QMainWindow):
         channel_item.appendRow(node)
         return node
 
+    def _rebuild_sig_item_index(self) -> None:
+        """重建 O(1) 信号树索引与已勾选集合缓存（增删 DBC 节点或重建树后调用）。"""
+        self._sig_item_by_key.clear()
+        self._sig_meta_by_key.clear()
+        self._sig_order_index.clear()
+        self._sig_checkable_keys.clear()
+        self._catalog_by_sig_name.clear()
+        checked_cache: set[str] = set()
+        order_idx = 0
+        for row in range(self.signal_model.rowCount()):
+            ch_item = self.signal_model.item(row)
+            if ch_item is None:
+                continue
+            ch = int(ch_item.data(CH_ROLE) or 0)
+            for msg_item in self._iter_messages(ch_item):
+                msg_name = str(msg_item.data(MSG_ROLE) or "")
+                for idx in range(msg_item.rowCount()):
+                    sig_item = msg_item.child(idx)
+                    if sig_item is not None and sig_item.data(NODE_ROLE) == NODE_SIGNAL:
+                        skey = self._signal_item_key(sig_item)
+                        if skey:
+                            self._sig_item_by_key[skey] = sig_item
+                            sig_name = str(sig_item.data(SIG_ROLE) or "")
+                            text = sig_item.text()
+                            unit = ""
+                            if "[" in text and text.endswith("]"):
+                                unit = text[text.rfind("[") + 1:-1].strip()
+                            self._sig_meta_by_key[skey] = (ch, msg_name, sig_name, unit)
+                            self._sig_order_index[skey] = order_idx
+                            order_idx += 1
+                            if sig_name:
+                                self._catalog_by_sig_name.setdefault(sig_name, []).append(skey)
+                            if self._is_checkable(sig_item):
+                                self._sig_checkable_keys.add(skey)
+                                if sig_item.checkState() == Qt.CheckState.Checked:
+                                    checked_cache.add(skey)
+        self._checked_keys_cache = checked_cache
+        self._tree_plot_styled_keys.intersection_update(self._sig_item_by_key.keys())
+
     def _remove_dbc_nodes(self, channel: int | None = None) -> int:
         """移除树里的 DBC 节点（连带其下报文/信号）；``channel=None`` 表示全部通道。"""
         removed = 0
@@ -5045,6 +5093,8 @@ class MainWindow(QMainWindow):
                 if channel_item.child(idx).data(NODE_ROLE) == NODE_DBC:
                     channel_item.takeRow(idx)
                     removed += 1
+        if removed:
+            self._rebuild_sig_item_index()
         return removed
 
     def _collect_dbc_by_channel(self) -> dict[int, str]:
@@ -5314,32 +5364,95 @@ class MainWindow(QMainWindow):
             tab.pre_load_visible = dict(self._pre_load_visible)
 
     def _sync_tree_checks_to_keys(self, keys: list[str]) -> None:
-        """把 DBC 信号树的勾选态精确同步为指定信号 key 列表（不触发递归刷新）。"""
-        wanted = set(str(k) for k in (keys or []) if k)
+        """把 DBC 信号树的勾选态精确同步为指定信号 key 列表（仅增量更新差集节点与受影响父节点）。"""
+        wanted = {str(k) for k in (keys or []) if k}
         prev = self._checks_guard
         self._checks_guard = True
+        affected_msgs: list[QStandardItem] = []
+        affected_msg_ids: set[int] = set()
+        affected_chs: list[QStandardItem] = []
+        affected_ch_ids: set[int] = set()
+        paused_updates = False
         try:
-            for row in range(self.signal_model.rowCount()):
-                ch_item = self.signal_model.item(row)
-                if ch_item is None:
-                    continue
-                for msg_item in self._iter_messages(ch_item):
-                    for idx in range(msg_item.rowCount()):
-                        sig_item = msg_item.child(idx)
-                        if sig_item is None or sig_item.data(NODE_ROLE) != NODE_SIGNAL:
+            items_map = self._sig_item_by_key
+            if items_map and self._checked_keys_cache is not None:
+                wanted_valid = wanted & self._sig_checkable_keys
+                to_uncheck = self._checked_keys_cache - wanted_valid
+                to_check = wanted_valid - self._checked_keys_cache
+                total_delta = len(to_uncheck) + len(to_check)
+                if total_delta > 8:
+                    self.signal_view.setUpdatesEnabled(False)
+                    paused_updates = True
+                for target_state, delta_keys in (
+                    (Qt.CheckState.Unchecked, to_uncheck),
+                    (Qt.CheckState.Checked, to_check),
+                ):
+                    for k in delta_keys:
+                        sig_item = items_map.get(k)
+                        if sig_item is None:
                             continue
-                        if not self._is_checkable(sig_item):
-                            continue
-                        k = self._signal_item_key(sig_item)
-                        sig_item.setCheckState(
-                            Qt.CheckState.Checked if (k in wanted) else Qt.CheckState.Unchecked
-                        )
+                        if sig_item.checkState() != target_state:
+                            sig_item.setCheckState(target_state)
+                        msg_item = sig_item.parent()
+                        if msg_item is not None and id(msg_item) not in affected_msg_ids:
+                            affected_msg_ids.add(id(msg_item))
+                            affected_msgs.append(msg_item)
+                            p = msg_item.parent()
+                            while p is not None and p.data(NODE_ROLE) != NODE_CHANNEL:
+                                p = p.parent()
+                            if p is not None and id(p) not in affected_ch_ids:
+                                affected_ch_ids.add(id(p))
+                                affected_chs.append(p)
+                self._checked_keys_cache = set(wanted_valid)
+            elif items_map:
+                for k, sig_item in items_map.items():
+                    if not self._is_checkable(sig_item):
+                        continue
+                    target = Qt.CheckState.Checked if (k in wanted) else Qt.CheckState.Unchecked
+                    if sig_item.checkState() != target:
+                        sig_item.setCheckState(target)
+                        msg_item = sig_item.parent()
+                        if msg_item is not None and id(msg_item) not in affected_msg_ids:
+                            affected_msg_ids.add(id(msg_item))
+                            affected_msgs.append(msg_item)
+                            p = msg_item.parent()
+                            while p is not None and p.data(NODE_ROLE) != NODE_CHANNEL:
+                                p = p.parent()
+                            if p is not None and id(p) not in affected_ch_ids:
+                                affected_ch_ids.add(id(p))
+                                affected_chs.append(p)
+            else:
+                for row in range(self.signal_model.rowCount()):
+                    ch_item = self.signal_model.item(row)
+                    if ch_item is None:
+                        continue
+                    for msg_item in self._iter_messages(ch_item):
+                        for idx in range(msg_item.rowCount()):
+                            sig_item = msg_item.child(idx)
+                            if sig_item is None or sig_item.data(NODE_ROLE) != NODE_SIGNAL:
+                                continue
+                            if not self._is_checkable(sig_item):
+                                continue
+                            k = self._signal_item_key(sig_item)
+                            target = Qt.CheckState.Checked if (k in wanted) else Qt.CheckState.Unchecked
+                            if sig_item.checkState() != target:
+                                sig_item.setCheckState(target)
+                                if id(msg_item) not in affected_msg_ids:
+                                    affected_msg_ids.add(id(msg_item))
+                                    affected_msgs.append(msg_item)
+                                if id(ch_item) not in affected_ch_ids:
+                                    affected_ch_ids.add(id(ch_item))
+                                    affected_chs.append(ch_item)
+            for msg_item in affected_msgs:
+                self._recalc_parent(msg_item)
+            for ch_item in affected_chs:
+                self._recalc_parent(ch_item)
         finally:
             self._checks_guard = prev
-        self._cascade_checks()
+            if paused_updates:
+                self.signal_view.setUpdatesEnabled(True)
         if self.signal_proxy._only_checked:  # noqa: SLF001
             self.signal_proxy.invalidateFilter()
-        self._refresh_dbc_label()
         self._sync_select_all_checkbox()
         self._refresh_action_state()
 
@@ -5438,40 +5551,60 @@ class MainWindow(QMainWindow):
 
     def close_view_tab(self, index: int) -> bool:
         """关闭指定标签页（至少保留 1 个标签页）。"""
+        if self._tab_switch_guard:
+            return False
         if len(self._view_tabs) <= 1 or not (0 <= index < len(self._view_tabs)):
             return False
-        closing_active = (index == self._active_tab_index)
-        if not closing_active:
-            self._snapshot_active_tab()
-        self._view_tabs.pop(index)
-        if closing_active:
-            next_idx = max(0, min(index, len(self._view_tabs) - 1))
-            self._active_tab_index = next_idx
+        self._tab_switch_guard = True
+        try:
+            closing_active = (index == self._active_tab_index)
             ws = getattr(self, "preview_workspace", None)
-            if ws is not None:
-                ws.tab_strip.set_tabs([t.title for t in self._view_tabs], next_idx)
-            self._activate_tab_index_ui(next_idx, linked_viewport=None)
-        else:
-            if index < self._active_tab_index:
-                self._active_tab_index -= 1
-            ws = getattr(self, "preview_workspace", None)
-            if ws is not None:
-                ws.tab_strip.set_tabs([t.title for t in self._view_tabs], self._active_tab_index)
-        return True
+            linked_vp = (
+                [float(ws.canvas._view[0]), float(ws.canvas._view[1])]  # noqa: SLF001
+                if (closing_active and ws is not None and ws.has_data() and self._link_time_axis)
+                else None
+            )
+            self._view_tabs.pop(index)
+            if closing_active:
+                next_idx = max(0, min(index, len(self._view_tabs) - 1))
+                self._active_tab_index = next_idx
+                if ws is not None:
+                    ws.tab_strip.remove_tab(index, next_idx)
+                self._activate_tab_index_ui(next_idx, linked_viewport=linked_vp)
+            else:
+                if index < self._active_tab_index:
+                    self._active_tab_index -= 1
+                if ws is not None:
+                    ws.tab_strip.remove_tab(index, self._active_tab_index)
+            return True
+        finally:
+            self._tab_switch_guard = False
 
     def close_other_view_tabs(self, keep_index: int) -> None:
+        if self._tab_switch_guard:
+            return
         if len(self._view_tabs) <= 1 or not (0 <= keep_index < len(self._view_tabs)):
             return
-        self._snapshot_active_tab()
-        kept = self._view_tabs[keep_index]
-        was_active = (keep_index == self._active_tab_index)
-        self._view_tabs = [kept]
-        self._active_tab_index = 0
-        ws = getattr(self, "preview_workspace", None)
-        if ws is not None:
-            ws.tab_strip.set_tabs([kept.title], 0)
-        if not was_active:
-            self._activate_tab_index_ui(0, linked_viewport=None)
+        self._tab_switch_guard = True
+        try:
+            was_active = (keep_index == self._active_tab_index)
+            if was_active:
+                self._snapshot_active_tab()
+            ws = getattr(self, "preview_workspace", None)
+            linked_vp = (
+                [float(ws.canvas._view[0]), float(ws.canvas._view[1])]  # noqa: SLF001
+                if (not was_active and ws is not None and ws.has_data() and self._link_time_axis)
+                else None
+            )
+            kept = self._view_tabs[keep_index]
+            self._view_tabs = [kept]
+            self._active_tab_index = 0
+            if ws is not None:
+                ws.tab_strip.set_tabs([kept.title], 0)
+            if not was_active:
+                self._activate_tab_index_ui(0, linked_viewport=linked_vp)
+        finally:
+            self._tab_switch_guard = False
 
     def move_view_tab(self, from_idx: int, to_idx: int) -> None:
         if not (0 <= from_idx < len(self._view_tabs) and 0 <= to_idx < len(self._view_tabs)):
@@ -5505,7 +5638,7 @@ class MainWindow(QMainWindow):
             )
             self._active_tab_index = int(index)
             if ws is not None:
-                ws.tab_strip.set_tabs([t.title for t in self._view_tabs], self._active_tab_index)
+                ws.tab_strip.set_current_index(self._active_tab_index)
             self._activate_tab_index_ui(self._active_tab_index, linked_viewport=linked_vp)
         finally:
             self._tab_switch_guard = False
@@ -5525,7 +5658,8 @@ class MainWindow(QMainWindow):
             if ws.has_data() and not tab.selected_keys:
                 self._refresh_empty_tab_quick_picker()
             self._preview_view_settings = ws.plot_settings()
-        self._sync_plot_state_to_tree()
+        if ws is None or not ws.has_data():
+            self._sync_plot_state_to_tree()
         self._sync_selected_panel()
         self._refresh_frequent_suggestions()
 
@@ -6621,11 +6755,13 @@ class MainWindow(QMainWindow):
                     if isinstance(msg, dict):
                         container.appendRow(self._build_message_item(channel, msg, snapshot))
                 self.signal_model.appendRow(ch_item)
+            self._tree_plot_styled_keys.clear()
             for row in range(self.signal_model.rowCount()):
                 ch_item = self.signal_model.item(row)
                 for msg_item in self._iter_messages(ch_item):
                     self._recalc_parent(msg_item)
                 self._recalc_parent(ch_item)
+            self._rebuild_sig_item_index()
         finally:
             self._checks_guard = previous
             self.signal_view.setUpdatesEnabled(True)
@@ -6737,25 +6873,55 @@ class MainWindow(QMainWindow):
         prev = self._checks_guard
         self._checks_guard = True
         try:
-            for row in range(self.signal_model.rowCount()):
-                ch_item = self.signal_model.item(row)
-                if ch_item is None:
-                    continue
-                for msg_item in self._iter_messages(ch_item):
-                    for idx in range(msg_item.rowCount()):
-                        sig_item = msg_item.child(idx)
-                        if sig_item is None or sig_item.data(NODE_ROLE) != NODE_SIGNAL:
-                            continue
-                        key = self._signal_item_key(sig_item)
-                        if has_data and key and key in color_map:
-                            sig_item.setData(color_map[key], PLOT_COLOR_ROLE)
-                            sig_item.setData(key in visible_keys, PLOT_VIS_ROLE)
-                        elif has_data and sig_item.checkState() == Qt.CheckState.Checked:
-                            sig_item.setData(None, PLOT_COLOR_ROLE)
-                            sig_item.setData(False, PLOT_VIS_ROLE)
-                        else:
-                            sig_item.setData(None, PLOT_COLOR_ROLE)
-                            sig_item.setData(None, PLOT_VIS_ROLE)
+            items_map = self._sig_item_by_key
+            if items_map:
+                new_styled: set[str] = set()
+                if has_data:
+                    new_styled.update(color_map.keys())
+                    new_styled.update(self._selected_order)
+                dirty_keys = self._tree_plot_styled_keys | new_styled
+                next_styled: set[str] = set()
+                for key in dirty_keys:
+                    sig_item = items_map.get(key)
+                    if sig_item is None:
+                        continue
+                    if has_data and key in color_map:
+                        new_col = color_map[key]
+                        new_vis = key in visible_keys
+                        next_styled.add(key)
+                    elif has_data and sig_item.checkState() == Qt.CheckState.Checked:
+                        new_col = None
+                        new_vis = False
+                        next_styled.add(key)
+                    else:
+                        new_col = None
+                        new_vis = None
+                    if sig_item.data(PLOT_COLOR_ROLE) != new_col:
+                        sig_item.setData(new_col, PLOT_COLOR_ROLE)
+                    if sig_item.data(PLOT_VIS_ROLE) != new_vis:
+                        sig_item.setData(new_vis, PLOT_VIS_ROLE)
+                self._tree_plot_styled_keys = next_styled
+            else:
+                for row in range(self.signal_model.rowCount()):
+                    ch_item = self.signal_model.item(row)
+                    if ch_item is None:
+                        continue
+                    for msg_item in self._iter_messages(ch_item):
+                        for idx in range(msg_item.rowCount()):
+                            sig_item = msg_item.child(idx)
+                            if sig_item is None or sig_item.data(NODE_ROLE) != NODE_SIGNAL:
+                                continue
+                            key = self._signal_item_key(sig_item)
+                            if has_data and key and key in color_map:
+                                new_col, new_vis = color_map[key], (key in visible_keys)
+                            elif has_data and sig_item.checkState() == Qt.CheckState.Checked:
+                                new_col, new_vis = None, False
+                            else:
+                                new_col, new_vis = None, None
+                            if sig_item.data(PLOT_COLOR_ROLE) != new_col:
+                                sig_item.setData(new_col, PLOT_COLOR_ROLE)
+                            if sig_item.data(PLOT_VIS_ROLE) != new_vis:
+                                sig_item.setData(new_vis, PLOT_VIS_ROLE)
         finally:
             self._checks_guard = prev
         self.signal_view.viewport().update()
@@ -6791,7 +6957,9 @@ class MainWindow(QMainWindow):
         }
 
     def _catalog_signal_keys(self) -> list[str]:
-        """收集当前信号树中全部可用信号 key（供高频建议与计算信号自动补全）。"""
+        """收集当前信号树中全部可用信号 key（优先走 O(1) 哈希索引）。"""
+        if self._sig_item_by_key:
+            return list(self._sig_item_by_key.keys())
         keys: list[str] = []
         for row in range(self.signal_model.rowCount()):
             ch_item = self.signal_model.item(row)
@@ -6815,6 +6983,17 @@ class MainWindow(QMainWindow):
             bar.set_feature_enabled(False)
             return
         bar.set_feature_enabled(True)
+        if self._sig_item_by_key:
+            excluded = set(self._selected_order)
+            items = self._signal_history.suggest(
+                [],
+                exclude_keys=excluded,
+                limit=8,
+                catalog_set=self._sig_item_by_key,
+                by_sig_name=self._catalog_by_sig_name,
+            )
+            bar.set_suggestions(items)
+            return
         catalog = self._catalog_signal_keys()
         if not catalog:
             bar.set_suggestions([])
@@ -6867,9 +7046,12 @@ class MainWindow(QMainWindow):
             self._notify("已恢复参考线", level="success", toast=True)
 
     def _find_signal_item(self, key: str) -> QStandardItem | None:
-        """按 ``ch{ch}/{msg}/{sig}`` 精确查找树中的信号节点。"""
+        """按 ``ch{ch}/{msg}/{sig}`` 精确查找树中的信号节点（优先走 O(1) 哈希索引）。"""
         if not key:
             return None
+        hit = self._sig_item_by_key.get(key)
+        if hit is not None:
+            return hit
         for row in range(self.signal_model.rowCount()):
             ch_item = self.signal_model.item(row)
             if ch_item is None:
@@ -6882,38 +7064,55 @@ class MainWindow(QMainWindow):
         return None
 
     def _all_checked_signal_entries(self) -> list[dict]:
-        """收集树中全部已勾选信号并按 ``self._selected_order`` 稳定排序。"""
+        """收集树中全部已勾选信号并按 ``self._selected_order`` 稳定排序（优先 O(|checked|) 索引）。"""
         by_key: dict[str, dict] = {}
         tree_order: list[str] = []
-        for row in range(self.signal_model.rowCount()):
-            ch_item = self.signal_model.item(row)
-            if ch_item is None:
-                continue
-            ch = int(ch_item.data(CH_ROLE) or 0)
-            for msg_item in self._iter_messages(ch_item):
-                msg_name = str(msg_item.data(MSG_ROLE) or "")
-                for idx in range(msg_item.rowCount()):
-                    sig_item = msg_item.child(idx)
-                    if sig_item is None or sig_item.data(NODE_ROLE) != NODE_SIGNAL:
-                        continue
-                    if sig_item.checkState() != Qt.CheckState.Checked:
-                        continue
-                    key = self._signal_item_key(sig_item)
-                    if not key or key in by_key:
-                        continue
-                    sig_name = str(sig_item.data(SIG_ROLE) or "")
-                    text = sig_item.text()
-                    unit = ""
-                    if "[" in text and text.endswith("]"):
-                        unit = text[text.rfind("[") + 1:-1].strip()
-                    by_key[key] = {
-                        "key": key,
-                        "channel": ch,
-                        "message": msg_name,
-                        "signal": sig_name,
-                        "unit": unit,
-                    }
-                    tree_order.append(key)
+        if self._sig_item_by_key and self._checked_keys_cache is not None:
+            order_map = self._sig_order_index
+            meta_map = self._sig_meta_by_key
+            for key in sorted(self._checked_keys_cache, key=lambda k: order_map.get(k, 10**9)):
+                meta = meta_map.get(key)
+                if meta is None or key in by_key:
+                    continue
+                ch, msg_name, sig_name, unit = meta
+                by_key[key] = {
+                    "key": key,
+                    "channel": ch,
+                    "message": msg_name,
+                    "signal": sig_name,
+                    "unit": unit,
+                }
+                tree_order.append(key)
+        else:
+            for row in range(self.signal_model.rowCount()):
+                ch_item = self.signal_model.item(row)
+                if ch_item is None:
+                    continue
+                ch = int(ch_item.data(CH_ROLE) or 0)
+                for msg_item in self._iter_messages(ch_item):
+                    msg_name = str(msg_item.data(MSG_ROLE) or "")
+                    for idx in range(msg_item.rowCount()):
+                        sig_item = msg_item.child(idx)
+                        if sig_item is None or sig_item.data(NODE_ROLE) != NODE_SIGNAL:
+                            continue
+                        if sig_item.checkState() != Qt.CheckState.Checked:
+                            continue
+                        key = self._signal_item_key(sig_item)
+                        if not key or key in by_key:
+                            continue
+                        sig_name = str(sig_item.data(SIG_ROLE) or "")
+                        text = sig_item.text()
+                        unit = ""
+                        if "[" in text and text.endswith("]"):
+                            unit = text[text.rfind("[") + 1:-1].strip()
+                        by_key[key] = {
+                            "key": key,
+                            "channel": ch,
+                            "message": msg_name,
+                            "signal": sig_name,
+                            "unit": unit,
+                        }
+                        tree_order.append(key)
 
         # 合入当前工作区注册的计算信号（ƒ），使其在「已选信号」栏与普通信号统一排序、显隐、配色
         ws = getattr(self, "preview_workspace", None)
@@ -7420,6 +7619,13 @@ class MainWindow(QMainWindow):
 
     def _on_item_changed(self, item: QStandardItem) -> None:
         """勾选联动：向下广播，向上重算父节点三态，并同步已选信号栏与已加载画布显隐。"""
+        if self._checked_keys_cache is not None and item is not None and item.data(NODE_ROLE) == NODE_SIGNAL:
+            skey = self._signal_item_key(item)
+            if skey and skey in self._sig_checkable_keys:
+                if item.checkState() == Qt.CheckState.Checked:
+                    self._checked_keys_cache.add(skey)
+                else:
+                    self._checked_keys_cache.discard(skey)
         if self._checks_guard:
             return
         state = item.checkState()
@@ -7505,7 +7711,19 @@ class MainWindow(QMainWindow):
         return result
 
     def _visible_signal_states(self) -> tuple[int, int]:
-        """返回当前可见信号叶子的 ``(已勾选数, 总数)``（用于「全选（3/96）」文案）。"""
+        """返回当前可见信号叶子的 ``(已勾选数, 总数)``（无过滤时直接 O(1) 读取缓存）。"""
+        if self._sig_item_by_key and not self.signal_proxy.has_active_filter():
+            if self._checked_keys_cache is not None:
+                return len(self._checked_keys_cache), len(self._sig_checkable_keys)
+            total = 0
+            checked = 0
+            for item in self._sig_item_by_key.values():
+                if not self._is_checkable(item):
+                    continue
+                total += 1
+                if item.checkState() == Qt.CheckState.Checked:
+                    checked += 1
+            return checked, total
         signals = self._visible_signal_items()
         checked = sum(1 for item in signals
                       if item.checkState() == Qt.CheckState.Checked)
@@ -7534,7 +7752,7 @@ class MainWindow(QMainWindow):
             chip = getattr(self, chip_name, None)
             if chip is not None:
                 chip.setText(chip_text)
-        self._sync_export_estimate()
+        self._sync_export_estimate(checked=checked)
 
     def _set_visible_checked(self, checked: bool) -> None:
         """只修改当前可见叶子信号的勾选态，然后向上重算父节点三态（绝不误伤隐藏信号）。"""
@@ -7709,8 +7927,20 @@ class MainWindow(QMainWindow):
 
     # --------------------------------------------------- 转换参数/启动 -----
     def build_selection(self) -> dict[str, dict[str, list[str]]]:
-        """按当前勾选生成 ``selected``（INTERFACE §1.1；空 dict = 全选）。"""
-        selection: dict[str, dict[str, list[str]]] = {}
+        """按当前勾选生成 ``selected``（INTERFACE §1.1；空 dict = 全选；优先 O(|checked|) 索引）。"""
+        if self._sig_item_by_key and self._checked_keys_cache is not None:
+            selection: dict[str, dict[str, list[str]]] = {}
+            order_map = self._sig_order_index
+            meta_map = self._sig_meta_by_key
+            for key in sorted(self._checked_keys_cache, key=lambda k: order_map.get(k, 10**9)):
+                meta = meta_map.get(key)
+                if meta is None:
+                    continue
+                ch, msg_name, sig_name, _unit = meta
+                ch_key = str(ch) if ch else ""
+                selection.setdefault(ch_key, {}).setdefault(msg_name, []).append(sig_name)
+            return selection
+        selection = {}
         for row in range(self.signal_model.rowCount()):
             ch_item = self.signal_model.item(row)
             if ch_item.checkState() == Qt.CheckState.Unchecked:

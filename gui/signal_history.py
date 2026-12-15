@@ -189,6 +189,8 @@ class SignalHistoryStore:
         exclude_keys: set[str] | None = None,
         limit: int = 8,
         now: float | None = None,
+        catalog_set: set[str] | dict[str, object] | None = None,
+        by_sig_name: dict[str, list[str]] | None = None,
     ) -> list[dict]:
         """根据当前 DBC 可用信号列表返回排序后的建议项。
 
@@ -197,21 +199,27 @@ class SignalHistoryStore:
         1. 精确匹配 ``ch{ch}/{msg}/{sig}``；
         2. 兜底匹配信号名 ``sig``（适配 DBC 升级换报文/换通道）。
         """
-        if not catalog_keys or not self._entries:
+        if not self._entries:
+            return []
+        if catalog_set is None and not catalog_keys:
             return []
         ts = time.time() if now is None else float(now)
         excluded = set(exclude_keys or set())
 
-        catalog_set: set[str] = set()
-        by_sig_name: dict[str, list[str]] = {}
-        for ck in catalog_keys:
-            k = str(ck or "").strip()
-            if not k:
-                continue
-            catalog_set.add(k)
-            _ch, _msg, sig = _parse_key(k)
-            if sig:
-                by_sig_name.setdefault(sig, []).append(k)
+        if catalog_set is None or by_sig_name is None:
+            cat_set: set[str] = set()
+            sig_map: dict[str, list[str]] = {}
+            for ck in catalog_keys:
+                k = str(ck or "").strip()
+                if not k:
+                    continue
+                cat_set.add(k)
+                _ch, _msg, sig = _parse_key(k)
+                if sig:
+                    sig_map.setdefault(sig, []).append(k)
+        else:
+            cat_set = catalog_set  # type: ignore[assignment]
+            sig_map = by_sig_name
 
         # 每个目标 catalog_key 取最高得分
         best: dict[str, dict] = {}
@@ -225,12 +233,12 @@ class SignalHistoryStore:
             count = int(rec.get("count", 0) or 0)
             target_key = None
             exact = False
-            if hist_key in catalog_set:
+            if hist_key in cat_set:
                 target_key = hist_key
                 exact = True
-            elif sig_name and sig_name in by_sig_name:
+            elif sig_name and sig_name in sig_map:
                 # 优先挑未被勾选的那个同名信号
-                candidates = by_sig_name[sig_name]
+                candidates = sig_map[sig_name]
                 target_key = next((c for c in candidates if c not in excluded), candidates[0])
                 exact = False
             if not target_key or target_key in excluded or target_key in self._dismissed:

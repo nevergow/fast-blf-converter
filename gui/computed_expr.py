@@ -459,7 +459,35 @@ def build_rust_spec_json(
 
 # --------------------------------------------------------------- 公式编辑器 --
 class ComputedSignalDialog(QDialog):
-    """计算信号创建/编辑对话框（预设模板 / 信号速插 / 实时语法检查 / 实时预览统计）。"""
+    """计算信号创建/编辑对话框（预设模板 / 可点击运算符与函数栏 / 信号速插 / 语法示例 / 实时校验与试算）。"""
+
+    _OP_BUTTONS: tuple[tuple[str, str, int, str], ...] = (
+        ("A", "A", 0, "插入快捷变量 A"),
+        ("B", "B", 0, "插入快捷变量 B"),
+        ("+", " + ", 0, "加法"),
+        ("-", " - ", 0, "减法"),
+        ("×", " * ", 0, "乘法"),
+        ("÷", " / ", 0, "除法"),
+        ("( )", "()", -1, "插入括号并将光标移至括号内"),
+        ("^", " ** ", 0, "幂运算（例如 A ** 2）"),
+        (">", " > ", 0, "大于（配合 where 条件使用）"),
+        ("<", " < ", 0, "小于（配合 where 条件使用）"),
+        ("==", " == ", 0, "等于（配合 where 条件使用）"),
+    )
+
+    _FN_BUTTONS: tuple[tuple[str, str, int, str], ...] = (
+        ("abs()", "abs()", -1, "绝对值：abs(x)"),
+        ("min()", "min(, )", -3, "最小值：min(a, b)"),
+        ("max()", "max(, )", -3, "最大值：max(a, b)"),
+        ("clip()", "clip(, 0, 100)", -9, "限幅：clip(x, 下限, 上限)"),
+        ("where()", "where( > 0, , 0)", -10, "条件分段：where(条件, 真值, 假值)，如 where(A > 50, A, 0)"),
+        ("diff()", "diff()", -1, "一阶时间微分 d/dt：diff(x)"),
+        ("integral()", "integral()", -1, "梯形数值积分 ∫dt：integral(x)"),
+        ("lowpass()", "lowpass(, 0.2)", -6, "一阶低通滤波：lowpass(x, 时间常数秒)"),
+        ("movavg()", "movavg(, 10)", -5, "滑动平均：movavg(x, 窗口点数)"),
+        ("delay()", "delay(, 0.1)", -6, "信号延迟：delay(x, 延迟秒数)"),
+        ("sqrt()", "sqrt()", -1, "平方根：sqrt(x)"),
+    )
 
     def __init__(
         self,
@@ -471,30 +499,70 @@ class ComputedSignalDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("编辑计算信号" if existing is not None else "新建计算信号 (ƒ)")
-        self.setMinimumSize(580, 520)
+        self.setMinimumSize(640, 620)
+        self.resize(680, 650)
         self._signals = list(available_signals or [])
         self._catalog_keys = [str(s["key"]) for s in self._signals if s.get("key")]
+        self._sig_name_counts: dict[str, int] = {}
+        for s in self._signals:
+            nm = str(s.get("signal") or "").strip()
+            if nm:
+                self._sig_name_counts[nm] = self._sig_name_counts.get(nm, 0) + 1
+        self._key_to_name: dict[str, str] = {
+            str(s.get("key") or ""): str(s.get("signal") or s.get("key") or "")
+            for s in self._signals
+            if s.get("key")
+        }
         self._preview_fn = preview_fn
         self._editing_key = existing.key if existing is not None else new_computed_key()
         self._compiled_ok = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(16, 14, 16, 14)
-        outer.setSpacing(10)
+        outer.setSpacing(9)
 
-        # ---- 1. 预设模板 ----
-        preset_row = QHBoxLayout()
-        preset_row.setSpacing(6)
-        preset_row.addWidget(QLabel("常用模板：", self), 0)
-        self.combo_preset = QComboBox(self)
-        self.combo_preset.addItem("自定义公式…", "")
-        for p in COMPUTED_PRESETS:
-            self.combo_preset.addItem(f"{p.label} — {p.description}", p.id)
-        self.combo_preset.currentIndexChanged.connect(self._on_preset_selected)
-        preset_row.addWidget(self.combo_preset, 1)
-        outer.addLayout(preset_row)
+        # ---- 0. 一句话快速上手引导 ----
+        guide_row = QHBoxLayout()
+        guide_row.setSpacing(8)
+        guide_lbl = QLabel(
+            "写法说明：1~2 个信号直接绑定下方 A / B 后写公式（如 A - B）；"
+            "多信号可在底部点「+ 插入」拼入 [信号名]，也可点击运算符/函数按钮快速组合。",
+            self,
+        )
+        guide_lbl.setWordWrap(True)
+        guide_lbl.setObjectName("hintLabel")
+        guide_row.addWidget(guide_lbl, 1)
 
-        # ---- 2. 名称与单位 ----
+        self.btn_toggle_examples = QToolButton(self)
+        self.btn_toggle_examples.setObjectName("axisRefActionBtn")
+        self.btn_toggle_examples.setText("公式示例 ▾")
+        self.btn_toggle_examples.setCheckable(True)
+        self.btn_toggle_examples.setFixedHeight(24)
+        self.btn_toggle_examples.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_toggle_examples.toggled.connect(self._on_toggle_examples)
+        guide_row.addWidget(self.btn_toggle_examples, 0, Qt.AlignmentFlag.AlignTop)
+        outer.addLayout(guide_row)
+
+        # 可折叠的公式示例卡片
+        self._examples_box = QFrame(self)
+        self._examples_box.setObjectName("quickPickerCard")
+        ex_lay = QVBoxLayout(self._examples_box)
+        ex_lay.setContentsMargins(10, 8, 10, 8)
+        ex_lay.setSpacing(4)
+        ex_text = QLabel(
+            "• 两信号差值 / 电功率：<code>A - B</code> 或 <code>A * B / 1000</code><br>"
+            "• 多信号均值（在下方点选信号插入）：<code>([Temp1] + [Temp2] + [Temp3]) / 3</code><br>"
+            "• 条件过滤：<code>where(A &gt; 50, A - B, 0)</code>（满足 A&gt;50 时输出 A-B，否则 0）<br>"
+            "• 滤波后再求变化率：<code>diff(lowpass(A, 0.3))</code> · 限幅：<code>clip(A, -100, 100)</code>",
+            self._examples_box,
+        )
+        ex_text.setWordWrap(True)
+        ex_text.setTextFormat(Qt.TextFormat.RichText)
+        ex_lay.addWidget(ex_text)
+        self._examples_box.setVisible(False)
+        outer.addWidget(self._examples_box)
+
+        # ---- 1. 名称 / 单位 / 预设模板 ----
         form = QFormLayout()
         form.setSpacing(8)
         nu_row = QHBoxLayout()
@@ -511,7 +579,14 @@ class ComputedSignalDialog(QDialog):
         nu_row.addWidget(self.edit_unit, 1)
         form.addRow("信号名称：", nu_row)
 
-        # ---- 3. 快捷变量 A / B 绑定 ----
+        self.combo_preset = QComboBox(self)
+        self.combo_preset.addItem("手动自定义公式（自由输入或点击下方按钮拼装）", "")
+        for p in COMPUTED_PRESETS:
+            self.combo_preset.addItem(f"套用模板：{p.label} — {p.description}", p.id)
+        self.combo_preset.currentIndexChanged.connect(self._on_preset_selected)
+        form.addRow("快速模板：", self.combo_preset)
+
+        # ---- 2. 快捷变量 A / B 绑定 ----
         ab_row = QHBoxLayout()
         ab_row.setSpacing(6)
         ab_row.addWidget(QLabel("A =", self), 0)
@@ -527,12 +602,66 @@ class ComputedSignalDialog(QDialog):
         self.combo_var_b.currentIndexChanged.connect(self._validate_live)
         form.addRow("快捷变量：", ab_row)
 
-        # ---- 4. 公式输入框 ----
+        # ---- 3. 公式输入框 + 清空 ----
+        expr_row = QHBoxLayout()
+        expr_row.setSpacing(6)
         self.edit_expr = QLineEdit(self)
-        self.edit_expr.setPlaceholderText("例如：A - B  或  lowpass([Temp_High] - [Temp_Low], 0.2)")
+        self.edit_expr.setStyleSheet("font-family: monospace; font-size: 13px;")
+        self.edit_expr.setPlaceholderText("输入自定义公式，如：A - B  或  ([Temp1] + [Temp2]) / 2  或  where(A > 0, A, 0)")
         self.edit_expr.setText(existing.expr if existing is not None else "A - B")
         self.edit_expr.textChanged.connect(self._validate_live)
-        form.addRow("计算公式：", self.edit_expr)
+        expr_row.addWidget(self.edit_expr, 1)
+        self.btn_clear_expr = QToolButton(self)
+        self.btn_clear_expr.setObjectName("axisRefActionBtn")
+        self.btn_clear_expr.setText("清空")
+        self.btn_clear_expr.setFixedHeight(26)
+        self.btn_clear_expr.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_clear_expr.setToolTip("清空当前公式，从头自定义")
+        self.btn_clear_expr.clicked.connect(self._on_clear_expr)
+        expr_row.addWidget(self.btn_clear_expr, 0)
+        form.addRow("计算公式：", expr_row)
+
+        # ---- 4. 可点击运算符 & 常用函数快捷插入条 ----
+        op_wrap = QWidget(self)
+        op_v = QVBoxLayout(op_wrap)
+        op_v.setContentsMargins(0, 0, 0, 0)
+        op_v.setSpacing(4)
+
+        op_row = QHBoxLayout()
+        op_row.setContentsMargins(0, 0, 0, 0)
+        op_row.setSpacing(4)
+        for lbl, snippet, offset, tip in self._OP_BUTTONS:
+            b = QToolButton(op_wrap)
+            b.setObjectName("axisRefActionBtn")
+            b.setText(lbl)
+            b.setFixedHeight(23)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _c=False, s=snippet, o=offset: self._insert_snippet(s, o))
+            op_row.addWidget(b, 0)
+        op_row.addStretch(1)
+        op_v.addLayout(op_row)
+
+        fn_row1 = QHBoxLayout()
+        fn_row1.setContentsMargins(0, 0, 0, 0)
+        fn_row1.setSpacing(4)
+        fn_row2 = QHBoxLayout()
+        fn_row2.setContentsMargins(0, 0, 0, 0)
+        fn_row2.setSpacing(4)
+        for idx, (lbl, snippet, offset, tip) in enumerate(self._FN_BUTTONS):
+            b = QToolButton(op_wrap)
+            b.setObjectName("axisRefActionBtn")
+            b.setText(lbl)
+            b.setFixedHeight(23)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _c=False, s=snippet, o=offset: self._insert_snippet(s, o))
+            (fn_row1 if idx < 6 else fn_row2).addWidget(b, 0)
+        fn_row1.addStretch(1)
+        fn_row2.addStretch(1)
+        op_v.addLayout(fn_row1)
+        op_v.addLayout(fn_row2)
+        form.addRow("点击插入：", op_wrap)
 
         # ---- 5. 时间对齐策略 ----
         align_row = QHBoxLayout()
@@ -571,33 +700,33 @@ class ComputedSignalDialog(QDialog):
                         self.combo_trigger.setCurrentIndex(i)
                         break
 
-        # ---- 6. 快捷信号检索与插入 ----
+        # ---- 6. 任意多信号检索与一键插入 ----
         ins_hdr = QHBoxLayout()
         ins_hdr.setSpacing(6)
-        ins_hdr.addWidget(QLabel("双击插入信号：", self), 0)
+        ins_hdr.addWidget(QLabel("插入任意信号：", self), 0)
         self.edit_sig_filter = QLineEdit(self)
-        self.edit_sig_filter.setPlaceholderText("搜索可用信号…")
+        self.edit_sig_filter.setPlaceholderText("搜索信号名 / 报文名（多于 2 个信号时在此选中后插入）…")
         self.edit_sig_filter.setClearButtonEnabled(True)
         self.edit_sig_filter.textChanged.connect(self._filter_signal_list)
         ins_hdr.addWidget(self.edit_sig_filter, 1)
+
+        self.btn_insert_sig = QToolButton(self)
+        self.btn_insert_sig.setObjectName("inlineActionBtn")
+        self.btn_insert_sig.setText("+ 插入到公式")
+        self.btn_insert_sig.setFixedHeight(26)
+        self.btn_insert_sig.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_insert_sig.setToolTip("把下方选中的信号插入当前公式光标位置（或直接双击信号行）")
+        self.btn_insert_sig.clicked.connect(self._on_insert_selected_signal)
+        ins_hdr.addWidget(self.btn_insert_sig, 0)
         outer.addLayout(ins_hdr)
 
         self.list_signals = QListWidget(self)
-        self.list_signals.setMaximumHeight(125)
+        self.list_signals.setMaximumHeight(120)
         self.list_signals.itemDoubleClicked.connect(self._on_insert_signal_item)
         outer.addWidget(self.list_signals)
         self._filter_signal_list("")
 
-        # ---- 7. 支持函数速查 + 实时语法校验与统计预览 ----
-        fn_hint = QLabel(
-            "可用函数：+ - * / ** % · abs · min · max · clip(x,lo,hi) · where(cond,a,b) · "
-            "sqrt · exp · log · sin/cos/atan2 · diff(x) · integral(x) · lowpass(x,tau) · movavg(x,n) · delay(x,s)",
-            self,
-        )
-        fn_hint.setWordWrap(True)
-        fn_hint.setObjectName("hintLabel")
-        outer.addWidget(fn_hint)
-
+        # ---- 7. 实时语法校验与统计预览 ----
         status_row = QHBoxLayout()
         status_row.setSpacing(8)
         self.lbl_status = QLabel("", self)
@@ -626,6 +755,29 @@ class ComputedSignalDialog(QDialog):
         outer.addLayout(btn_row)
 
         self._on_align_changed()
+
+    def _on_toggle_examples(self, checked: bool) -> None:
+        self._examples_box.setVisible(bool(checked))
+        self.btn_toggle_examples.setText("收起示例 ▴" if checked else "公式示例 ▾")
+
+    def _on_clear_expr(self) -> None:
+        self.edit_expr.clear()
+        self.edit_expr.setFocus()
+
+    def _insert_snippet(self, text: str, cursor_offset: int = 0) -> None:
+        """在公式输入框光标处插入运算符或函数模板，并智能把光标停在括号内。"""
+        self.edit_expr.insert(text)
+        if cursor_offset < 0:
+            pos = max(0, self.edit_expr.cursorPosition() + cursor_offset)
+            self.edit_expr.setCursorPosition(pos)
+        self.edit_expr.setFocus()
+
+    def _token_for_signal_key(self, key: str) -> str:
+        """若信号名在当前 DBC 中唯一，插入更易读的 `[信号名]`；重名时自动用完整 `[chX/报文/信号]`。"""
+        nm = self._key_to_name.get(key, "")
+        if nm and self._sig_name_counts.get(nm, 0) == 1 and "]" not in nm and "[" not in nm:
+            return f"[{nm}]"
+        return f"[{key}]"
 
     @staticmethod
     def _sig_label(s: dict) -> str:
@@ -671,16 +823,24 @@ class ComputedSignalDialog(QDialog):
             key = str(s.get("key") or "")
             if needle and needle not in lbl.lower() and needle not in key.lower():
                 continue
+            tok = self._token_for_signal_key(key)
             item = QListWidgetItem(lbl)
             item.setData(Qt.ItemDataRole.UserRole, key)
-            item.setToolTip(f"双击插入 `[{key}]`")
+            item.setToolTip(f"双击或点击「+ 插入到公式」插入 `{tok}`")
             self.list_signals.addItem(item)
+        if self.list_signals.count() > 0:
+            self.list_signals.setCurrentRow(0)
+
+    def _on_insert_selected_signal(self) -> None:
+        item = self.list_signals.currentItem()
+        if item is not None:
+            self._on_insert_signal_item(item)
 
     def _on_insert_signal_item(self, item: QListWidgetItem) -> None:
         key = str(item.data(Qt.ItemDataRole.UserRole) or "")
         if not key:
             return
-        self.edit_expr.insert(f"[{key}]")
+        self.edit_expr.insert(self._token_for_signal_key(key))
         self.edit_expr.setFocus()
 
     def _on_preset_selected(self, index: int) -> None:
@@ -748,8 +908,13 @@ class ComputedSignalDialog(QDialog):
             self.lbl_status.setStyleSheet("color: #C97A16;")
             self.lbl_status.setText(f"⚠ 语法有效，但以下输入信号不在当前列表：{', '.join(missing)}")
         else:
+            ref_names = [self._key_to_name.get(k, k) for k in refs]
+            ref_summary = "、".join(ref_names[:4]) + ("…" if len(ref_names) > 4 else "")
             self.lbl_status.setStyleSheet("color: #2F855A;")
-            self.lbl_status.setText(f"✓ 语法正确（引用 {len(refs)} 个信号）")
+            self.lbl_status.setText(
+                f"✓ 公式有效（引用 {len(refs)} 个信号：{ref_summary}）"
+                if ref_names else "✓ 常量公式有效"
+            )
 
     def _on_preview_clicked(self) -> None:
         if self._preview_fn is None or not self._compiled_ok:
