@@ -212,11 +212,11 @@ class ModeSwitch(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        radius = rect.height() * 0.5
+        radius = 8.0
         is_dark = pal.mode == theme_tokens.DARK_MODE
 
         # 轨道底色与描边
-        track_fill = QColor(pal.canvas if is_dark else pal.hover)
+        track_fill = QColor("#131312" if is_dark else "#E7E4DC")
         track_border = QColor(pal.accent if self.hasFocus() else pal.border)
         painter.setPen(QPen(track_border, 1.2 if self.hasFocus() else 1.0))
         painter.setBrush(track_fill)
@@ -229,16 +229,16 @@ class ModeSwitch(QWidget):
         thumb_h = max(0.0, rect.height() - pad * 2.0)
         thumb_x = rect.left() + pad + self._thumb_pos * seg_w
         thumb_rect = QRectF(thumb_x, rect.top() + pad, seg_w, thumb_h)
-        thumb_r = thumb_h * 0.5
+        thumb_r = 6.0
 
         # 滑块微阴影
-        shadow_color = QColor(0, 0, 0, 72) if is_dark else QColor(15, 23, 42, 24)
+        shadow_color = QColor(0, 0, 0, 64) if is_dark else QColor(28, 27, 25, 18)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(shadow_color)
         painter.drawRoundedRect(thumb_rect.translated(0.0, 0.8), thumb_r, thumb_r)
 
         # 滑块主体
-        thumb_fill = QColor(pal.control if is_dark else pal.surface)
+        thumb_fill = QColor("#2A2926" if is_dark else pal.surface)
         thumb_border = QColor(pal.border_hover if is_dark else pal.border)
         painter.setPen(QPen(thumb_border, 0.9))
         painter.setBrush(thumb_fill)
@@ -505,15 +505,19 @@ class ProgressButton(QPushButton):
             self._paint_icon_and_text(painter, r.translated(0.0, y_nudge), "check", fg)
 
         else:  # "idle"
+            is_dark = pal.mode == theme_tokens.DARK_MODE
             if not enabled:
                 bg = QColor(pal.hover)
                 fg = pal.icon_disabled
                 border = QColor(pal.border)
             else:
-                bg = QColor(
-                    pal.accent_pressed if pressed else (pal.accent_hover if hovered else pal.accent)
-                )
-                fg = pal.icon_on_primary
+                if is_dark:
+                    base_hex = "#D6D3CB" if pressed else ("#F5F3EE" if hovered else "#ECEAE4")
+                    fg = "#181816"
+                else:
+                    base_hex = "#11100F" if pressed else ("#32302C" if hovered else "#1C1B19")
+                    fg = "#FCFBF9"
+                bg = QColor(base_hex)
                 border = bg
             painter.setPen(QPen(border, 1.0))
             painter.setBrush(bg)

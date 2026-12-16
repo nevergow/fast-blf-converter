@@ -116,8 +116,8 @@ def test_item1_version_and_diagnostics(qapp, tmp_path, monkeypatch):
     import re
     cargo_txt = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
     m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_txt)
-    expected = m.group(1) if m else "0.11.2"
-    assert expected == "0.11.2"
+    expected = m.group(1) if m else "1.0.0"
+    assert expected == "1.0.0"
     assert core.version() == expected
     assert gui_main.app_version() == expected
     win = _make_window(tmp_path, monkeypatch)

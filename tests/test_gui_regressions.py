@@ -448,6 +448,7 @@ def test_v3_preview_workspace_cursor_rebuild_and_style_theme(qapp) -> None:
                  "t": ts, "min": [4.0, 5.0, 6.0], "max": [4.0, 5.0, 6.0], "mean": [4.0, 5.0, 6.0]},
             ],
         })
+        ws.set_legend_visible(True)
         ws.drawer.open_page("cursor", animate=False)
         ws.canvas.set_ab_mode(True)
         ws.canvas._cursor_a = 0.0
@@ -609,6 +610,10 @@ def test_bug2_and_bug6_preview_splitters_and_blf_panel_prominent(
         assert win.preview_sidebar_splitter.count() == 2
         assert win.blf_panel.isVisible() is True
         assert win.dbc_side_panel.isVisible() is True
+        # v1.0 默认隐藏右侧图例栏以提供全宽画布；显式展开时右栏仍正常挂载
+        assert win.preview_workspace.is_legend_visible() is False
+        win.preview_workspace.set_legend_visible(True)
+        qapp.processEvents()
         assert win.selected_panel.isVisible() is True
         assert win.selected_panel.parentWidget() is win.preview_workspace._right_splitter
         assert win.btn_blf_accordion_add.isVisible() is True
@@ -844,10 +849,10 @@ def test_ux_collapsible_sidebar_sections_and_ergonomics(
         win.show()
         qapp.processEvents()
 
-        # 默认左侧两栏与右侧图例均展开
+        # 默认左侧两栏展开；v1.0 默认收起右侧常驻栏，支持一键展开与收起
         assert win.is_sidebar_section_collapsed("blf") is False
         assert win.is_sidebar_section_collapsed("dbc") is False
-        assert win.preview_workspace.is_legend_visible() is True
+        assert win.preview_workspace.is_legend_visible() is False
 
         # 折叠 BLF：高度缩至 34px 标题栏，释放全部空间给 DBC 栏
         win.set_sidebar_section_collapsed("blf", True)
@@ -1240,6 +1245,7 @@ def test_v4_pure_drag_single_and_ab_cursors_no_click_jump(qapp) -> None:
             {"key": "ch1/M/Sig1", "signal": "Sig1", "unit": "V", "channel": 1,
              "message": "M", "color": "#4FC3F7", "visible": True, "pending": False},
         ], session_active=True)
+        ws.set_legend_visible(True)
         ws.canvas.set_view_window(0.0, 10.0, coarse=False, push_undo=False)
         ws.show()
         qapp.processEvents()
@@ -1320,6 +1326,7 @@ def test_v4_right_legend_square_swatch_and_ondemand_style(qapp) -> None:
                  "t": [0.0, 5.0], "min": [800.0, 2400.0], "max": [800.0, 2400.0], "mean": [800.0, 2400.0]},
             ],
         })
+        ws.set_legend_visible(True)
         ws.show()
         qapp.processEvents()
         assert ws.drawer.is_open() is False
@@ -1356,6 +1363,7 @@ def test_v091_right_collapse_top_pin_and_double_click_single_cursor(qapp) -> Non
                  "t": [0.0, 5.0, 10.0], "min": [20.0, 45.0, 60.0], "max": [20.0, 45.0, 60.0], "mean": [20.0, 45.0, 60.0]},
             ],
         })
+        ws.set_legend_visible(True)
         ws.show()
         qapp.processEvents()
 

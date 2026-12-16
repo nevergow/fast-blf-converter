@@ -527,14 +527,14 @@ class BlfFileTree(QTreeWidget):
         self._empty_overlay.setObjectName("emptyDropHint")
         self._empty_overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         ov_layout = QVBoxLayout(self._empty_overlay)
-        ov_layout.setContentsMargins(20, 20, 20, 20)
-        ov_layout.setSpacing(8)
+        ov_layout.setContentsMargins(16, 10, 16, 10)
+        ov_layout.setSpacing(4)
         ov_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self._empty_icon_lbl = QLabel(self._empty_overlay)
         self._empty_icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._empty_icon_lbl.setPixmap(
-            ui_icons.pixmap("upload-drop", size=34, color=theme_tokens.current().icon_empty))
+            ui_icons.pixmap("upload-drop", size=24, color=theme_tokens.current().icon_empty))
         ov_layout.addWidget(self._empty_icon_lbl)
 
         title_lbl = QLabel("拖入 .blf / .dat 日志文件至此", self._empty_overlay)
@@ -542,16 +542,15 @@ class BlfFileTree(QTreeWidget):
         title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         ov_layout.addWidget(title_lbl)
 
-        sub_lbl = QLabel("或点击下方「+ 添加文件或文件夹」\n支持 Vector BLF 与 INCA .dat (MDF 3.x) · 多片自动拼接",
-                         self._empty_overlay)
+        sub_lbl = QLabel("或点击右上角「+ 添加文件」", self._empty_overlay)
         sub_lbl.setObjectName("emptyDropSub")
         sub_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        sub_lbl.setWordWrap(True)
+        sub_lbl.setWordWrap(False)
         ov_layout.addWidget(sub_lbl)
 
     def refresh_theme_icon(self) -> None:
         self._empty_icon_lbl.setPixmap(
-            ui_icons.pixmap("upload-drop", size=34, color=theme_tokens.current().icon_empty))
+            ui_icons.pixmap("upload-drop", size=24, color=theme_tokens.current().icon_empty))
 
     def set_empty_hint_visible(self, visible: bool) -> None:
         self._empty_overlay.setVisible(bool(visible))
@@ -1904,8 +1903,8 @@ class ShortcutsDialog(QDialog):
 class MainWindow(QMainWindow):
     """v3 两层双模式主窗口：Global Top Bar + 预览/转换双工作区 + 共享信号树 + 零底栏。"""
 
-    _TOP_BAR_HEIGHT = 44
-    _PREVIEW_SIDEBAR_WIDTH = 304
+    _TOP_BAR_HEIGHT = 46
+    _PREVIEW_SIDEBAR_WIDTH = 316
 
     def __init__(self) -> None:
         super().__init__()
@@ -1993,6 +1992,7 @@ class MainWindow(QMainWindow):
         #: v3 工作区 / 动效 / 双向同步状态。
         self._workspace_mode: str = theme_tokens.load_last_workspace()
         self._preview_sidebar_open: bool = True
+        self._sidebar_pinned: bool = True
         self._preview_sidebar_width: int = self._PREVIEW_SIDEBAR_WIDTH
         self._plot_maximized: bool = False
         self._pre_max_state: tuple[bool, bool, str | None] = (True, True, None)
@@ -2219,50 +2219,84 @@ class MainWindow(QMainWindow):
         self.signal_view.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
 
     def _build_global_top_bar(self, parent: QWidget) -> QFrame:
-        """Tier 1 · 全局顶栏（44px 固定高度，跨模式完全恒定）。"""
+        """v1.0 唯一单行 46px 架构顶栏：数据源胶囊 + 预设 + 多视图标签 + 模式切换 + 输出出口。"""
         bar = QFrame(parent)
         bar.setObjectName("globalTopBar")
         bar.setFixedHeight(self._TOP_BAR_HEIGHT)
         row = QHBoxLayout(bar)
-        row.setContentsMargins(12, 0, 12, 0)
-        row.setSpacing(10)
+        row.setContentsMargins(14, 0, 14, 0)
+        row.setSpacing(8)
 
         self.brand_mark = QLabel("FBC", bar)
         self.brand_mark.setObjectName("brandMark")
         self.brand_mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.brand_mark.setFixedSize(26, 24)
-        self.brand_mark.setToolTip("Fast BLF Converter · 多核 CAN 日志分析与转换工作台")
+        self.brand_mark.setFixedSize(26, 26)
+        self.brand_mark.setToolTip("Fast BLF Converter")
         row.addWidget(self.brand_mark, 0)
 
-        self.mode_switch = ui_kit.ModeSwitch([("preview", "预览"), ("convert", "转换")], bar)
-        self.mode_switch.setObjectName("modeSwitch")
-        self.mode_switch.set_current_key(self._workspace_mode, animate=False, emit=False)
-        row.addWidget(self.mode_switch, 0)
+        self.btn_source_pill = QToolButton(bar)
+        self.btn_source_pill.setObjectName("sourcePillBtn")
+        self.btn_source_pill.setIcon(ui_icons.icon("drawer", size=14))
+        self.btn_source_pill.setIconSize(QSize(14, 14))
+        self.btn_source_pill.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_source_pill.setCheckable(True)
+        self.btn_source_pill.setChecked(self._preview_sidebar_open)
+        self.btn_source_pill.setText("数据源")
+        self.btn_source_pill.setFixedHeight(29)
+        self.btn_source_pill.setMaximumWidth(280)
+        self.btn_source_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_source_pill.setToolTip("展开或收起数据源与信号库（Ctrl+B / Ctrl+K）")
+        row.addWidget(self.btn_source_pill, 0)
 
-        sep = QFrame(bar)
-        sep.setObjectName("topBarDivider")
-        sep.setFixedSize(1, 18)
-        row.addWidget(sep, 0)
+        self.lbl_convert_title = QLabel("批量导出", bar)
+        self.lbl_convert_title.setObjectName("panelTitle")
+        self.lbl_convert_title.setVisible(False)
+        row.addWidget(self.lbl_convert_title, 0)
 
         self.lbl_session = QLabel("未载入文件", bar)
         self.lbl_session.setObjectName("sessionLabel")
-        self.lbl_session.setMaximumWidth(280)
-        row.addWidget(self.lbl_session, 0)
+        self.lbl_session.setVisible(False)
 
         self.btn_presets = QToolButton(bar)
         self.btn_presets.setObjectName("presetPill")
         self.btn_presets.setText("配置 ▾")
-        self.btn_presets.setIcon(ui_icons.icon("preset", size=15))
-        self.btn_presets.setIconSize(QSize(15, 15))
+        self.btn_presets.setIcon(ui_icons.icon("bookmark", size=14))
+        self.btn_presets.setIconSize(QSize(14, 14))
         self.btn_presets.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.btn_presets.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.btn_presets.setMenu(self._preset_menu)
         self.btn_presets.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_presets.setFixedHeight(26)
+        self.btn_presets.setFixedHeight(29)
         self.btn_presets.setToolTip("保存 / 加载 / 导入 / 导出 / 删除配置预设")
         row.addWidget(self.btn_presets, 0)
 
+        self._topbar_tabs_sep = QFrame(bar)
+        self._topbar_tabs_sep.setObjectName("topBarDivider")
+        self._topbar_tabs_sep.setFixedSize(1, 16)
+        row.addWidget(self._topbar_tabs_sep, 0)
+
+        # 多视图标签宿主（预览态直接挂载 ViewTabStrip，消除第二行顶栏）
+        self._topbar_tabs_host = QWidget(bar)
+        self._topbar_tabs_host.setStyleSheet("background: transparent;")
+        self._topbar_tabs_layout = QHBoxLayout(self._topbar_tabs_host)
+        self._topbar_tabs_layout.setContentsMargins(0, 0, 0, 0)
+        self._topbar_tabs_layout.setSpacing(0)
+        row.addWidget(self._topbar_tabs_host, 0)
+
         row.addStretch(1)
+
+        self.mode_switch = ui_kit.ModeSwitch([("preview", "波形"), ("convert", "批量导出")], bar)
+        self.mode_switch.setObjectName("modeSwitch")
+        self.mode_switch.set_current_key(self._workspace_mode, animate=False, emit=False)
+        row.addWidget(self.mode_switch, 0)
+
+        # 波形模式右上主出口宿主（挂载「更新」「中止」「导出 ▾」）
+        self._topbar_preview_actions = QWidget(bar)
+        self._topbar_preview_actions.setStyleSheet("background: transparent;")
+        self._topbar_preview_actions_layout = QHBoxLayout(self._topbar_preview_actions)
+        self._topbar_preview_actions_layout.setContentsMargins(0, 0, 0, 0)
+        self._topbar_preview_actions_layout.setSpacing(6)
+        row.addWidget(self._topbar_preview_actions, 0)
 
         self.btn_update_badge = QToolButton(bar)
         self.btn_update_badge.setObjectName("updateBadgePill")
@@ -2273,30 +2307,29 @@ class MainWindow(QMainWindow):
         self.btn_update_badge.setVisible(False)
         row.addWidget(self.btn_update_badge, 0)
 
+        # 快捷键速查按钮保留兼容引用（已归入设置抽屉与 F1 / Ctrl+/，顶栏保持极简）
         self.btn_shortcuts = QToolButton(bar)
         self.btn_shortcuts.setObjectName("topIconBtn")
         self.btn_shortcuts.setText("?")
-        self.btn_shortcuts.setFixedSize(30, 30)
-        self.btn_shortcuts.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_shortcuts.setToolTip("快捷键与操作速查（F1 / Ctrl+/）")
-        row.addWidget(self.btn_shortcuts, 0)
-
-        self.btn_settings = QToolButton(bar)
-        self.btn_settings.setObjectName("topIconBtn")
-        self.btn_settings.setIcon(ui_icons.icon("gear", size=16))
-        self.btn_settings.setIconSize(QSize(16, 16))
-        self.btn_settings.setFixedSize(30, 30)
-        self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._refresh_settings_tooltip()
-        row.addWidget(self.btn_settings, 0)
+        self.btn_shortcuts.setFixedSize(28, 28)
+        self.btn_shortcuts.setVisible(False)
 
         self.btn_theme = QToolButton(bar)
         self.btn_theme.setObjectName("themeToggle")
-        self.btn_theme.setIconSize(QSize(16, 16))
-        self.btn_theme.setFixedSize(30, 30)
+        self.btn_theme.setIconSize(QSize(15, 15))
+        self.btn_theme.setFixedSize(28, 28)
         self.btn_theme.setCursor(Qt.CursorShape.PointingHandCursor)
         self._sync_theme_button()
         row.addWidget(self.btn_theme, 0)
+
+        self.btn_settings = QToolButton(bar)
+        self.btn_settings.setObjectName("topIconBtn")
+        self.btn_settings.setIcon(ui_icons.icon("gear", size=15))
+        self.btn_settings.setIconSize(QSize(15, 15))
+        self.btn_settings.setFixedSize(28, 28)
+        self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._refresh_settings_tooltip()
+        row.addWidget(self.btn_settings, 0)
 
         self.global_top_bar = bar
         return bar
@@ -2332,8 +2365,31 @@ class MainWindow(QMainWindow):
         self.workspace_stack.addWidget(self.convert_page)
         host_layout.addWidget(self.workspace_stack, 1)
 
+        # v1.0：将多视图标签栏与波形主动作（更新 / 中止 / 导出 ▾）复挂进顶部唯一 46px 单行栏
+        self._mount_preview_controls_into_topbar()
+
         root.addWidget(self.workspace_host, 1)
         self.setCentralWidget(central)
+
+    def _mount_preview_controls_into_topbar(self) -> None:
+        ws = self.preview_workspace
+        ws.tab_strip.setParent(self._topbar_tabs_host)
+        self._topbar_tabs_layout.addWidget(ws.tab_strip, 0)
+        ws.tab_strip.setVisible(True)
+
+        ws.btn_start_preview.setParent(self._topbar_preview_actions)
+        ws.btn_start_preview.setFixedHeight(29)
+        ws.btn_start_preview.setMinimumWidth(84)
+        self._topbar_preview_actions_layout.addWidget(ws.btn_start_preview, 0)
+
+        ws.btn_cancel_preview.setParent(self._topbar_preview_actions)
+        ws.btn_cancel_preview.setFixedSize(28, 28)
+        self._topbar_preview_actions_layout.addWidget(ws.btn_cancel_preview, 0)
+
+        ws.btn_export.setParent(self._topbar_preview_actions)
+        ws.btn_export.setObjectName("topExportBtn")
+        ws.btn_export.setFixedHeight(29)
+        self._topbar_preview_actions_layout.addWidget(ws.btn_export, 0)
 
     def _build_preview_page(self, parent: QWidget) -> QWidget:
         """预览工作区：左右可拖拽分栏；左侧为 BLF 文件 / DBC 信号 / 已选信号 三段可拖拽竖分栏。"""
@@ -2396,9 +2452,10 @@ class MainWindow(QMainWindow):
 
         self.btn_blf_accordion_add = QPushButton("+ 添加", blf_head)
         self.btn_blf_accordion_add.setObjectName("blfPrimaryAddBtn")
-        self.btn_blf_accordion_add.setIcon(ui_icons.icon("folder-plus", size=14))
-        self.btn_blf_accordion_add.setIconSize(QSize(14, 14))
+        self.btn_blf_accordion_add.setIcon(ui_icons.icon("folder-plus", size=13))
+        self.btn_blf_accordion_add.setIconSize(QSize(13, 13))
         self.btn_blf_accordion_add.setFixedHeight(24)
+        self.btn_blf_accordion_add.setMinimumWidth(62)
         self.btn_blf_accordion_add.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.btn_blf_accordion_add.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_blf_accordion_add.setToolTip("选择多个 .blf 文件加入队列（Ctrl+O），或直接拖入窗口")
@@ -2422,37 +2479,57 @@ class MainWindow(QMainWindow):
             act.triggered.connect(lambda _c=False, m=s_key: self.sort_blf_files(m, notify=True))
             self._blf_sort_actions.append((act, s_key))
 
+        # 将次级操作（排序 / 移除选中 / 清空）归组至「···」菜单，给「+ 添加」和图钉按钮留出充足呼吸空间
+        self._blf_more_menu = QMenu(self)
+        self._blf_more_menu.addMenu(self._blf_sort_menu)
+        self._blf_sort_menu.setTitle("排序方式")
+        self._blf_more_menu.addSeparator()
+        self._act_blf_more_remove = self._blf_more_menu.addAction("移除选中文件")
+        self._act_blf_more_remove.triggered.connect(self._remove_selected_preview_blf)
+        self._act_blf_more_clear = self._blf_more_menu.addAction("清空全部文件")
+        self._act_blf_more_clear.triggered.connect(self.clear_files)
+        self._blf_more_menu.aboutToShow.connect(self._sync_blf_more_menu_state)
+
+        self.btn_blf_more = QToolButton(blf_head)
+        self.btn_blf_more.setObjectName("panelActionBtn")
+        self.btn_blf_more.setIcon(ui_icons.icon("more", size=14))
+        self.btn_blf_more.setIconSize(QSize(14, 14))
+        self.btn_blf_more.setFixedSize(26, 26)
+        self.btn_blf_more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.btn_blf_more.setMenu(self._blf_more_menu)
+        self.btn_blf_more.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_blf_more.setToolTip("排序、移除选中或清空 BLF 文件")
+        bh_row.addWidget(self.btn_blf_more, 0)
+
+        # 保留原有按钮对象（隐藏但保持信号与可用状态同步，确保测试与外部调用完全兼容）
         self.btn_blf_side_sort = QToolButton(blf_head)
         self.btn_blf_side_sort.setObjectName("panelActionBtn")
-        self.btn_blf_side_sort.setIcon(ui_icons.icon("sliders-h", size=14))
-        self.btn_blf_side_sort.setIconSize(QSize(14, 14))
-        self.btn_blf_side_sort.setFixedSize(26, 26)
         self.btn_blf_side_sort.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.btn_blf_side_sort.setMenu(self._blf_sort_menu)
-        self.btn_blf_side_sort.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_blf_side_sort.setToolTip("排序 BLF 文件（默认按录制时间升序，防止多文件全选拖入乱序）")
         self.btn_blf_side_sort.setEnabled(False)
-        bh_row.addWidget(self.btn_blf_side_sort, 0)
+        self.btn_blf_side_sort.setVisible(False)
 
         self.btn_blf_side_remove = QToolButton(blf_head)
         self.btn_blf_side_remove.setObjectName("panelActionBtn")
-        self.btn_blf_side_remove.setIcon(ui_icons.icon("remove", size=15))
-        self.btn_blf_side_remove.setIconSize(QSize(15, 15))
-        self.btn_blf_side_remove.setFixedSize(26, 26)
-        self.btn_blf_side_remove.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_blf_side_remove.setToolTip("移除选中的 BLF 文件（支持 Ctrl/Shift 多选，Delete 键）")
         self.btn_blf_side_remove.setEnabled(False)
-        bh_row.addWidget(self.btn_blf_side_remove, 0)
+        self.btn_blf_side_remove.setVisible(False)
 
         self.btn_blf_side_clear = QToolButton(blf_head)
         self.btn_blf_side_clear.setObjectName("panelActionBtn")
-        self.btn_blf_side_clear.setIcon(ui_icons.icon("trash", size=15))
-        self.btn_blf_side_clear.setIconSize(QSize(15, 15))
-        self.btn_blf_side_clear.setFixedSize(26, 26)
-        self.btn_blf_side_clear.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_blf_side_clear.setToolTip("清空全部 BLF 文件")
         self.btn_blf_side_clear.setEnabled(False)
-        bh_row.addWidget(self.btn_blf_side_clear, 0)
+        self.btn_blf_side_clear.setVisible(False)
+
+        # 图钉按钮：固定 / 取消固定左侧数据舱（纯图钉图标，无多余文字）
+        self.btn_pin_sidebar = QToolButton(blf_head)
+        self.btn_pin_sidebar.setObjectName("pinDrawerBtn")
+        self.btn_pin_sidebar.setCheckable(True)
+        self.btn_pin_sidebar.setChecked(self._sidebar_pinned)
+        self.btn_pin_sidebar.setIcon(ui_icons.icon("pin-filled" if self._sidebar_pinned else "pin", size=14))
+        self.btn_pin_sidebar.setIconSize(QSize(14, 14))
+        self.btn_pin_sidebar.setFixedSize(26, 26)
+        self.btn_pin_sidebar.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_pin_sidebar.setToolTip("固定或取消固定侧栏")
+        bh_row.addWidget(self.btn_pin_sidebar, 0)
         blf_v.addWidget(blf_head, 0)
 
         self._blf_side_stack = QStackedWidget(self.blf_panel)
@@ -2545,40 +2622,59 @@ class MainWindow(QMainWindow):
         dbc_body_v.setContentsMargins(0, 0, 0, 0)
         dbc_body_v.setSpacing(0)
 
-        # 搜索与筛选栏
+        # 搜索与三态分段筛选栏（全部 | 有数据 | 已选）
         side_top = QFrame(self.dbc_side_body)
         side_top.setObjectName("previewSideTop")
-        side_top.setFixedHeight(36)
-        st_row = QHBoxLayout(side_top)
-        st_row.setContentsMargins(8, 0, 8, 0)
-        st_row.setSpacing(5)
+        st_v = QVBoxLayout(side_top)
+        st_v.setContentsMargins(8, 6, 8, 6)
+        st_v.setSpacing(6)
 
         self.preview_search_edit = QLineEdit(side_top)
         self.preview_search_edit.setObjectName("previewSearchEdit")
         self.preview_search_edit.setMinimumWidth(60)
+        self.preview_search_edit.setFixedHeight(29)
         tune(self.preview_search_edit,
-             placeholderText="搜索报文 / 信号 (Ctrl+F)…",
+             placeholderText="搜索报文 / 信号 / CAN ID (Ctrl+K)…",
              clearButtonEnabled=True)
         self._preview_search_action = self.preview_search_edit.addAction(
             ui_icons.icon("search", size=13, color=theme_tokens.current().icon_search),
             QLineEdit.ActionPosition.LeadingPosition)
-        st_row.addWidget(self.preview_search_edit, 1)
+        st_v.addWidget(self.preview_search_edit, 0)
 
-        self.preview_btn_hide_zero = QToolButton(side_top)
-        self.preview_btn_hide_zero.setObjectName("filterChip")
-        self.preview_btn_hide_zero.setText("隐藏0帧")
+        seg_bar = QFrame(side_top)
+        seg_bar.setObjectName("filterSegBar")
+        seg_bar.setFixedHeight(26)
+        seg_row = QHBoxLayout(seg_bar)
+        seg_row.setContentsMargins(2, 2, 2, 2)
+        seg_row.setSpacing(2)
+
+        self.btn_preview_flt_all = QToolButton(seg_bar)
+        self.btn_preview_flt_all.setObjectName("filterSegBtn")
+        self.btn_preview_flt_all.setText("全部")
+        self.btn_preview_flt_all.setCheckable(True)
+        self.btn_preview_flt_all.setChecked(True)
+        self.btn_preview_flt_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_preview_flt_all.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        seg_row.addWidget(self.btn_preview_flt_all, 1)
+
+        self.preview_btn_hide_zero = QToolButton(seg_bar)
+        self.preview_btn_hide_zero.setObjectName("filterSegBtn")
+        self.preview_btn_hide_zero.setText("有数据")
         self.preview_btn_hide_zero.setCheckable(True)
-        self.preview_btn_hide_zero.setFixedHeight(22)
-        self.preview_btn_hide_zero.setToolTip("隐藏当前 BLF 中未出现（0 帧）的报文")
-        st_row.addWidget(self.preview_btn_hide_zero, 0)
+        self.preview_btn_hide_zero.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.preview_btn_hide_zero.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.preview_btn_hide_zero.setToolTip("仅显示当前 BLF 中出现过的报文（隐藏 0 帧）")
+        seg_row.addWidget(self.preview_btn_hide_zero, 1)
 
-        self.preview_btn_only_checked = QToolButton(side_top)
-        self.preview_btn_only_checked.setObjectName("filterChip")
+        self.preview_btn_only_checked = QToolButton(seg_bar)
+        self.preview_btn_only_checked.setObjectName("filterSegBtn")
         self.preview_btn_only_checked.setText("已选 · 0")
         self.preview_btn_only_checked.setCheckable(True)
-        self.preview_btn_only_checked.setFixedHeight(22)
-        self.preview_btn_only_checked.setToolTip("仅在上方树中过滤显示已勾选的信号")
-        st_row.addWidget(self.preview_btn_only_checked, 0)
+        self.preview_btn_only_checked.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.preview_btn_only_checked.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.preview_btn_only_checked.setToolTip("仅显示已勾选的信号")
+        seg_row.addWidget(self.preview_btn_only_checked, 1)
+        st_v.addWidget(seg_bar, 0)
         dbc_body_v.addWidget(side_top, 0)
 
         # 高频信号建议气泡条（仅展示当前 DBC 中存在的常用信号，可在设置关闭）
@@ -2626,36 +2722,36 @@ class MainWindow(QMainWindow):
         return page
 
     def _build_convert_page(self, parent: QWidget) -> QWidget:
-        """转换工作区：左 308px 纯 BLF 队列 + 中 共享信号树与局部操作栏 + 右 上下文参数抽屉。"""
+        """v1.0 批量导出工作台：左侧（上紧凑队列卡 + 下宽幅信号表）| 右侧常驻 348px 导出配置卡。"""
         page = QWidget(parent)
         page.setObjectName("convertPage")
         outer = QHBoxLayout(page)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
+        outer.setContentsMargins(14, 12, 14, 14)
+        outer.setSpacing(14)
 
-        self.convert_splitter = QSplitter(Qt.Orientation.Horizontal, page)
+        # 左列：竖向可拖拽分栏（上文件队列卡 / 下宽幅信号表），同时保留 convert_splitter / main_splitter 兼容属性
+        self.convert_splitter = QSplitter(Qt.Orientation.Vertical, page)
         self.convert_splitter.setObjectName("convertSplitter")
         self.convert_splitter.setChildrenCollapsible(False)
-        self.convert_splitter.setHandleWidth(5)
-        # 兼容旧偏好读写属性名
+        self.convert_splitter.setHandleWidth(6)
         self.main_splitter = self.convert_splitter
 
-        # ---- 左栏：纯 BLF 文件队列（无 DBC） ----
+        # ---- 左上：紧凑文件队列卡 ----
         queue_panel = QFrame(self.convert_splitter)
-        queue_panel.setObjectName("convertQueuePanel")
-        queue_panel.setMinimumWidth(240)
+        queue_panel.setObjectName("convertQueueCard")
+        queue_panel.setMinimumHeight(132)
         q_v = QVBoxLayout(queue_panel)
         q_v.setContentsMargins(0, 0, 0, 0)
         q_v.setSpacing(0)
 
         q_head = QFrame(queue_panel)
-        q_head.setObjectName("convertQueueHeader")
-        q_head.setFixedHeight(42)
+        q_head.setObjectName("convertCardHeader")
+        q_head.setFixedHeight(40)
         qh_row = QHBoxLayout(q_head)
-        qh_row.setContentsMargins(12, 0, 8, 0)
-        qh_row.setSpacing(6)
+        qh_row.setContentsMargins(14, 0, 10, 0)
+        qh_row.setSpacing(8)
 
-        q_title = QLabel("BLF 队列", q_head)
+        q_title = QLabel("文件队列", q_head)
         q_title.setObjectName("panelTitle")
         qh_row.addWidget(q_title, 0)
 
@@ -2663,11 +2759,18 @@ class MainWindow(QMainWindow):
         self.lbl_file_badge.setObjectName("panelSubtleBadge")
         qh_row.addWidget(self.lbl_file_badge, 0)
 
-        qh_row.addStretch(1)
-
         self.lbl_file_size = QLabel("", q_head)
         self.lbl_file_size.setObjectName("hintLabel")
         qh_row.addWidget(self.lbl_file_size, 0)
+
+        qh_row.addStretch(1)
+
+        self.btn_add_blf_dashed = QPushButton("+ 添加文件", q_head)
+        self.btn_add_blf_dashed.setObjectName("primaryButton")
+        self.btn_add_blf_dashed.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_add_blf_dashed.setFixedHeight(26)
+        self.btn_add_blf_dashed.setToolTip("选择 .blf / .dat 文件或直接拖入列表（Ctrl+O）")
+        qh_row.addWidget(self.btn_add_blf_dashed, 0)
 
         self.btn_queue_parse_toggle = QToolButton(q_head)
         self.btn_queue_parse_toggle.setObjectName("parseToggleBtn")
@@ -2675,7 +2778,7 @@ class MainWindow(QMainWindow):
         self.btn_queue_parse_toggle.setIconSize(QSize(12, 12))
         self.btn_queue_parse_toggle.setFixedSize(26, 26)
         self.btn_queue_parse_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_queue_parse_toggle.setToolTip("开始解析 BLF 文件（手动触发，可与 DBC 并行）")
+        self.btn_queue_parse_toggle.setToolTip("扫描文件队列")
         self.btn_queue_parse_toggle.setEnabled(False)
         qh_row.addWidget(self.btn_queue_parse_toggle, 0)
 
@@ -2685,7 +2788,7 @@ class MainWindow(QMainWindow):
         self.btn_queue_remove.setIconSize(QSize(14, 14))
         self.btn_queue_remove.setFixedSize(26, 26)
         self.btn_queue_remove.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_queue_remove.setToolTip("移除选中的 BLF 文件（Delete）")
+        self.btn_queue_remove.setToolTip("移除选中文件（Delete）")
         self.btn_queue_remove.setEnabled(False)
         qh_row.addWidget(self.btn_queue_remove, 0)
 
@@ -2711,76 +2814,79 @@ class MainWindow(QMainWindow):
         self.btn_queue_more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.btn_queue_more.setMenu(self._queue_menu)
         self.btn_queue_more.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_queue_more.setToolTip("队列操作（移除选中 / 清空列表）")
+        self.btn_queue_more.setToolTip("队列操作")
         qh_row.addWidget(self.btn_queue_more, 0)
         q_v.addWidget(q_head, 0)
 
         self.file_tree = BlfFileTree(queue_panel)
-        self.file_tree.setMinimumWidth(240)
+        self.file_tree.setMinimumHeight(88)
         q_v.addWidget(self.file_tree, 1)
-
-        q_foot = QFrame(queue_panel)
-        q_foot.setObjectName("convertQueueFooter")
-        qf_row = QHBoxLayout(q_foot)
-        qf_row.setContentsMargins(10, 8, 10, 10)
-        qf_row.setSpacing(0)
-        self.btn_add_blf_dashed = QPushButton("+ 添加 BLF 文件或文件夹", q_foot)
-        self.btn_add_blf_dashed.setObjectName("dashedAddButton")
-        self.btn_add_blf_dashed.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_add_blf_dashed.setFixedHeight(32)
-        self.btn_add_blf_dashed.setToolTip("选择多个 .blf 或将文件夹直接拖入列表（Ctrl+O）")
-        qf_row.addWidget(self.btn_add_blf_dashed, 1)
-        q_v.addWidget(q_foot, 0)
 
         self.convert_queue_panel = queue_panel
         self.convert_splitter.addWidget(queue_panel)
 
-        # ---- 中栏：Tier-2 转换局部工具栏 + 列标题 + 共享信号树槽位 ----
+        # ---- 左下：宽幅信号选择表 ----
         tree_panel = QFrame(self.convert_splitter)
-        tree_panel.setObjectName("convertTreePanel")
+        tree_panel.setObjectName("convertSignalCard")
         t_v = QVBoxLayout(tree_panel)
         t_v.setContentsMargins(0, 0, 0, 0)
         t_v.setSpacing(0)
 
         local_bar = QFrame(tree_panel)
-        local_bar.setObjectName("convertLocalBar")
+        local_bar.setObjectName("convertCardHeader")
         local_bar.setFixedHeight(42)
         lb_row = QHBoxLayout(local_bar)
-        lb_row.setContentsMargins(10, 0, 10, 0)
-        lb_row.setSpacing(6)
+        lb_row.setContentsMargins(12, 0, 12, 0)
+        lb_row.setSpacing(8)
 
         self.search_edit = QLineEdit(local_bar)
         self.search_edit.setObjectName("convertSearchEdit")
         self.search_edit.setMinimumWidth(140)
+        self.search_edit.setFixedHeight(28)
         tune(self.search_edit,
-             placeholderText="搜索 DBC / 报文 / 信号 / CAN ID (Ctrl+F)…",
+             placeholderText="搜索 DBC、报文、信号或 CAN ID (Ctrl+F)…",
              clearButtonEnabled=True)
         self._search_action = self.search_edit.addAction(
             ui_icons.icon("search", size=14, color=theme_tokens.current().icon_search),
             QLineEdit.ActionPosition.LeadingPosition)
         lb_row.addWidget(self.search_edit, 1)
 
-        self.btn_only_checked = QToolButton(local_bar)
-        self.btn_only_checked.setObjectName("filterChip")
+        c_seg = QFrame(local_bar)
+        c_seg.setObjectName("filterSegBar")
+        c_seg.setFixedHeight(26)
+        c_seg_row = QHBoxLayout(c_seg)
+        c_seg_row.setContentsMargins(2, 2, 2, 2)
+        c_seg_row.setSpacing(2)
+
+        self.btn_convert_flt_all = QToolButton(c_seg)
+        self.btn_convert_flt_all.setObjectName("filterSegBtn")
+        self.btn_convert_flt_all.setText("全部")
+        self.btn_convert_flt_all.setCheckable(True)
+        self.btn_convert_flt_all.setChecked(True)
+        self.btn_convert_flt_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        c_seg_row.addWidget(self.btn_convert_flt_all, 0)
+
+        self.btn_hide_zero = QToolButton(c_seg)
+        self.btn_hide_zero.setObjectName("filterSegBtn")
+        self.btn_hide_zero.setText("有数据")
+        self.btn_hide_zero.setCheckable(True)
+        self.btn_hide_zero.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_hide_zero.setToolTip("仅显示当前 BLF 中有帧数的报文")
+        c_seg_row.addWidget(self.btn_hide_zero, 0)
+
+        self.btn_only_checked = QToolButton(c_seg)
+        self.btn_only_checked.setObjectName("filterSegBtn")
         self.btn_only_checked.setText("已选 · 0")
         self.btn_only_checked.setCheckable(True)
-        self.btn_only_checked.setFixedHeight(26)
-        self.btn_only_checked.setToolTip("仅显示当前已勾选的信号及其所属报文")
-        lb_row.addWidget(self.btn_only_checked, 0)
-
-        self.btn_hide_zero = QToolButton(local_bar)
-        self.btn_hide_zero.setObjectName("filterChip")
-        self.btn_hide_zero.setText("隐藏 0 帧")
-        self.btn_hide_zero.setCheckable(True)
-        self.btn_hide_zero.setFixedHeight(26)
-        self.btn_hide_zero.setToolTip("隐藏当前 BLF 中未出现（0 帧）的报文")
-        lb_row.addWidget(self.btn_hide_zero, 0)
+        self.btn_only_checked.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_only_checked.setToolTip("仅显示已勾选的信号")
+        c_seg_row.addWidget(self.btn_only_checked, 0)
+        lb_row.addWidget(c_seg, 0)
 
         self.chk_select_all = TriStateCheckBox("全选（0/0）", local_bar)
         self.chk_select_all.setObjectName("treeSelectAll")
         self.chk_select_all.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.chk_select_all.setToolTip(
-            "点「部分选 / 未选」→ 全选当前可见行；点「全选」→ 全不选")
+        self.chk_select_all.setToolTip("全选或取消全选当前可见信号")
         lb_row.addWidget(self.chk_select_all, 0)
 
         self.btn_add_channel = QToolButton(local_bar)
@@ -2816,7 +2922,7 @@ class MainWindow(QMainWindow):
         self.btn_convert_dbc_parse.setIconSize(QSize(12, 12))
         self.btn_convert_dbc_parse.setFixedSize(26, 26)
         self.btn_convert_dbc_parse.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_convert_dbc_parse.setToolTip("开始解析全部 DBC 信号（右键单个 DBC 可单独解析）")
+        self.btn_convert_dbc_parse.setToolTip("解析全部 DBC 信号")
         lb_row.addWidget(self.btn_convert_dbc_parse, 0)
 
         self.btn_tree_more = QToolButton(local_bar)
@@ -2829,46 +2935,18 @@ class MainWindow(QMainWindow):
         if hasattr(self, "preview_btn_tree_more"):
             self.preview_btn_tree_more.setMenu(self._tree_more_menu)
         self.btn_tree_more.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_tree_more.setToolTip("信号树操作（展开 / 折叠 / 扫描 / 清除 DBC）")
+        self.btn_tree_more.setToolTip("信号树操作")
         lb_row.addWidget(self.btn_tree_more, 0)
 
-        vsep = QFrame(local_bar)
-        vsep.setObjectName("vDivider")
-        vsep.setFixedSize(1, 18)
-        lb_row.addWidget(vsep, 0)
-
+        # 保留兼容隐藏引用（参数面板已在右侧常驻）
         self.btn_convert_params = QToolButton(local_bar)
         self.btn_convert_params.setObjectName("paramsPill")
         self.btn_convert_params.setText("参数 · CSV")
-        self.btn_convert_params.setIcon(ui_icons.icon("sliders-h", size=13))
-        self.btn_convert_params.setIconSize(QSize(13, 13))
-        self.btn_convert_params.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.btn_convert_params.setCheckable(True)
-        self.btn_convert_params.setFixedHeight(28)
-        self.btn_convert_params.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.btn_convert_params.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_convert_params.setToolTip("展开或收起右侧转换参数抽屉")
-        lb_row.addWidget(self.btn_convert_params, 0)
-
-        self.btn_cancel_task = QToolButton(local_bar)
-        self.btn_cancel_task.setObjectName("cancelTaskBtn")
-        self.btn_cancel_task.setIcon(ui_icons.icon("x", size=13, color=theme_tokens.current().error))
-        self.btn_cancel_task.setIconSize(QSize(13, 13))
-        self.btn_cancel_task.setFixedSize(28, 28)
-        self.btn_cancel_task.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_cancel_task.setToolTip("中止当前正在运行的解析 / 转换 / 导出任务")
-        self.btn_cancel_task.setVisible(False)
-        lb_row.addWidget(self.btn_cancel_task, 0)
-
-        self.btn_convert = ui_kit.ProgressButton("开始转换", local_bar)
-        self.btn_convert.setObjectName("convertProgressBtn")
-        self.btn_convert.setMinimumWidth(132)
-        self.btn_convert.setFixedHeight(30)
-        self.btn_convert_progress = self.btn_convert
-        lb_row.addWidget(self.btn_convert, 0)
+        self.btn_convert_params.setVisible(False)
         t_v.addWidget(local_bar, 0)
 
-        # 对齐转换模式 CheckStateDelegate 的紧凑三列表头
+        # 紧凑三列表头
         col_bar = QFrame(tree_panel)
         col_bar.setObjectName("convertTreeHeader")
         col_bar.setFixedHeight(26)
@@ -2890,7 +2968,6 @@ class MainWindow(QMainWindow):
         cb_row.addWidget(lbl_col_frames, 0)
         t_v.addWidget(col_bar, 0)
 
-        # 共享信号树槽位（转换态挂在此处）
         self.convert_tree_slot = QWidget(tree_panel)
         self.convert_tree_slot.setObjectName("convertTreeSlot")
         self.convert_tree_slot_layout = QVBoxLayout(self.convert_tree_slot)
@@ -2902,20 +2979,65 @@ class MainWindow(QMainWindow):
         self.convert_splitter.addWidget(tree_panel)
         self.convert_splitter.setStretchFactor(0, 0)
         self.convert_splitter.setStretchFactor(1, 1)
-        self.convert_splitter.setSizes([308, 972])
+        self.convert_splitter.setSizes([182, 546])
 
         outer.addWidget(self.convert_splitter, 1)
 
-        # ---- 右栏：Excel 风格上下文滑出抽屉（转换参数） ----
+        # ---- 右侧常驻 348px 导出配置面板 ----
+        self.convert_config_panel = QFrame(page)
+        self.convert_config_panel.setObjectName("convertConfigPanel")
+        self.convert_config_panel.setFixedWidth(348)
+        cp_v = QVBoxLayout(self.convert_config_panel)
+        cp_v.setContentsMargins(0, 0, 0, 0)
+        cp_v.setSpacing(0)
+
+        cp_head = QFrame(self.convert_config_panel)
+        cp_head.setObjectName("convertCardHeader")
+        cp_head.setFixedHeight(40)
+        cph_row = QHBoxLayout(cp_head)
+        cph_row.setContentsMargins(16, 0, 14, 0)
+        lbl_cp = QLabel("导出配置", cp_head)
+        lbl_cp.setObjectName("panelTitle")
+        cph_row.addWidget(lbl_cp, 1)
+        cp_v.addWidget(cp_head, 0)
+
+        params_widget = self._build_convert_params_page(self.convert_config_panel)
+        cp_v.addWidget(params_widget, 1)
+
+        cp_foot = QFrame(self.convert_config_panel)
+        cp_foot.setObjectName("panelFooter")
+        cpf_row = QHBoxLayout(cp_foot)
+        cpf_row.setContentsMargins(14, 12, 14, 14)
+        cpf_row.setSpacing(8)
+
+        self.btn_convert = ui_kit.ProgressButton("开始转换", cp_foot)
+        self.btn_convert.setObjectName("convertProgressBtn")
+        self.btn_convert.setFixedHeight(38)
+        self.btn_convert.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.btn_convert_progress = self.btn_convert
+        cpf_row.addWidget(self.btn_convert, 1)
+
+        self.btn_cancel_task = QToolButton(cp_foot)
+        self.btn_cancel_task.setObjectName("cancelTaskBtn")
+        self.btn_cancel_task.setIcon(ui_icons.icon("x", size=14, color=theme_tokens.current().error))
+        self.btn_cancel_task.setIconSize(QSize(14, 14))
+        self.btn_cancel_task.setFixedSize(38, 38)
+        self.btn_cancel_task.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_cancel_task.setToolTip("中止当前任务")
+        self.btn_cancel_task.setVisible(False)
+        cpf_row.addWidget(self.btn_cancel_task, 0)
+        cp_v.addWidget(cp_foot, 0)
+
+        outer.addWidget(self.convert_config_panel, 0)
+
+        # 保留隐藏兼容抽屉属性，确保旧调用方不报错
         self.convert_drawer = ui_kit.SlideDrawer(target_width=304, parent=page)
         self.convert_drawer.setObjectName("convertParamsDrawer")
-        params_widget = self._build_convert_params_page(self.convert_drawer)
-        self.convert_drawer.register_page("params", "转换参数", params_widget)
-        outer.addWidget(self.convert_drawer, 0)
+        self.convert_drawer.setVisible(False)
         return page
 
     def _build_convert_params_page(self, parent: QWidget) -> QWidget:
-        """右侧转换参数抽屉内容：输出格式、时间格式、渐进式时序策略、导出预估。"""
+        """右侧常驻导出配置内容：格式卡片、时间口径、渐进式时序策略、导出预估。"""
         scroll = QScrollArea(parent)
         scroll.setObjectName("drawerScroll")
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -2925,8 +3047,8 @@ class MainWindow(QMainWindow):
         body = QWidget(scroll)
         body.setObjectName("convertParamsBody")
         v = QVBoxLayout(body)
-        v.setContentsMargins(14, 14, 14, 16)
-        v.setSpacing(12)
+        v.setContentsMargins(16, 14, 16, 14)
+        v.setSpacing(14)
 
         def _sec(title: str) -> QLabel:
             lbl = QLabel(title, body)
@@ -2938,48 +3060,67 @@ class MainWindow(QMainWindow):
             lbl.setObjectName("fieldLabel")
             return lbl
 
-        def _hdiv() -> QFrame:
-            line = QFrame(body)
-            line.setObjectName("drawerDivider")
-            line.setFixedHeight(1)
-            return line
+        # 1) 格式选择卡片（单行 3 列，与隐藏 combo_format 双向同步，保持全部预设与测试契约）
+        v.addWidget(_sec("格式"))
+        fmt_grid = QGridLayout()
+        fmt_grid.setContentsMargins(0, 0, 0, 0)
+        fmt_grid.setSpacing(6)
+        self._format_tiles: list[QToolButton] = []
+        tile_meta = {
+            "csv": ("CSV", "通用文本"),
+            "parquet": ("Parquet", "列式压缩"),
+            "xlsx": ("Excel", "多工作表"),
+        }
+        for idx, (_label, fmt_key) in enumerate(FORMAT_CHOICES):
+            t_title, t_sub = tile_meta.get(fmt_key, (fmt_key.upper(), ""))
+            btn = QToolButton(body)
+            btn.setObjectName("convertFormatTile")
+            btn.setCheckable(True)
+            btn.setChecked(idx == 0)
+            btn.setText(f"{t_title}\n{t_sub}" if t_sub else t_title)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            btn.setFixedHeight(50)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _c=False, i=idx: self._on_format_tile_clicked(i))
+            fmt_grid.addWidget(btn, 0, idx)
+            self._format_tiles.append(btn)
+        v.addLayout(fmt_grid)
 
-        # 1) 输出格式与时间口径
-        v.addWidget(_sec("输出配置"))
-
-        v.addWidget(_flbl("导出格式"))
         self.combo_format = QComboBox(body)
         self.combo_format.addItems([label for label, _fmt in FORMAT_CHOICES])
         self.combo_format.setCurrentIndex(0)
-        v.addWidget(self.combo_format)
+        self.combo_format.setVisible(False)
 
-        v.addWidget(_flbl("时间格式"))
+        # 2) 时间口径
+        v.addWidget(_sec("时间口径"))
         self.combo_time_format = QComboBox(body)
         self.combo_time_format.addItems([label for label, _tf in TIME_FORMAT_CHOICES])
         tune(self.combo_time_format, currentIndex=0, toolTip=TIME_FORMAT_TOOLTIP)
         v.addWidget(self.combo_time_format)
 
-        v.addWidget(_hdiv())
-
-        # 2) 时序策略（渐进披露：勾选按报文拆分时隐藏重采样/填充子组）
+        # 3) 时序策略卡片（渐进披露）
         v.addWidget(_sec("时序策略"))
+        strat_box = QFrame(body)
+        strat_box.setObjectName("convertStrategyBox")
+        sb_v = QVBoxLayout(strat_box)
+        sb_v.setContentsMargins(12, 10, 12, 12)
+        sb_v.setSpacing(8)
 
-        self.chk_split = QCheckBox("按报文周期拆分", body)
+        self.chk_split = QCheckBox("按报文周期拆分", strat_box)
         self.chk_split.setChecked(True)
-        self.chk_split.setToolTip("每个报文导出独立时序子表，保留完整采样率且不产生空值")
-        v.addWidget(self.chk_split)
+        self.chk_split.setToolTip("每个报文导出独立时序子表，保留完整采样率")
+        sb_v.addWidget(self.chk_split)
 
-        self._resample_group = QWidget(body)
+        self._resample_group = QWidget(strat_box)
         self._resample_group.setObjectName("resampleSubGroup")
         rg_v = QVBoxLayout(self._resample_group)
-        rg_v.setContentsMargins(0, 4, 0, 0)
+        rg_v.setContentsMargins(0, 6, 0, 0)
         rg_v.setSpacing(8)
 
         rg_v.addWidget(_flbl("重采样频率"))
         self.combo_resample = QComboBox(self._resample_group)
         self.combo_resample.addItems([label for label, _hz in RESAMPLE_CHOICES])
-        tune(self.combo_resample, currentIndex=0,
-             toolTip="仅在不拆表（单张宽表）或需要等间隔时间轴时才有意义")
+        tune(self.combo_resample, currentIndex=0)
         rg_v.addWidget(self.combo_resample)
 
         rg_v.addWidget(_flbl("填充方式"))
@@ -2995,17 +3136,16 @@ class MainWindow(QMainWindow):
         rg_v.addWidget(self.spin_fill_gap)
 
         self._resample_group.setVisible(False)
-        v.addWidget(self._resample_group)
+        sb_v.addWidget(self._resample_group)
+        v.addWidget(strat_box)
 
-        v.addWidget(_hdiv())
-
-        # 3) 导出预估摘要卡片
+        # 4) 导出预估摘要卡片
         est_card = QFrame(body)
         est_card.setObjectName("exportEstimateCard")
         ec_v = QVBoxLayout(est_card)
-        ec_v.setContentsMargins(10, 8, 10, 8)
+        ec_v.setContentsMargins(12, 10, 12, 10)
         ec_v.setSpacing(4)
-        ec_title = QLabel("导出预估", est_card)
+        ec_title = QLabel("预估", est_card)
         ec_title.setObjectName("drawerSectionTitle")
         ec_v.addWidget(ec_title)
         self.lbl_export_estimate = QLabel("0 个文件 · 0 个信号", est_card)
@@ -3562,6 +3702,7 @@ class MainWindow(QMainWindow):
         )
         if already_here:
             self.mode_switch.set_current_key(normalized, animate=False, emit=False)
+            self._sync_topbar_for_mode(normalized)
             return
 
         self._switching_workspace = True
@@ -3586,6 +3727,7 @@ class MainWindow(QMainWindow):
             self._attach_signal_tree(normalized)
             self.workspace_stack.setCurrentIndex(0 if normalized == "preview" else 1)
             self.mode_switch.set_current_key(normalized, animate=animate, emit=False)
+            self._sync_topbar_for_mode(normalized)
 
             if do_anim:
                 target_page = self.preview_page if normalized == "preview" else self.convert_page
@@ -3631,6 +3773,75 @@ class MainWindow(QMainWindow):
         if normalized == "preview":
             self._sync_selected_panel()
             self._sync_preview_start_state()
+
+    def _sync_topbar_for_mode(self, mode: str) -> None:
+        is_preview = (mode == "preview")
+        if hasattr(self, "btn_source_pill"):
+            self.btn_source_pill.setVisible(is_preview)
+        if hasattr(self, "lbl_convert_title"):
+            self.lbl_convert_title.setVisible(not is_preview)
+        if hasattr(self, "_topbar_tabs_host"):
+            self._topbar_tabs_host.setVisible(is_preview)
+        if hasattr(self, "_topbar_tabs_sep"):
+            self._topbar_tabs_sep.setVisible(is_preview)
+        if hasattr(self, "_topbar_preview_actions"):
+            self._topbar_preview_actions.setVisible(is_preview)
+
+    def _sync_blf_more_menu_state(self) -> None:
+        if hasattr(self, "_act_blf_more_remove"):
+            self._act_blf_more_remove.setEnabled(self.btn_blf_side_remove.isEnabled())
+        if hasattr(self, "_act_blf_more_clear"):
+            self._act_blf_more_clear.setEnabled(self.btn_blf_side_clear.isEnabled())
+        if hasattr(self, "_blf_sort_menu"):
+            self._blf_sort_menu.setEnabled(self.btn_blf_side_sort.isEnabled())
+
+    def _on_pin_sidebar_toggled(self, pinned: bool) -> None:
+        self._sidebar_pinned = bool(pinned)
+        if hasattr(self, "btn_pin_sidebar"):
+            self.btn_pin_sidebar.setIcon(
+                ui_icons.icon("pin-filled" if self._sidebar_pinned else "pin", size=14)
+            )
+            self.btn_pin_sidebar.setToolTip(
+                "已固定侧栏（点击取消固定）" if self._sidebar_pinned else "固定侧栏"
+            )
+
+    def _on_format_tile_clicked(self, index: int) -> None:
+        if 0 <= index < len(FORMAT_CHOICES):
+            self.combo_format.setCurrentIndex(index)
+            self._sync_format_tiles()
+
+    def _sync_format_tiles(self) -> None:
+        cur = max(0, self.combo_format.currentIndex())
+        for idx, tile in enumerate(getattr(self, "_format_tiles", [])):
+            tile.blockSignals(True)
+            try:
+                tile.setChecked(idx == cur)
+            finally:
+                tile.blockSignals(False)
+
+    def _on_filter_all_clicked(self) -> None:
+        if self._filter_sync_guard:
+            return
+        self._filter_sync_guard = True
+        try:
+            for btn in (self.btn_hide_zero, self.btn_only_checked,
+                        self.preview_btn_hide_zero, self.preview_btn_only_checked):
+                btn.blockSignals(True)
+                btn.setChecked(False)
+                btn.blockSignals(False)
+            self._sync_filter_seg_all()
+        finally:
+            self._filter_sync_guard = False
+        self._apply_search_filter()
+
+    def _sync_filter_seg_all(self) -> None:
+        is_all = not (self.btn_hide_zero.isChecked() or self.btn_only_checked.isChecked())
+        for btn in (getattr(self, "btn_preview_flt_all", None),
+                    getattr(self, "btn_convert_flt_all", None)):
+            if btn is not None:
+                btn.blockSignals(True)
+                btn.setChecked(is_all)
+                btn.blockSignals(False)
 
     def _toggle_preview_sidebar(self) -> None:
         self._set_preview_sidebar_open(not self._preview_sidebar_open, animate=True)
@@ -3763,6 +3974,20 @@ class MainWindow(QMainWindow):
             if cur_w >= 220:
                 self._preview_sidebar_width = cur_w
         self._preview_sidebar_open = bool(is_open)
+        if hasattr(self, "btn_source_pill"):
+            self.btn_source_pill.blockSignals(True)
+            try:
+                self.btn_source_pill.setChecked(self._preview_sidebar_open)
+            finally:
+                self.btn_source_pill.blockSignals(False)
+            pal = theme_tokens.current()
+            self.btn_source_pill.setIcon(
+                ui_icons.icon(
+                    "drawer",
+                    size=14,
+                    color=pal.icon_on_primary if self._preview_sidebar_open else None,
+                )
+            )
         if self._preview_sidebar_open and self._plot_maximized:
             self._plot_maximized = False
             self.preview_workspace.set_maximized(False)
@@ -3909,8 +4134,20 @@ class MainWindow(QMainWindow):
         self.act_export_config.setIcon(ui_icons.icon("download"))
         self.act_settings.setIcon(ui_icons.icon("gear"))
         self.act_open_logs.setIcon(ui_icons.icon("terminal"))
-        self.btn_presets.setIcon(ui_icons.icon("preset", size=15))
-        self.btn_settings.setIcon(ui_icons.icon("gear", size=16))
+        self.btn_presets.setIcon(ui_icons.icon("bookmark", size=14))
+        self.btn_settings.setIcon(ui_icons.icon("gear", size=15))
+        if hasattr(self, "btn_source_pill"):
+            self.btn_source_pill.setIcon(
+                ui_icons.icon(
+                    "drawer",
+                    size=14,
+                    color=pal.icon_on_primary if self._preview_sidebar_open else None,
+                )
+            )
+        if hasattr(self, "btn_pin_sidebar"):
+            self.btn_pin_sidebar.setIcon(
+                ui_icons.icon("pin-filled" if self._sidebar_pinned else "pin", size=14)
+            )
         self.btn_queue_more.setIcon(ui_icons.icon("more", size=15))
         self.btn_queue_remove.setIcon(ui_icons.icon("remove", size=15))
         self.btn_add_channel.setIcon(ui_icons.icon("plus-circle", size=15))
@@ -3922,7 +4159,9 @@ class MainWindow(QMainWindow):
         self._act_rescan.setIcon(ui_icons.icon("scan", size=14))
         self.btn_convert_params.setIcon(ui_icons.icon("sliders-h", size=14))
         self.btn_cancel_task.setIcon(ui_icons.icon("x", size=14, color=pal.error))
-        self.btn_blf_accordion_add.setIcon(ui_icons.icon("folder-plus", size=14))
+        self.btn_blf_accordion_add.setIcon(ui_icons.icon("folder-plus", size=13))
+        if hasattr(self, "btn_blf_more"):
+            self.btn_blf_more.setIcon(ui_icons.icon("more", size=14))
         if hasattr(self, "btn_blf_side_sort"):
             self.btn_blf_side_sort.setIcon(ui_icons.icon("sliders-h", size=14))
         if hasattr(self, "btn_blf_side_remove"):
@@ -3991,6 +4230,12 @@ class MainWindow(QMainWindow):
     def _connect_signals(self) -> None:
         # 顶栏与全局动作
         self.mode_switch.mode_changed.connect(lambda m: self.switch_workspace(m, animate=True))
+        if hasattr(self, "btn_source_pill"):
+            self.btn_source_pill.clicked.connect(
+                lambda checked=False: self._set_preview_sidebar_open(bool(checked), animate=True)
+            )
+        if hasattr(self, "btn_pin_sidebar"):
+            self.btn_pin_sidebar.toggled.connect(self._on_pin_sidebar_toggled)
         self.btn_settings.clicked.connect(self.open_settings_dialog)
         self.btn_theme.clicked.connect(self.toggle_theme)
         self.act_add_blf.triggered.connect(self.add_blf_dialog)
@@ -4024,6 +4269,10 @@ class MainWindow(QMainWindow):
 
         self.preview_btn_add_dbc.clicked.connect(self.add_dbc_quick_dialog)
         self.preview_search_edit.textChanged.connect(self._on_preview_search_changed)
+        if hasattr(self, "btn_preview_flt_all"):
+            self.btn_preview_flt_all.clicked.connect(self._on_filter_all_clicked)
+        if hasattr(self, "btn_convert_flt_all"):
+            self.btn_convert_flt_all.clicked.connect(self._on_filter_all_clicked)
         self.preview_btn_only_checked.toggled.connect(self._on_preview_only_checked_toggled)
         self.preview_btn_hide_zero.toggled.connect(self._on_preview_hide_zero_toggled)
         self.preview_btn_rescan.clicked.connect(self._toggle_parse_dbc)
@@ -4067,6 +4316,7 @@ class MainWindow(QMainWindow):
         self.preview_workspace.reduce_selection_requested.connect(self._on_preview_reduce_selection)
         self.preview_workspace.no_cache_requested.connect(self._on_preview_no_cache)
         self.preview_workspace.ref_line_deleted.connect(self._on_ref_line_deleted)
+        self.preview_workspace.new_computed_requested.connect(lambda: self._open_computed_signal_dialog(None))
 
         ts = self.preview_workspace.tab_strip
         ts.set_tabs([t.title for t in self._view_tabs], self._active_tab_index)
@@ -4159,6 +4409,8 @@ class MainWindow(QMainWindow):
         sc_parse.activated.connect(lambda: self.start_parse_signals() if self.btn_parse.isEnabled() else None)
         sc_search = QShortcut(QKeySequence("Ctrl+F"), self)
         sc_search.activated.connect(self._focus_search_edit)
+        sc_quick_k = QShortcut(QKeySequence("Ctrl+K"), self)
+        sc_quick_k.activated.connect(self._focus_search_edit)
         sc_convert = QShortcut(QKeySequence("Ctrl+Return"), self)
         sc_convert.activated.connect(self._on_primary_action_shortcut)
         sc_convert_enter = QShortcut(QKeySequence("Ctrl+Enter"), self)
@@ -4362,6 +4614,7 @@ class MainWindow(QMainWindow):
         self._sync_convert_params_summary()
 
     def _sync_convert_params_summary(self) -> None:
+        self._sync_format_tiles()
         fmt_short = {"csv": "CSV", "parquet": "Parquet", "xlsx": "Excel"}.get(
             FORMAT_CHOICES[max(0, self.combo_format.currentIndex())][1], "CSV")
         drawer_open = hasattr(self, "convert_drawer") and self.convert_drawer.is_open()
@@ -4633,17 +4886,29 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "lbl_session"):
             return
         count = len(self.entries)
+        dbc_cnt = len(self.dbc_by_channel)
         if count == 0:
             self.lbl_session.setText("未载入文件")
             self.lbl_session.setToolTip("拖入 .blf 文件或点击添加开始分析")
+            pill_txt = f"数据源 · DBC {dbc_cnt}" if dbc_cnt else "数据源"
         elif count == 1:
             stem = Path(self.entries[0].name).stem
             self.lbl_session.setText(stem)
             self.lbl_session.setToolTip(self.entries[0].path)
+            short_stem = stem if len(stem) <= 18 else (stem[:16] + "…")
+            pill_txt = f"{short_stem} | DBC {dbc_cnt}" if dbc_cnt else short_stem
         else:
             stem = Path(self.entries[0].name).stem
             self.lbl_session.setText(f"{stem} +{count - 1}")
             self.lbl_session.setToolTip("\n".join(e.path for e in self.entries))
+            short_stem = stem if len(stem) <= 14 else (stem[:12] + "…")
+            pill_txt = (
+                f"{short_stem} +{count - 1} | DBC {dbc_cnt}"
+                if dbc_cnt else f"{short_stem} +{count - 1}"
+            )
+        if hasattr(self, "btn_source_pill"):
+            self.btn_source_pill.setText(pill_txt)
+            self.btn_source_pill.setToolTip(self.lbl_session.toolTip())
 
     def _sync_preset_pill(self) -> None:
         if not hasattr(self, "btn_presets"):
@@ -5177,6 +5442,7 @@ class MainWindow(QMainWindow):
             self.lbl_dbc_side_badge.setObjectName("panelBadge" if cnt else "panelSubtleBadge")
             self.lbl_dbc_side_badge.style().unpolish(self.lbl_dbc_side_badge)
             self.lbl_dbc_side_badge.style().polish(self.lbl_dbc_side_badge)
+        self._sync_session_label()
 
     # --------------------------------------------------------- 配置预设 ----
     def current_export_policy(self) -> dict:
@@ -6840,6 +7106,7 @@ class MainWindow(QMainWindow):
                     self.preview_btn_hide_zero.setChecked(self.btn_hide_zero.isChecked())
             finally:
                 self._filter_sync_guard = False
+        self._sync_filter_seg_all()
         self.signal_proxy.set_only_checked(self.btn_only_checked.isChecked())
         self.signal_proxy.set_hide_zero_frame(self.btn_hide_zero.isChecked())
         if self.signal_proxy.has_active_filter():
@@ -8662,6 +8929,8 @@ class MainWindow(QMainWindow):
             self._pending_eye_key = None
         if self._workspace_mode != "preview":
             self.switch_workspace("preview", animate=True)
+        if not self._sidebar_pinned and self._preview_sidebar_open:
+            self._set_preview_sidebar_open(False, animate=True)
 
         # 智能增量刷新：若已有活跃会话且 BLF / DBC / 缓存配置均未变，直接复用 PlotSession
         # 仅对新增/移除信号增量加载，避免重复解析 DBC、重建金字塔或与旧后台预取抢 KeyLock
@@ -9160,6 +9429,8 @@ class MainWindow(QMainWindow):
         self._preview_view_settings = self.preview_workspace.plot_settings()
         if self._workspace_mode != "preview":
             self.switch_workspace("preview", animate=True)
+        if not self._sidebar_pinned and self._preview_sidebar_open:
+            self._set_preview_sidebar_open(False, animate=True)
         count = len(self.preview_workspace.canvas.keys())
         hit = "缓存命中" if info.get("cache_hit") else "已建缓存"
         has_bg_prefetch = bool(
@@ -9194,6 +9465,8 @@ class MainWindow(QMainWindow):
         self._preview_view_settings = self.preview_workspace.plot_settings()
         if self._workspace_mode != "preview":
             self.switch_workspace("preview", animate=True)
+        if not self._sidebar_pinned and self._preview_sidebar_open:
+            self._set_preview_sidebar_open(False, animate=True)
         series = report.get("series") or []
         total = sum(int(item.get("count", 0) or 0) for item in series)
         buckets = int(report.get("buckets") or 0)
@@ -9211,6 +9484,8 @@ class MainWindow(QMainWindow):
         )
         if self._workspace_mode != "preview":
             self.switch_workspace("preview", animate=True)
+        if not self._sidebar_pinned and self._preview_sidebar_open:
+            self._set_preview_sidebar_open(False, animate=True)
         self._finish_plot_failed("预览缓存预算不足（已在预览工作区内联提示，未弹窗）")
 
     # ------------------------------------------------- F1 三个动作 ----

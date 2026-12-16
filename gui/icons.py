@@ -621,6 +621,99 @@ def _draw_glyph(painter: QPainter, name: str, color: QColor, size: float) -> Non
             y2 = 12.0 + math.sin(rad) * 9.8
             painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
 
+    elif name == "pin":
+        # 斜置空心图钉（未固定态）
+        painter.save()
+        painter.translate(12.0, 12.0)
+        painter.rotate(38.0)
+        painter.translate(-12.0, -12.0)
+        p = QPainterPath()
+        p.moveTo(8.5, 4.0)
+        p.lineTo(15.5, 4.0)
+        p.lineTo(14.5, 10.5)
+        p.lineTo(17.2, 13.2)
+        p.lineTo(6.8, 13.2)
+        p.lineTo(9.5, 10.5)
+        p.closeSubpath()
+        painter.drawPath(p)
+        painter.drawLine(QPointF(12.0, 13.2), QPointF(12.0, 20.5))
+        painter.restore()
+
+    elif name == "pin-filled":
+        # 竖直实心图钉（已固定态）
+        p = QPainterPath()
+        p.moveTo(8.2, 3.8)
+        p.lineTo(15.8, 3.8)
+        p.lineTo(14.8, 10.5)
+        p.lineTo(17.6, 13.4)
+        p.lineTo(6.4, 13.4)
+        p.lineTo(9.2, 10.5)
+        p.closeSubpath()
+        painter.setBrush(color)
+        painter.drawPath(p)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawLine(QPointF(12.0, 13.4), QPointF(12.0, 20.8))
+
+    elif name == "link":
+        p1 = QPainterPath()
+        p1.moveTo(10.0, 13.5)
+        p1.cubicTo(11.8, 15.3, 14.7, 15.3, 16.5, 13.5)
+        p1.lineTo(19.0, 11.0)
+        p1.cubicTo(20.6, 9.4, 20.6, 6.8, 19.0, 5.2)
+        p1.cubicTo(17.4, 3.6, 14.8, 3.6, 13.2, 5.2)
+        p1.lineTo(11.6, 6.8)
+        painter.drawPath(p1)
+        p2 = QPainterPath()
+        p2.moveTo(14.0, 10.5)
+        p2.cubicTo(12.2, 8.7, 9.3, 8.7, 7.5, 10.5)
+        p2.lineTo(5.0, 13.0)
+        p2.cubicTo(3.4, 14.6, 3.4, 17.2, 5.0, 18.8)
+        p2.cubicTo(6.6, 20.4, 9.2, 20.4, 10.8, 18.8)
+        p2.lineTo(12.4, 17.2)
+        painter.drawPath(p2)
+
+    elif name == "refresh":
+        painter.drawArc(QRectF(4.5, 4.5, 15.0, 15.0), 35 * 16, 295 * 16)
+        p = QPainterPath()
+        p.moveTo(19.5, 4.0)
+        p.lineTo(19.5, 9.0)
+        p.lineTo(14.5, 9.0)
+        painter.drawPath(p)
+
+    elif name == "drawer":
+        painter.drawRoundedRect(QRectF(3.5, 4.5, 17.0, 15.0), 2.5, 2.5)
+        painter.drawLine(QPointF(9.5, 4.5), QPointF(9.5, 19.5))
+
+    elif name == "export-up":
+        painter.drawLine(QPointF(12.0, 4.0), QPointF(12.0, 15.0))
+        p = QPainterPath()
+        p.moveTo(7.5, 8.5)
+        p.lineTo(12.0, 4.0)
+        p.lineTo(16.5, 8.5)
+        painter.drawPath(p)
+        p2 = QPainterPath()
+        p2.moveTo(4.5, 15.5)
+        p2.lineTo(4.5, 18.5)
+        p2.quadTo(4.5, 20.0, 6.0, 20.0)
+        p2.lineTo(18.0, 20.0)
+        p2.quadTo(19.5, 20.0, 19.5, 18.5)
+        p2.lineTo(19.5, 15.5)
+        painter.drawPath(p2)
+
+    elif name == "bookmark":
+        p = QPainterPath()
+        p.moveTo(6.5, 4.5)
+        p.lineTo(17.5, 4.5)
+        p.lineTo(17.5, 20.0)
+        p.lineTo(12.0, 16.0)
+        p.lineTo(6.5, 20.0)
+        p.closeSubpath()
+        painter.drawPath(p)
+
+    elif name == "plus":
+        painter.drawLine(QPointF(12.0, 5.5), QPointF(12.0, 18.5))
+        painter.drawLine(QPointF(5.5, 12.0), QPointF(18.5, 12.0))
+
     painter.restore()
 
 

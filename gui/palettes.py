@@ -29,7 +29,7 @@ class PaletteSpec:
     description: str = ""
 
 
-DEFAULT_PALETTE_ID = "tableau10"
+DEFAULT_PALETTE_ID = "swiss_instrument"
 
 #: 超出纯色上限后依次组合的画笔线型（与 plot_view.REF_PEN_STYLES 口径一致）。
 PEN_STYLE_CYCLE: tuple[str, ...] = ("solid", "dash", "dashdot", "dot")
@@ -108,8 +108,19 @@ _GLASBEY_64 = _generate_glasbey(64)
 PALETTES: tuple[PaletteSpec, ...] = (
     # ---- 通用 ----
     PaletteSpec(
+        id="swiss_instrument",
+        name="Swiss Instrument (默认)",
+        category="通用",
+        colors=(
+            "#245B7A", "#C24D2C", "#2E6F56", "#73486E",
+            "#B58428", "#4B6B7C", "#9E5347", "#3D7A6E",
+            "#7D6652", "#596069", "#2A6B8F", "#6B7F3D",
+        ),
+        description="瑞士精密仪表色板，克制高雅、久看不累",
+    ),
+    PaletteSpec(
         id="tableau10",
-        name="Tableau 10 (默认)",
+        name="Tableau 10 Classic",
         category="通用",
         colors=(
             "#4E79A7", "#F28E2B", "#59A14F", "#E15759",
@@ -391,8 +402,8 @@ def _golden_angle_color(base_hex: str, step: int, theme_mode: str) -> str:
 def palette_colors(palette_id: str | None, theme_mode: str = "light") -> list[str]:
     """返回某套色板在指定主题下的完整颜色列表。"""
     spec = get_palette(palette_id)
-    if spec.id == "tableau10":
-        # 保留项目原有的精调 Tableau 10 浅/深色值以维持完全向后兼容
+    if spec.id == DEFAULT_PALETTE_ID:
+        # 优先使用 theme_tokens 中精调的浅/深色仪表色板（确保主题切换与测试口径完全一致）
         try:
             try:
                 import theme_tokens  # type: ignore

@@ -188,6 +188,14 @@ class _BrowserTabBar(QTabBar):
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._on_context_menu)
 
+    def tabSizeHint(self, index: int) -> QSize:  # noqa: N802
+        sz = super().tabSizeHint(index)
+        text = self.tabText(index)
+        fm = self.fontMetrics()
+        extra = 24 if self.tabButton(index, QTabBar.ButtonPosition.RightSide) is not None else 4
+        w = max(sz.width(), fm.horizontalAdvance(text) + 26 + extra)
+        return QSize(min(220, max(76, w)), sz.height())
+
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
         idx = self.tabAt(event.position().toPoint())
         if idx >= 0:
@@ -245,51 +253,84 @@ class ViewTabStrip(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("viewTabStrip")
-        self.setFixedHeight(32)
+        self.setFixedHeight(34)
         self._guard = False
 
         row = QHBoxLayout(self)
-        row.setContentsMargins(6, 3, 8, 0)
+        row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(4)
 
-        self.tab_bar = _BrowserTabBar(self)
-        self.tab_bar.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Expanding)
+        self._tab_well = QFrame(self)
+        self._tab_well.setObjectName("viewTabWell")
+        well_row = QHBoxLayout(self._tab_well)
+        well_row.setContentsMargins(3, 3, 3, 3)
+        well_row.setSpacing(2)
+
+        self.tab_bar = _BrowserTabBar(self._tab_well)
+        self.tab_bar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+        self.tab_bar.setElideMode(Qt.TextElideMode.ElideRight)
+        self.tab_bar.setExpanding(False)
         self.tab_bar.currentChanged.connect(self._on_current_changed)
         self.tab_bar.tabCloseRequested.connect(self.close_tab_requested.emit)
         self.tab_bar.tabMoved.connect(self._on_tab_moved)
         self.tab_bar.rename_requested.connect(self.rename_tab_requested.emit)
         self.tab_bar.duplicate_requested.connect(self.duplicate_tab_requested.emit)
         self.tab_bar.close_others_requested.connect(self.close_other_tabs_requested.emit)
-        row.addWidget(self.tab_bar, 0)
+        well_row.addWidget(self.tab_bar, 0)
 
-        self.btn_new_tab = QToolButton(self)
+        self.btn_new_tab = QToolButton(self._tab_well)
         self.btn_new_tab.setObjectName("viewTabAddBtn")
-        self.btn_new_tab.setText("+")
+        self.btn_new_tab.setIcon(ui_icons.icon("plus", size=13))
+        self.btn_new_tab.setIconSize(QSize(13, 13))
         self.btn_new_tab.setFixedSize(24, 24)
         self.btn_new_tab.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_new_tab.setToolTip("新建视图标签页（Ctrl+T）— 共享同一份 BLF 与 DBC 数据")
+        self.btn_new_tab.setToolTip("新建视图（Ctrl+T）")
         self.btn_new_tab.clicked.connect(self.new_tab_requested.emit)
-        row.addWidget(self.btn_new_tab, 0, Qt.AlignmentFlag.AlignVCenter)
+        well_row.addWidget(self.btn_new_tab, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        row.addStretch(1)
+        row.addWidget(self._tab_well, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.btn_link_time = QToolButton(self)
         self.btn_link_time.setObjectName("viewTabLinkBtn")
-        self.btn_link_time.setText("时间轴联动")
+        self.btn_link_time.setIcon(ui_icons.icon("link", size=14))
+        self.btn_link_time.setIconSize(QSize(14, 14))
         self.btn_link_time.setCheckable(True)
         self.btn_link_time.setChecked(False)
-        self.btn_link_time.setFixedHeight(22)
+        self.btn_link_time.setFixedSize(28, 28)
         self.btn_link_time.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_link_time.setToolTip(
-            "关闭（默认）：各标签页保留独立时间轴缩放位置\n"
-            "开启：切换标签页时同步当前时间窗口 [t0, t1]"
-        )
-        self.btn_link_time.toggled.connect(
-            lambda c: (not self._guard) and self.link_time_toggled.emit(bool(c))
-        )
+        self.btn_link_time.setToolTip("时间轴联动：切换视图时同步时间窗口")
+        self.btn_link_time.toggled.connect(self._on_link_toggled)
         row.addWidget(self.btn_link_time, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.apply_theme()
+
+    def _sync_close_buttons(self) -> None:
+        """为多标签页挂载清爽自定义矢量关闭按钮，彻底消除平台原生红/灰方块。"""
+        count = self.tab_bar.count()
+        show_close = count > 1
+        pal = theme_tokens.current()
+        for idx in range(count):
+            if show_close:
+                btn = QToolButton(self.tab_bar)
+                btn.setObjectName("viewTabCloseBtn")
+                btn.setIcon(ui_icons.icon("x", size=10, color=pal.text_muted))
+                btn.setIconSize(QSize(10, 10))
+                btn.setFixedSize(16, 16)
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.setToolTip("关闭此视图")
+                btn.clicked.connect(lambda _c=False, b=btn: self._on_custom_close_clicked(b))
+                self.tab_bar.setTabButton(idx, QTabBar.ButtonPosition.RightSide, btn)
+            else:
+                self.tab_bar.setTabButton(idx, QTabBar.ButtonPosition.RightSide, None)
+        self.tab_bar.updateGeometry()
+        self._tab_well.updateGeometry()
+        self.updateGeometry()
+
+    def _on_custom_close_clicked(self, btn: QToolButton) -> None:
+        for idx in range(self.tab_bar.count()):
+            if self.tab_bar.tabButton(idx, QTabBar.ButtonPosition.RightSide) is btn:
+                self.close_tab_requested.emit(idx)
+                return
 
     def set_tabs(self, titles: list[str], active_index: int) -> None:
         self._guard = True
@@ -307,7 +348,8 @@ class ViewTabStrip(QFrame):
                     self.tab_bar.setTabToolTip(
                         idx, f"{title}（双击改名 · 拖动排序 · 右键复制/关闭）"
                     )
-                self.tab_bar.setTabsClosable(len(normalized) > 1)
+                self.tab_bar.setTabsClosable(False)
+                self._sync_close_buttons()
             if normalized:
                 target = max(0, min(active_index, len(normalized) - 1))
                 if self.tab_bar.currentIndex() != target:
@@ -335,7 +377,8 @@ class ViewTabStrip(QFrame):
         try:
             self.tab_bar.removeTab(index)
             count = self.tab_bar.count()
-            self.tab_bar.setTabsClosable(count > 1)
+            self.tab_bar.setTabsClosable(False)
+            self._sync_close_buttons()
             if count > 0:
                 target = max(0, min(int(active_index), count - 1))
                 if self.tab_bar.currentIndex() != target:
@@ -350,10 +393,22 @@ class ViewTabStrip(QFrame):
                 index, f"{title}（双击改名 · 拖动排序 · 右键复制/关闭）"
             )
 
+    def _on_link_toggled(self, checked: bool) -> None:
+        pal = theme_tokens.current()
+        self.btn_link_time.setIcon(
+            ui_icons.icon("link", size=14, color=pal.accent_soft_text if checked else None)
+        )
+        if not self._guard:
+            self.link_time_toggled.emit(bool(checked))
+
     def set_link_time(self, linked: bool) -> None:
         self._guard = True
         try:
             self.btn_link_time.setChecked(bool(linked))
+            pal = theme_tokens.current()
+            self.btn_link_time.setIcon(
+                ui_icons.icon("link", size=14, color=pal.accent_soft_text if linked else None)
+            )
         finally:
             self._guard = False
 
@@ -367,25 +422,47 @@ class ViewTabStrip(QFrame):
 
     def apply_theme(self) -> None:
         pal = theme_tokens.current()
+        is_light = pal.mode == theme_tokens.LIGHT_MODE
+        well_bg = "#E7E4DC" if is_light else "#121210"
+        tab_idle_bg = "rgba(255, 255, 255, 0.42)" if is_light else "rgba(255, 255, 255, 0.035)"
+        tab_idle_bd = "#DCD8CE" if is_light else "#262522"
+        tab_sel_bg = pal.surface if is_light else "#282724"
+        tab_sel_bd = "#C8C3B8" if is_light else "#46433D"
+        self.btn_new_tab.setIcon(ui_icons.icon("plus", size=13))
+        self.btn_link_time.setIcon(
+            ui_icons.icon(
+                "link",
+                size=14,
+                color=pal.accent_soft_text if self.btn_link_time.isChecked() else None,
+            )
+        )
         self.setStyleSheet(
-            f"QFrame#viewTabStrip {{ background: {pal.canvas}; "
-            f"border-bottom: 1px solid {pal.border}; }}"
+            f"QFrame#viewTabStrip {{ background: transparent; border: none; }}"
+            f"QFrame#viewTabWell {{ background: {well_bg}; border: 1px solid {pal.border}; "
+            f"border-radius: 8px; }}"
             f"QTabBar#viewTabBarInner {{ background: transparent; border: none; }}"
-            f"QTabBar#viewTabBarInner::tab {{ background: transparent; color: {pal.text_secondary}; "
-            f"border: 1px solid transparent; border-bottom: none; "
-            f"border-top-left-radius: 6px; border-top-right-radius: 6px; "
-            f"padding: 4px 10px 5px 12px; margin-right: 2px; font-size: 12px; "
-            f"min-width: 64px; max-width: 180px; }}"
-            f"QTabBar#viewTabBarInner::tab:hover {{ background: {pal.hover}; color: {pal.text_primary}; }}"
-            f"QTabBar#viewTabBarInner::tab:selected {{ background: {pal.surface_header}; "
-            f"color: {pal.text_primary}; border-color: {pal.border}; font-weight: 600; }}"
+            f"QTabBar#viewTabBarInner::tab {{ background: {tab_idle_bg}; color: {pal.text_secondary}; "
+            f"border: 1px solid {tab_idle_bd}; border-radius: 6px; "
+            f"padding: 3px 10px 3px 11px; margin-right: 3px; font-size: 12px; "
+            f"min-width: 72px; max-width: 210px; }}"
+            f"QTabBar#viewTabBarInner::tab:hover {{ background: {pal.hover}; "
+            f"color: {pal.text_primary}; border-color: {pal.border_hover}; }}"
+            f"QTabBar#viewTabBarInner::tab:selected {{ background: {tab_sel_bg}; "
+            f"color: {pal.text_primary}; border: 1px solid {tab_sel_bd}; "
+            f"border-bottom: 2px solid {pal.accent}; font-weight: 600; }}"
+            f"QToolButton#viewTabCloseBtn {{ background: transparent; border: none; "
+            f"border-radius: 4px; padding: 0px; margin-left: 2px; }}"
+            f"QToolButton#viewTabCloseBtn:hover {{ background: {pal.hover}; }}"
             f"QToolButton#viewTabAddBtn {{ background: transparent; color: {pal.text_secondary}; "
-            f"border: 1px solid transparent; border-radius: 5px; font-size: 15px; font-weight: 600; }}"
-            f"QToolButton#viewTabAddBtn:hover {{ background: {pal.hover}; color: {pal.text_primary}; "
+            f"border: 1px solid transparent; border-radius: 5px; }}"
+            f"QToolButton#viewTabAddBtn:hover {{ background: {pal.surface}; color: {pal.text_primary}; "
             f"border-color: {pal.border}; }}"
             f"QToolButton#viewTabLinkBtn {{ background: transparent; color: {pal.text_muted}; "
-            f"border: 1px solid {pal.border}; border-radius: 5px; padding: 0px 8px; font-size: 11px; }}"
-            f"QToolButton#viewTabLinkBtn:hover {{ color: {pal.text_primary}; background: {pal.hover}; }}"
+            f"border: 1px solid transparent; border-radius: 7px; }}"
+            f"QToolButton#viewTabLinkBtn:hover {{ color: {pal.text_primary}; background: {pal.hover}; "
+            f"border-color: {pal.border}; }}"
             f"QToolButton#viewTabLinkBtn:checked {{ background: {pal.accent_soft_bg}; "
-            f"color: {pal.accent_soft_text}; border-color: {pal.accent_soft_border}; font-weight: 600; }}"
+            f"color: {pal.accent_soft_text}; border-color: {pal.accent_soft_border}; }}"
         )
+        if self.tab_bar.count() > 1:
+            self._sync_close_buttons()
