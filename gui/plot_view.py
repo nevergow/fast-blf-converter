@@ -11091,7 +11091,7 @@ class _DockInspectorDrawer(QFrame):
 
     def target_width(self) -> int:
         w = int(self.width())
-        return w if w >= 220 else self._target_width
+        return w if (self.isVisible() and w >= 220) else self._target_width
 
     def is_animating(self) -> bool:
         return False

@@ -679,6 +679,7 @@ def test_bug4_chart_style_drawer_fits_without_clipping(qapp) -> None:
                 ],
             })
             ws.show()
+            ws.set_legend_visible(True)
             ws.drawer.open_page("style", animate=False)
             qapp.processEvents()
 
