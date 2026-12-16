@@ -470,24 +470,24 @@ def _load_banner_font(size: int, *, bold: bool = False, mono: bool = False, cjk:
     return ImageFont.load_default()
 
 
-def render_readme_banner(dark: bool = False) -> object:
-    """生成与新应用图标（方案 A）视觉统一的 GitHub README 浅/深双版 Hero 横幅（1600×420）。"""
+def render_readme_banner(dark: bool = False, lang: str = "zh") -> object:
+    """生成与 v1.0 界面视觉统一的 GitHub README 浅/深双版中英文 Hero 横幅（1600×420）。"""
     Image, ImageChops, ImageDraw, ImageFilter = _pil()
     W, H = 1600, 420
+    is_en = str(lang or "zh").lower().startswith("en")
     bg_rgb = (13, 17, 23) if dark else (255, 255, 255)
     canvas = Image.new("RGBA", (W, H), (*bg_rgb, 255))
 
-    # 1. 细腻的工程风背景网格 + 温和朱砂红/钢蓝氛围光（向四周自然渐隐回 GitHub 底色）
+    # 1. 细腻的工程风背景网格 + 温和暖陶/普鲁士蓝氛围光（边缘融入 GitHub 底色）
     grid_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     gd = ImageDraw.Draw(grid_layer)
-    grid_col = (255, 255, 255, 13) if dark else (15, 23, 42, 11)
+    grid_col = (236, 234, 228, 12) if dark else (28, 27, 25, 11)
     step = 40
     for x in range(0, W, step):
         gd.line([(x, 0), (x, H)], fill=grid_col, width=1)
     for y in range(0, H, step):
         gd.line([(0, y), (W, y)], fill=grid_col, width=1)
 
-    # 椭圆遮罩让网格只在主体区若隐若现、边缘完全融入底色（无生硬矩形边界）
     fade = Image.new("L", (W, H), 0)
     fd = ImageDraw.Draw(fade)
     fd.ellipse((140, 26, W - 140, H - 26), fill=255)
@@ -495,23 +495,22 @@ def render_readme_banner(dark: bool = False) -> object:
     grid_layer.putalpha(ImageChops.multiply(grid_layer.split()[3], fade))
     canvas = Image.alpha_composite(canvas, grid_layer)
 
-    # 左朱砂红光晕（承托方案 A 图标）+ 右钢蓝极淡光晕（呼应分析工作台主色）
     glow_left = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     gld = ImageDraw.Draw(glow_left)
-    gld.ellipse((165, 60, 565, 360), fill=(224, 90, 63, 44 if dark else 26))
+    gld.ellipse((165, 60, 565, 360), fill=(212, 114, 78, 38 if dark else 22))
     glow_left = glow_left.filter(ImageFilter.GaussianBlur(radius=68))
     canvas = Image.alpha_composite(canvas, glow_left)
 
     glow_right = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     grd = ImageDraw.Draw(glow_right)
-    grd.ellipse((980, 40, 1460, 380), fill=(78, 137, 197, 30 if dark else 18))
+    grd.ellipse((980, 40, 1460, 380), fill=(107, 158, 184, 22 if dark else 14))
     glow_right = glow_right.filter(ImageFilter.GaussianBlur(radius=76))
     canvas = Image.alpha_composite(canvas, glow_right)
 
-    # 2. 放置 216px 新方案 A 图标（带柔和接触阴影）
+    # 2. 放置 216px 应用图标（带柔和接触阴影）
     icon_size = 216
     icon_img = render_icon(icon_size)
-    icon_x = 205
+    icon_x = 185
     icon_y = (H - icon_size) // 2
 
     shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -519,40 +518,49 @@ def render_readme_banner(dark: bool = False) -> object:
     sd.rounded_rectangle(
         (icon_x + 12, icon_y + 18, icon_x + icon_size - 12, icon_y + icon_size - 6),
         radius=44,
-        fill=(0, 0, 0, 120 if dark else 48),
+        fill=(0, 0, 0, 120 if dark else 44),
     )
     shadow = shadow.filter(ImageFilter.GaussianBlur(radius=22))
     canvas = Image.alpha_composite(canvas, shadow)
     canvas.alpha_composite(icon_img, (icon_x, icon_y))
 
-    # 3. 右侧精密排版：主标题 + 副标题 + 技术规格胶囊
+    # 3. 右侧精密排版：眉标 + 主标题 + 副标题 + 能力胶囊（暖石/炭灰配色，无技术栈堆砌）
     draw = ImageDraw.Draw(canvas)
     tx = icon_x + icon_size + 56
-    title_col = (240, 246, 252, 255) if dark else (22, 27, 34, 255)
-    sub_col = (152, 162, 176, 255) if dark else (87, 96, 106, 255)
-    accent_rgb = (224, 90, 63) if dark else (200, 71, 43)
-    pill_bg = (30, 38, 48, 255) if dark else (243, 246, 250, 255)
-    pill_bd = (52, 65, 82, 255) if dark else (216, 223, 232, 255)
-    pill_tx = (182, 196, 214, 255) if dark else (58, 70, 84, 255)
+    title_col = (236, 234, 228, 255) if dark else (28, 27, 25, 255)
+    sub_col = (165, 160, 152, 255) if dark else (90, 87, 81, 255)
+    accent_rgb = (212, 114, 78) if dark else (194, 77, 44)
+    pill_bg = (30, 30, 28, 255) if dark else (243, 241, 236, 255)
+    pill_bd = (56, 54, 50, 255) if dark else (220, 216, 206, 255)
+    pill_tx = (214, 210, 202, 255) if dark else (58, 55, 50, 255)
 
     f_title = _load_banner_font(68, bold=True)
-    f_sub = _load_banner_font(26, bold=False, cjk=True)
-    f_tag = _load_banner_font(16, bold=True, mono=True)
+    f_sub = _load_banner_font(25 if is_en else 26, bold=False, cjk=not is_en)
+    f_eyebrow = _load_banner_font(15, bold=True, mono=True)
+    f_tag = _load_banner_font(15, bold=False, mono=is_en, cjk=not is_en)
 
-    # 顶部小标签 + 朱砂色圆点
+    # 顶部眉标 + 暖陶圆点
     draw.ellipse((tx, 100, tx + 10, 110), fill=(*accent_rgb, 255))
-    draw.text((tx + 20, 95), "VECTOR BLF  ·  CAN / CAN FD  ·  WINDOWS PORTABLE",
-              font=f_tag, fill=(*accent_rgb, 230))
+    draw.text((tx + 20, 96), "VECTOR BLF  ·  INCA .DAT  ·  CAN / CAN FD",
+              font=f_eyebrow, fill=(*accent_rgb, 235))
 
     # 主标题
     draw.text((tx, 126), "Fast BLF Converter", font=f_title, fill=title_col)
 
-    # 副标题（简洁易懂）
-    draw.text((tx, 216), "多核极速 BLF 解码、交互示波器预览与离线报告工作台",
-              font=f_sub, fill=sub_col)
+    # 副标题
+    subtitle = (
+        "Waveform Analyzer, Time-Range Slicer & Batch Log Exporter"
+        if is_en
+        else "车规级波形分析、时间范围截取与批量日志导出工作台"
+    )
+    draw.text((tx, 216), subtitle, font=f_sub, fill=sub_col)
 
-    # 底部四枚能力胶囊
-    tags = ("Rust + PyO3 Core", "160+ MB/s Multi-Core", "CSV · Parquet · Excel", "Zero-Install Portable")
+    # 底部四枚面向使用者的核心能力胶囊
+    tags = (
+        ("Full-Width Lanes", "Time-Range Slicing", "CSV · Parquet · Excel · HTML", "Windows & macOS")
+        if is_en
+        else ("全宽泳道 · 双游标", "时间范围截取", "CSV · Parquet · Excel · HTML", "Windows · macOS")
+    )
     px = tx
     py = 278
     for tag in tags:
@@ -560,21 +568,28 @@ def render_readme_banner(dark: bool = False) -> object:
         tw = bbox[2] - bbox[0]
         th = bbox[3] - bbox[1]
         pw = tw + 26
-        ph = th + 16
-        draw.rounded_rectangle((px, py, px + pw, py + ph), radius=7, fill=pill_bg, outline=pill_bd, width=1)
-        draw.text((px + 13, py + 7), tag, font=f_tag, fill=pill_tx)
+        ph = max(34, th + 16)
+        draw.rounded_rectangle((px, py, px + pw, py + ph), radius=8, fill=pill_bg, outline=pill_bd, width=1)
+        ty_off = py + (ph - th) // 2 - bbox[1]
+        draw.text((px + 13, ty_off), tag, font=f_tag, fill=pill_tx)
         px += pw + 12
 
     return canvas.convert("RGB")
 
 
 def write_readme_banners() -> None:
-    """输出浅色 / 深色双版 README 顶部横幅（docs/assets/banner-v2*.png）。"""
+    """输出浅色 / 深色 × 中 / 英文四版 README 顶部横幅（docs/assets/banner-v2*.png）。"""
     out_dir = ROOT / "docs" / "assets"
     out_dir.mkdir(parents=True, exist_ok=True)
-    for dark, name in ((False, "banner-v2.png"), (True, "banner-v2-dark.png")):
+    specs = (
+        (False, "zh", "banner-v2.png"),
+        (True, "zh", "banner-v2-dark.png"),
+        (False, "en", "banner-v2-en.png"),
+        (True, "en", "banner-v2-dark-en.png"),
+    )
+    for dark, lang, name in specs:
         dest = out_dir / name
-        img = render_readme_banner(dark=dark)
+        img = render_readme_banner(dark=dark, lang=lang)
         img.save(dest, format="PNG", optimize=True)
         print(f"[ICON] README 横幅 → {dest.relative_to(ROOT)} ({dest.stat().st_size} B)")
 

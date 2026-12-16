@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-v2-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-v2.png">
-    <img alt="Fast BLF Converter" src="docs/assets/banner-v2.png">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-v2-dark-en.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-v2-en.png">
+    <img alt="Fast BLF Converter" src="docs/assets/banner-v2-en.png">
   </picture>
 </p>
 
