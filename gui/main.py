@@ -10370,6 +10370,8 @@ def run_selftest_config() -> int:
             "time_format": "absolute",
             "fill_policy": "linear",
             "ffill_max_gap_ms": 50.0,
+            "time_start_s": 1.5,
+            "time_end_s": 8.5,
         }
         # 1) 构造配置并保存，逐字段核对 JSON。
         saved = preset_store.save_preset("BMS项目A", {1: dbc, 2: dbc}, selected, export)
@@ -10466,7 +10468,8 @@ def run_selftest_config() -> int:
         assert settings_saved.name == preset_store.SETTINGS_FILENAME, "设置文件名错误"
         settings_raw = json.loads(settings_saved.read_text(encoding="utf-8"))
         assert settings_raw == {"cache_budget_mb": 512,
-                                "cache_dir": str(temp_root / "cache")}, \
+                                "cache_dir": str(temp_root / "cache"),
+                                "language": "auto"}, \
             f"settings={settings_raw!r}"
         assert preset_store.read_settings() == settings_raw, "设置读取不一致"
         presets_now, _skipped_now = preset_store.scan_presets()

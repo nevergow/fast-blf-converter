@@ -54,6 +54,7 @@ a = Analysis(
         "updater",
         "view_tabs",
         "computed_expr",
+        "i18n",
     ],
     hookspath=[],
     hooksconfig={},
