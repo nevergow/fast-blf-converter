@@ -258,6 +258,10 @@ pub struct ExportRuntime {
     pub cancel: Option<Arc<AtomicBool>>,
     /// 宽表流式重采样临时文件存放目录（优先落本地临时目录而非可能较慢的 U 盘/网络输出目录）。
     pub temp_dir: Option<PathBuf>,
+    /// 可选导出时间范围起点（相对日志起点的秒数，闭区间 `[start, end]`）；`None` 表示从头导出。
+    pub time_start_s: Option<f64>,
+    /// 可选导出时间范围终点（相对日志起点的秒数，闭区间 `[start, end]`）；`None` 表示导出至末尾。
+    pub time_end_s: Option<f64>,
 }
 
 impl Default for ExportRuntime {
@@ -267,6 +271,8 @@ impl Default for ExportRuntime {
             log_path: None,
             cancel: None,
             temp_dir: None,
+            time_start_s: None,
+            time_end_s: None,
         }
     }
 }
@@ -600,6 +606,99 @@ pub fn export_with_runtime(
     result
 }
 
+/// 导出时间截取窗口（已映射至 `TimeTransform` 内部秒空间，闭区间 `[lo, hi]`）。
+#[derive(Debug, Clone, Copy, Default)]
+struct TimeWindow {
+    lo: Option<f64>,
+    hi: Option<f64>,
+}
+
+impl TimeWindow {
+    fn is_active(&self) -> bool {
+        self.lo.is_some() || self.hi.is_some()
+    }
+
+    fn from_runtime(
+        tables: &BTreeMap<TableKey, TableShards>,
+        opts: &ExportOptions,
+        transform: &TimeTransform,
+        runtime: &ExportRuntime,
+    ) -> Result<Self, CoreError> {
+        if let Some(s) = runtime.time_start_s {
+            if !s.is_finite() || s < 0.0 {
+                return Err(CoreError::bad_config(format!(
+                    "time_start_s 必须是非负有限秒数，收到 {s}"
+                )));
+            }
+        }
+        if let Some(e) = runtime.time_end_s {
+            if !e.is_finite() || e < 0.0 {
+                return Err(CoreError::bad_config(format!(
+                    "time_end_s 必须是非负有限秒数，收到 {e}"
+                )));
+            }
+        }
+        if let (Some(s), Some(e)) = (runtime.time_start_s, runtime.time_end_s) {
+            if e <= s {
+                return Err(CoreError::bad_config(format!(
+                    "time_end_s（{e}）必须大于 time_start_s（{s}）"
+                )));
+            }
+        }
+        if runtime.time_start_s.is_none() && runtime.time_end_s.is_none() {
+            return Ok(Self::default());
+        }
+        let base_t0 = match opts.time_format {
+            TimeFormat::RelativeS | TimeFormat::RelativeMs => 0.0,
+            TimeFormat::UnixS | TimeFormat::Absolute => {
+                wide_time_bounds_unclipped(tables, transform)?.0
+            }
+        };
+        Ok(Self {
+            lo: runtime.time_start_s.map(|s| base_t0 + s),
+            hi: runtime.time_end_s.map(|e| base_t0 + e),
+        })
+    }
+
+    /// 把原始 `[t0, t1]` 钳制到截取窗口内；若交集为空返回 `EMPTY_RESULT`。
+    fn clamp_bounds(&self, t0: f64, t1: f64) -> Result<(f64, f64), CoreError> {
+        let lo = self.lo.map_or(t0, |s| t0.max(s));
+        let hi = self.hi.map_or(t1, |e| t1.min(e));
+        if hi < lo - 1e-9 {
+            return Err(CoreError::empty_result(
+                "指定时间范围内没有任何数据行，请检查起止时间设置",
+            ));
+        }
+        Ok((lo, hi.max(lo)))
+    }
+
+    /// 在内部秒空间按闭区间 `[lo, hi]` 过滤 DataFrame（保留 1 ns 容差防止浮点边界误丢）。
+    fn filter_df(&self, df: DataFrame) -> Result<DataFrame, CoreError> {
+        if !self.is_active() || df.height() == 0 {
+            return Ok(df);
+        }
+        let mut pred: Option<Expr> = None;
+        if let Some(lo) = self.lo {
+            let p = col("timestamp").gt_eq(lit(lo - 1e-9));
+            pred = Some(p);
+        }
+        if let Some(hi) = self.hi {
+            let p = col("timestamp").lt_eq(lit(hi + 1e-9));
+            pred = Some(match pred {
+                Some(prev) => prev.and(p),
+                None => p,
+            });
+        }
+        let Some(expr) = pred else {
+            return Ok(df);
+        };
+        df.lazy()
+            .filter(expr)
+            .collect()
+            .map_err(|err| CoreError::export_failed(format!("按时间范围过滤失败：{err}")))
+    }
+}
+
 /// 导出主流程（不含 panic 兜底，便于把整段调用栈放进同一个 `catch_unwind`）。
 fn export_inner(
     tables: &BTreeMap<TableKey, TableShards>,
@@ -620,6 +719,10 @@ fn export_inner(
         }
     }
 
+    // 时间口径改写器与可选时间截取窗口：先校验参数再落盘创建目录。
+    let transform = TimeTransform::new(opts)?;
+    let window = TimeWindow::from_runtime(tables, opts, &transform, runtime)?;
+
     std::fs::create_dir_all(&opts.out_dir).map_err(|err| {
         CoreError::export_failed(format!(
             "创建输出目录失败：{}（{err}）",
@@ -627,19 +730,19 @@ fn export_inner(
         ))
     })?;
 
-    // 时间口径改写器：absolute 的头部有效性在这里统一校验，绝不静默降级。
-    let transform = TimeTransform::new(opts)?;
-
     // Excel 防呆：
     // 1) 重采样宽表的合并后行数是网格点数 G；
     // 2) 未重采样宽表虽以单表最大行数做初筛，但合并后在 export_wide_xlsx 还会按真实并集行数与列数再次兜底降级；
     // 3) 有效上限钳制在 EXCEL_MAX_DATA_ROWS（扣去 1 行表头），同时校验总列数 <= EXCEL_MAX_COLS。
     let effective_excel_limit = opts.excel_row_limit.min(EXCEL_MAX_DATA_ROWS);
     let max_rows = if !opts.split_by_message && opts.resample_hz.is_some() {
-        match resampled_grid_points(tables, opts, &transform) {
+        match resampled_grid_points(tables, opts, &transform, &window) {
             Ok(points) => points,
             Err(_) => u64::MAX,
         }
+    } else if window.is_active() {
+        // 启用时间截取时跳过基于全量未裁剪分片行数的提前降级，交由实际过滤后行数判定。
+        0
     } else {
         tables.values().map(|table| table.rows).max().unwrap_or(0)
     };
@@ -689,16 +792,30 @@ fn export_inner(
 
     match (opts.split_by_message, format_used) {
         (true, ExportFormat::Xlsx) => {
-            export_split_xlsx(tables, opts, &transform, progress, &mut report, runtime)?
+            export_split_xlsx(tables, opts, &transform, &window, progress, &mut report, runtime)?
         }
-        (true, _) => {
-            export_split_tabular(tables, format_used, opts, &transform, progress, &mut report, runtime)?
-        }
+        (true, _) => export_split_tabular(
+            tables,
+            format_used,
+            opts,
+            &transform,
+            &window,
+            progress,
+            &mut report,
+            runtime,
+        )?,
         (false, ExportFormat::Xlsx) => {
-            export_wide_xlsx(tables, opts, &transform, progress, &mut report, runtime)?
+            export_wide_xlsx(tables, opts, &transform, &window, progress, &mut report, runtime)?
         }
         (false, _) => export_wide_tabular(
-            tables, format_used, opts, &transform, progress, &mut report, runtime,
+            tables,
+            format_used,
+            opts,
+            &transform,
+            &window,
+            progress,
+            &mut report,
+            runtime,
         )?,
     }
 
@@ -709,18 +826,22 @@ fn export_inner(
 // 单表准备：合并 + 可选重采样
 // ---------------------------------------------------------------------------
 
-/// 拆表模式：合并单张表，并按需在其自身时间轴上重采样。
+/// 拆表模式：合并单张表，并按需在其自身时间轴上重采样与截取时间范围。
 fn prepare_split_table(
     shards: &TableShards,
     resample_hz: Option<f64>,
     transform: &TimeTransform,
+    window: &TimeWindow,
 ) -> Result<DataFrame, CoreError> {
     let df = merge_table(&shards.shards, transform)?;
     match resample_hz {
-        None => Ok(df),
+        None => window.filter_df(df),
         Some(hz) => {
             let (t0, t1) = frame_time_bounds(&df)?;
-            let grid = resample_grid(t0, t1, hz)?;
+            let Ok((lo, hi)) = window.clamp_bounds(t0, t1) else {
+                return Ok(df.head(Some(0)));
+            };
+            let grid = resample_grid(lo, hi, hz)?;
             resample_frame(&df, &grid)
         }
     }
@@ -734,6 +855,7 @@ fn prepare_wide(
     tables: &BTreeMap<TableKey, TableShards>,
     opts: &ExportOptions,
     transform: &TimeTransform,
+    window: &TimeWindow,
     progress: &dyn Fn(Progress),
     runtime: &ExportRuntime,
 ) -> Result<(DataFrame, Vec<String>), CoreError> {
@@ -743,6 +865,7 @@ fn prepare_wide(
             tables,
             hz,
             transform,
+            window,
             &names,
             progress,
             opts.fill_policy,
@@ -776,6 +899,12 @@ fn prepare_wide(
                     filled
                 }
             };
+            let wide = window.filter_df(wide)?;
+            if wide.height() == 0 && window.is_active() {
+                return Err(CoreError::empty_result(
+                    "指定时间范围内没有任何数据行，请检查起止时间设置",
+                ));
+            }
             Ok((wide, warnings))
         }
     }
@@ -811,10 +940,11 @@ fn resample_preflight(
     tables: &BTreeMap<TableKey, TableShards>,
     hz: f64,
     transform: &TimeTransform,
+    window: &TimeWindow,
     runtime: &ExportRuntime,
     chunked: bool,
 ) -> Result<ResamplePreflight, CoreError> {
-    let (t0, t1) = wide_time_bounds(tables, transform)?;
+    let (t0, t1) = wide_time_bounds(tables, transform, window)?;
     let points = grid_point_count(t0, t1, hz)?;
     let signals: u64 = tables
         .values()
@@ -862,8 +992,8 @@ fn resample_preflight(
     })
 }
 
-/// 全局时间区间：所有表 lazy min/max 的并集（不 materialize 网格）。
-fn wide_time_bounds(
+/// 全局未裁剪时间区间：所有表 lazy min/max 的并集（不 materialize 网格）。
+fn wide_time_bounds_unclipped(
     tables: &BTreeMap<TableKey, TableShards>,
     transform: &TimeTransform,
 ) -> Result<(f64, f64), CoreError> {
@@ -884,16 +1014,27 @@ fn wide_time_bounds(
     Ok((t0, t1))
 }
 
+/// 全局时间区间（结合可选时间截取窗口）。
+fn wide_time_bounds(
+    tables: &BTreeMap<TableKey, TableShards>,
+    transform: &TimeTransform,
+    window: &TimeWindow,
+) -> Result<(f64, f64), CoreError> {
+    let (t0, t1) = wide_time_bounds_unclipped(tables, transform)?;
+    window.clamp_bounds(t0, t1)
+}
+
 /// 宽表重采样合并后的行数 G；无法统计时返回 `None`（供 Excel 防呆降级）。
 fn resampled_grid_points(
     tables: &BTreeMap<TableKey, TableShards>,
     opts: &ExportOptions,
     transform: &TimeTransform,
+    window: &TimeWindow,
 ) -> Result<u64, CoreError> {
     let hz = opts
         .resample_hz
         .ok_or_else(|| CoreError::export_internal("未重采样时不应统计网格点数"))?;
-    let (t0, t1) = wide_time_bounds(tables, transform)?;
+    let (t0, t1) = wide_time_bounds(tables, transform, window)?;
     grid_point_count(t0, t1, hz)
 }
 
@@ -905,6 +1046,7 @@ fn prepare_wide_resampled(
     tables: &BTreeMap<TableKey, TableShards>,
     hz: f64,
     transform: &TimeTransform,
+    window: &TimeWindow,
     names: &WideNames,
     progress: &dyn Fn(Progress),
     fill_policy: FillPolicy,
@@ -914,7 +1056,7 @@ fn prepare_wide_resampled(
     let total = tables.len() as u64;
 
     // xlsx 仍一次性 materialize，因此这里的预检按整表估算。
-    let preflight = resample_preflight(tables, hz, transform, runtime, false)?;
+    let preflight = resample_preflight(tables, hz, transform, window, runtime, false)?;
     let grid = resample_grid(preflight.t0, preflight.t1, hz)?;
 
     let mut columns: Vec<Column> = Vec::new();
@@ -1000,6 +1142,7 @@ fn export_split_tabular(
     format: ExportFormat,
     opts: &ExportOptions,
     transform: &TimeTransform,
+    window: &TimeWindow,
     progress: &dyn Fn(Progress),
     report: &mut ExportReport,
     runtime: &ExportRuntime,
@@ -1019,8 +1162,19 @@ fn export_split_tabular(
             frames_done: 0,
             message: format!("合并 {}", shards.name),
         });
-        let mut df = transform.finalize(prepare_split_table(shards, opts.resample_hz, transform)?)?;
+        let mut df = transform.finalize(prepare_split_table(
+            shards,
+            opts.resample_hz,
+            transform,
+            window,
+        )?)?;
         let rows = df.height() as u64;
+        if rows == 0 && window.is_active() {
+            report
+                .warnings
+                .push(format!("子表 {} 在指定时间范围内无数据，已跳过", shards.name));
+            continue;
+        }
 
         if runtime.is_cancelled() {
             return Err(cancelled_error());
@@ -1054,6 +1208,11 @@ fn export_split_tabular(
             sheet: None,
         });
     }
+    if report.tables.is_empty() && window.is_active() {
+        return Err(CoreError::empty_result(
+            "指定时间范围内没有任何数据行，请检查起止时间设置",
+        ));
+    }
     Ok(())
 }
 
@@ -1081,6 +1240,7 @@ fn export_split_xlsx(
     tables: &BTreeMap<TableKey, TableShards>,
     opts: &ExportOptions,
     transform: &TimeTransform,
+    window: &TimeWindow,
     progress: &dyn Fn(Progress),
     report: &mut ExportReport,
     runtime: &ExportRuntime,
@@ -1104,13 +1264,39 @@ fn export_split_xlsx(
             frames_done: 0,
             message: format!("合并 {}", shards.name),
         });
-        let df = transform.finalize(prepare_split_table(shards, opts.resample_hz, transform)?)?;
+        let df = transform.finalize(prepare_split_table(
+            shards,
+            opts.resample_hz,
+            transform,
+            window,
+        )?)?;
         let rows = df.height() as u64;
         if rows == 0 {
             report
                 .warnings
                 .push(format!("子表 {} 没有任何数据行，已跳过", shards.name));
             continue;
+        }
+        if rows > opts.excel_row_limit.min(EXCEL_MAX_DATA_ROWS) {
+            // 启用时间截取时跳过预筛，此处兜底避免写入超大 Sheet：重置报表并完整降级为 CSV。
+            report.tables.clear();
+            report.total_rows = 0;
+            report.downgraded = true;
+            report.format_used = ExportFormat::Csv;
+            report.downgrade_reason = Some(format!(
+                "检测到子表 {} 数据量超过 Excel 百万行上限（当前 {rows} 行），已自动切换为高速 CSV 格式导出",
+                shards.name
+            ));
+            return export_split_tabular(
+                tables,
+                ExportFormat::Csv,
+                opts,
+                transform,
+                window,
+                progress,
+                report,
+                runtime,
+            );
         }
 
         if runtime.is_cancelled() {
@@ -1168,6 +1354,7 @@ fn export_wide_tabular(
     format: ExportFormat,
     opts: &ExportOptions,
     transform: &TimeTransform,
+    window: &TimeWindow,
     progress: &dyn Fn(Progress),
     report: &mut ExportReport,
     runtime: &ExportRuntime,
@@ -1175,11 +1362,11 @@ fn export_wide_tabular(
     // 重采样宽表走真正的流式分块路径：峰值只与 CHUNK_ROWS × S 有关。
     if opts.resample_hz.is_some() {
         return export_wide_resampled_tabular(
-            tables, format, opts, transform, progress, report, runtime,
+            tables, format, opts, transform, window, progress, report, runtime,
         );
     }
 
-    let (wide, warnings) = prepare_wide(tables, opts, transform, progress, runtime)?;
+    let (wide, warnings) = prepare_wide(tables, opts, transform, window, progress, runtime)?;
     report.warnings.extend(warnings);
     let mut wide = transform.finalize(wide)?;
 
@@ -1254,6 +1441,7 @@ fn export_wide_resampled_tabular(
     format: ExportFormat,
     opts: &ExportOptions,
     transform: &TimeTransform,
+    window: &TimeWindow,
     progress: &dyn Fn(Progress),
     report: &mut ExportReport,
     runtime: &ExportRuntime,
@@ -1262,7 +1450,7 @@ fn export_wide_resampled_tabular(
         .resample_hz
         .ok_or_else(|| CoreError::export_internal("流式重采样路径缺少 resample_hz"))?;
     let names = plan_wide_names(tables);
-    let preflight = resample_preflight(tables, hz, transform, runtime, true)?;
+    let preflight = resample_preflight(tables, hz, transform, window, runtime, true)?;
     let t0 = preflight.t0;
     let points = preflight.points as usize;
     let step = 1.0 / hz;
@@ -1636,11 +1824,12 @@ fn export_wide_xlsx(
     tables: &BTreeMap<TableKey, TableShards>,
     opts: &ExportOptions,
     transform: &TimeTransform,
+    window: &TimeWindow,
     progress: &dyn Fn(Progress),
     report: &mut ExportReport,
     runtime: &ExportRuntime,
 ) -> Result<(), CoreError> {
-    let (wide, warnings) = prepare_wide(tables, opts, transform, progress, runtime)?;
+    let (wide, warnings) = prepare_wide(tables, opts, transform, window, progress, runtime)?;
     report.warnings.extend(warnings);
     let mut wide = transform.finalize(wide)?;
 

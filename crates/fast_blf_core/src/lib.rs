@@ -1166,6 +1166,33 @@ pub fn convert<'py>(
             TimeFormat::valid_values()
         ))
     })?;
+    // 可选导出时间范围（相对日志起点的秒数，闭区间 [time_start_s, time_end_s]）。
+    let time_start_s: Option<f64> = config_optional(config, "time_start_s", None)?;
+    let time_end_s: Option<f64> = config_optional(config, "time_end_s", None)?;
+    if let Some(start) = time_start_s {
+        if !start.is_finite() || start < 0.0 {
+            return Err(CoreError::bad_config(format!(
+                "config 字段 `time_start_s` 必须是非负有限秒数，收到 {start}"
+            ))
+            .into());
+        }
+    }
+    if let Some(end) = time_end_s {
+        if !end.is_finite() || end < 0.0 {
+            return Err(CoreError::bad_config(format!(
+                "config 字段 `time_end_s` 必须是非负有限秒数，收到 {end}"
+            ))
+            .into());
+        }
+    }
+    if let (Some(start), Some(end)) = (time_start_s, time_end_s) {
+        if end <= start {
+            return Err(CoreError::bad_config(format!(
+                "config 字段 `time_end_s`（{end}）必须大于 `time_start_s`（{start}）"
+            ))
+            .into());
+        }
+    }
 
     // ---------------- 参数转换与校验 ----------------
     let mut dbc_map: BTreeMap<u32, PathBuf> = BTreeMap::new();
@@ -1476,6 +1503,8 @@ pub fn convert<'py>(
             log_path: log_path_raw.as_ref().map(PathBuf::from),
             cancel: Some(throttle.cancel_flag()),
             temp_dir: Some(sink.run_dir().to_path_buf()),
+            time_start_s,
+            time_end_s,
         };
         let export_result = export_with_runtime(&tables, &export_opts, &export_emit, &export_runtime);
 

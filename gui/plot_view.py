@@ -54,12 +54,14 @@ from PySide6.QtWidgets import (
 
 try:
     import computed_expr  # type: ignore
+    import i18n  # type: ignore
     import icons as ui_icons  # type: ignore
     import palettes as color_palettes  # type: ignore
     import theme_tokens  # type: ignore
     import view_tabs  # type: ignore
 except ImportError:
     from gui import computed_expr  # type: ignore
+    from gui import i18n  # type: ignore
     from gui import icons as ui_icons  # type: ignore
     from gui import palettes as color_palettes  # type: ignore
     from gui import theme_tokens  # type: ignore
@@ -3904,13 +3906,13 @@ class PlotCanvas(QWidget):
         is_calc = key.startswith("calc/")
         ch = meta.get("channel")
         msg = str(meta.get("message") or "")
-        src_text = "计算信号" if is_calc else (f"Ch{ch} · {msg}" if ch and msg else msg)
+        src_text = i18n.tr("计算信号") if is_calc else (f"Ch{ch} · {msg}" if ch and msg else msg)
         unit = self.effective_unit(key)
         flt = self._outlier_filters.get(key)
         flt_tag = ""
         if flt:
             rm = int(flt.get("removed") or 0)
-            flt_tag = f"滤-{rm}" if rm > 0 else "已过滤"
+            flt_tag = i18n.tr(f"滤-{rm}") if rm > 0 else i18n.tr("已过滤")
 
         w = float(self.width())
         hdr = QRectF(0.0, rect.top(), w, LANE_HEADER_H)
@@ -4589,7 +4591,7 @@ class PlotCanvas(QWidget):
             painter.setPen(QColor(pal.plot_select_stroke))
             painter.drawText(QRectF(draw_box.left(), draw_box.top() + 4, draw_box.width(), 16),
                              int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop),
-                             "仅缩放时间轴")
+                             i18n.tr("仅缩放时间轴"))
         painter.restore()
 
     # ------------------------------------------------- 固定读数条 ----
@@ -13582,7 +13584,7 @@ class PreviewWorkspace(QWidget):
         self.axis_view_panel.set_reference_lines(rows)
         if hasattr(self, "btn_ref_lines"):
             n_ref = len(rows)
-            self.btn_ref_lines.setText(f"参考线 {n_ref}" if n_ref > 0 else "参考线")
+            self.btn_ref_lines.setText(i18n.tr(f"参考线 {n_ref}" if n_ref > 0 else "参考线"))
             self._position_floating_overlays()
         if self._x_mode == "xy":
             self.xy_canvas.set_reference_lines(self.canvas.reference_lines())
@@ -15680,7 +15682,7 @@ class PreviewWorkspace(QWidget):
         """同步工具栏「开始预览」按钮、取消按钮与空态引导文案。"""
         can_start = bool(kernel_ready and blf_count > 0 and selected_count > 0 and not busy)
         has_data = self.has_data()
-        label = "刷新预览" if has_data else "开始预览"
+        label = i18n.tr("刷新预览" if has_data else "开始预览")
         if hasattr(self.btn_start_preview, "set_idle"):
             if not loading_preview:
                 self.btn_start_preview.set_idle(label)
@@ -15725,6 +15727,23 @@ class PreviewWorkspace(QWidget):
                 "点击下方「开始预览」按需加载波形（支持在右侧「图例 · 已选信号」栏查看 Y 值、改色与按需调样式）"
             )
             self.btn_empty_start.setText(f"开始预览（{selected_count} 个信号）")
+
+        self.btn_empty_start.setText(i18n.tr(self.btn_empty_start.text()))
+        self._empty_text.setText(i18n.tr(self._empty_text.text()))
+        self._empty_sub.setText(i18n.tr(self._empty_sub.text()))
+
+    def apply_language(self) -> None:
+        """按当前语言实时刷新工作区所有控件文案、画布文字与悬浮条定位。"""
+        i18n.translate_widget_tree(self)
+        if hasattr(self, "view_popover"):
+            i18n.translate_widget_tree(self.view_popover)
+        if hasattr(self, "curve_popover"):
+            i18n.translate_widget_tree(self.curve_popover)
+        self.tab_strip.tab_bar.updateGeometry()
+        self.canvas._backing_pixmap = None  # noqa: SLF001
+        self.canvas.update()
+        self.xy_canvas.update()
+        self._position_floating_overlays()
 
     def set_preview_loading_progress(self, fraction: float, text: str = "") -> None:
         if hasattr(self.btn_start_preview, "set_progress"):

@@ -57,6 +57,7 @@ try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path �
         CheckStateDelegate, PLOT_COLOR_ROLE, PLOT_VIS_ROLE, RIGHT_FRAMES_ROLE, RIGHT_META_ROLE,
     )
     import computed_expr
+    import i18n
     import icons as ui_icons
     import palettes as color_palettes
     import presets as preset_store
@@ -77,6 +78,7 @@ except ImportError:  # 作为包导入（gui.main）时
         CheckStateDelegate, PLOT_COLOR_ROLE, PLOT_VIS_ROLE, RIGHT_FRAMES_ROLE, RIGHT_META_ROLE,
     )
     from gui import computed_expr
+    from gui import i18n
     from gui import icons as ui_icons
     from gui import palettes as color_palettes
     from gui import presets as preset_store
@@ -1935,6 +1937,8 @@ class MainWindow(QMainWindow):
         self._closing: bool = False
         #: Step 18/19：预览会话的缓存预算 / 缓存目录（来自 settings.json）/ 预览视图设置。
         self._cache_settings = preset_store.read_settings()
+        i18n.set_language_pref(str(self._cache_settings.get("language") or "auto"))
+        i18n.install_on_app(QApplication.instance())
         self.preview_cache_budget_mb: int = int(
             self._cache_settings.get("cache_budget_mb",
                                      preset_store.DEFAULT_CACHE_BUDGET_MB))
@@ -2057,6 +2061,7 @@ class MainWindow(QMainWindow):
         self._refresh_action_state()
         self._progress_idle()
         self._refresh_theme_visuals()
+        self.apply_language()
         if not KERNEL_READY:
             detail = f"（{CORE_IMPORT_ERROR}）" if CORE_IMPORT_ERROR else ""
             self._notify(f"{KERNEL_MISSING_TEXT}{detail}", level="warning", toast=False)
@@ -3098,6 +3103,76 @@ class MainWindow(QMainWindow):
         tune(self.combo_time_format, currentIndex=0, toolTip=TIME_FORMAT_TOOLTIP)
         v.addWidget(self.combo_time_format)
 
+        # 2.5) 时间范围截取（CANalyzer 风格：按相对秒截取任意片段，可一键填入波形视窗或 A/B 游标）
+        v.addWidget(_sec("时间范围"))
+        tr_box = QFrame(body)
+        tr_box.setObjectName("convertStrategyBox")
+        tr_v = QVBoxLayout(tr_box)
+        tr_v.setContentsMargins(12, 10, 12, 12)
+        tr_v.setSpacing(8)
+
+        self.chk_time_range = QCheckBox("按时间范围截取", tr_box)
+        self.chk_time_range.setChecked(False)
+        self.chk_time_range.setToolTip("仅导出指定相对时间段内的数据（相对日志起点，单位秒）")
+        tr_v.addWidget(self.chk_time_range)
+
+        self._time_range_group = QWidget(tr_box)
+        self._time_range_group.setObjectName("timeRangeSubGroup")
+        trg_v = QVBoxLayout(self._time_range_group)
+        trg_v.setContentsMargins(0, 4, 0, 0)
+        trg_v.setSpacing(6)
+
+        rng_grid = QGridLayout()
+        rng_grid.setContentsMargins(0, 0, 0, 0)
+        rng_grid.setHorizontalSpacing(8)
+        rng_grid.setVerticalSpacing(4)
+        rng_grid.addWidget(_flbl("起始 (s)"), 0, 0)
+        rng_grid.addWidget(_flbl("结束 (s)"), 0, 1)
+
+        self.spin_time_start = QDoubleSpinBox(self._time_range_group)
+        tune(self.spin_time_start, range=(0.0, 9_999_999.0), value=0.0, decimals=3,
+             singleStep=1.0, suffix=" s",
+             toolTip="截取起点（相对日志起点 0.000 s）")
+        rng_grid.addWidget(self.spin_time_start, 1, 0)
+
+        self.spin_time_end = QDoubleSpinBox(self._time_range_group)
+        tune(self.spin_time_end, range=(0.0, 9_999_999.0), value=0.0, decimals=3,
+             singleStep=1.0, suffix=" s", specialValueText="末尾",
+             toolTip="截取终点（0 表示导出至日志末尾）")
+        rng_grid.addWidget(self.spin_time_end, 1, 1)
+        trg_v.addLayout(rng_grid)
+
+        quick_row = QHBoxLayout()
+        quick_row.setContentsMargins(0, 2, 0, 0)
+        quick_row.setSpacing(6)
+        self.btn_range_from_view = QToolButton(self._time_range_group)
+        self.btn_range_from_view.setObjectName("paramsPill")
+        self.btn_range_from_view.setText("取波形视窗")
+        self.btn_range_from_view.setFixedHeight(24)
+        self.btn_range_from_view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.btn_range_from_view.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_range_from_view.setToolTip("自动填入当前波形画布可见时间窗口")
+        quick_row.addWidget(self.btn_range_from_view, 1)
+
+        self.btn_range_from_ab = QToolButton(self._time_range_group)
+        self.btn_range_from_ab.setObjectName("paramsPill")
+        self.btn_range_from_ab.setText("取 A/B 游标")
+        self.btn_range_from_ab.setFixedHeight(24)
+        self.btn_range_from_ab.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.btn_range_from_ab.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_range_from_ab.setToolTip("自动填入波形画布 A/B 双游标之间的时间段")
+        quick_row.addWidget(self.btn_range_from_ab, 1)
+        trg_v.addLayout(quick_row)
+
+        self.lbl_time_range_hint = QLabel("将导出完整时间段", self._time_range_group)
+        self.lbl_time_range_hint.setObjectName("hintLabel")
+        self.lbl_time_range_hint.setWordWrap(True)
+        trg_v.addWidget(self.lbl_time_range_hint)
+
+        self._time_range_group.setVisible(False)
+        tr_v.addWidget(self._time_range_group)
+        v.addWidget(tr_box)
+
         # 3) 时序策略卡片（渐进披露）
         v.addWidget(_sec("时序策略"))
         strat_box = QFrame(body)
@@ -3212,6 +3287,36 @@ class MainWindow(QMainWindow):
         self.chk_reduce_motion.setChecked(theme_tokens.get_reduce_motion())
         self.chk_reduce_motion.setToolTip("立即关闭工作区切换、主题扩散与抽屉滑动动画")
         v.addWidget(self.chk_reduce_motion)
+
+        lbl_lang = QLabel("语言", body)
+        lbl_lang.setObjectName("fieldLabel")
+        v.addWidget(lbl_lang)
+        lang_row = QHBoxLayout()
+        lang_row.setSpacing(6)
+        self.btn_lang_auto = QPushButton("跟随系统", body)
+        self.btn_lang_auto.setObjectName("settingsSegBtn")
+        self.btn_lang_auto.setCheckable(True)
+        self.btn_lang_auto.setFixedHeight(28)
+        self.btn_lang_auto.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self.btn_lang_zh = QPushButton("简体中文", body)
+        self.btn_lang_zh.setObjectName("settingsSegBtn")
+        self.btn_lang_zh.setProperty("i18nSkip", True)
+        self.btn_lang_zh.setCheckable(True)
+        self.btn_lang_zh.setFixedHeight(28)
+        self.btn_lang_zh.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self.btn_lang_en = QPushButton("English", body)
+        self.btn_lang_en.setObjectName("settingsSegBtn")
+        self.btn_lang_en.setProperty("i18nSkip", True)
+        self.btn_lang_en.setCheckable(True)
+        self.btn_lang_en.setFixedHeight(28)
+        self.btn_lang_en.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        lang_row.addWidget(self.btn_lang_auto, 1)
+        lang_row.addWidget(self.btn_lang_zh, 1)
+        lang_row.addWidget(self.btn_lang_en, 1)
+        v.addLayout(lang_row)
 
         v.addWidget(_hdiv())
 
@@ -3430,13 +3535,14 @@ class MainWindow(QMainWindow):
             self.lbl_settings_error.clear()
             self.lbl_settings_error.hide()
             self._refresh_settings_cache_usage()
+            i18n.translate_widget_tree(self.settings_drawer)
         finally:
             self._settings_sync_guard = False
 
     def _refresh_settings_cache_usage(self) -> None:
         raw_dir = self.edit_settings_cache_dir.text().strip() or None
         total_bytes, count = preset_store.cache_dir_usage(raw_dir)
-        self.lbl_settings_cache_usage.setText(f"已占 {human_size(total_bytes)}（{count} 个缓存目录）")
+        i18n.set_text(self.lbl_settings_cache_usage, f"已占 {human_size(total_bytes)}（{count} 个缓存目录）")
         self.btn_settings_clear_cache.setEnabled(count > 0)
 
     def _on_settings_clear_cache(self) -> None:
@@ -4373,6 +4479,11 @@ class MainWindow(QMainWindow):
         self.combo_fill.currentIndexChanged.connect(self._on_fill_changed)
         self.combo_format.currentIndexChanged.connect(lambda _i: self._on_export_option_changed())
         self.combo_time_format.currentIndexChanged.connect(self._on_combo_time_format_changed)
+        self.chk_time_range.toggled.connect(self._on_time_range_changed)
+        self.spin_time_start.valueChanged.connect(lambda _v: self._on_time_range_changed())
+        self.spin_time_end.valueChanged.connect(lambda _v: self._on_time_range_changed())
+        self.btn_range_from_view.clicked.connect(self._fill_time_range_from_view)
+        self.btn_range_from_ab.clicked.connect(self._fill_time_range_from_ab)
 
         # 全局设置抽屉
         self.settings_drawer.visibility_changed.connect(self._on_settings_drawer_visibility_changed)
@@ -4382,6 +4493,9 @@ class MainWindow(QMainWindow):
             lambda: self._on_settings_theme_clicked(theme_tokens.LIGHT_MODE))
         self.btn_settings_dark.clicked.connect(
             lambda: self._on_settings_theme_clicked(theme_tokens.DARK_MODE))
+        self.btn_lang_auto.clicked.connect(lambda: self.set_language_mode("auto", persist=True))
+        self.btn_lang_zh.clicked.connect(lambda: self.set_language_mode("zh", persist=True))
+        self.btn_lang_en.clicked.connect(lambda: self.set_language_mode("en", persist=True))
         self.chk_reduce_motion.toggled.connect(self._on_reduce_motion_toggled)
         self.chk_restore_workspace.toggled.connect(self._on_restore_workspace_toggled)
         self.chk_frequent_signals.toggled.connect(self._on_frequent_signals_toggled)
@@ -4638,8 +4752,118 @@ class MainWindow(QMainWindow):
             checked, _total = self._visible_signal_states()
         fmt = FORMAT_CHOICES[max(0, self.combo_format.currentIndex())][1].upper()
         split_txt = "按报文拆表" if self.chk_split.isChecked() else "单张宽表"
-        self.lbl_export_estimate.setText(
-            f"{files} 个 BLF 文件 · 已选 {checked} 个信号\n{fmt} · {split_txt}")
+        lines = [f"{files} 个 BLF 文件 · 已选 {checked} 个信号", f"{fmt} · {split_txt}"]
+        t_start, t_end = self._export_time_range()
+        if hasattr(self, "chk_time_range") and self.chk_time_range.isChecked():
+            s_str = f"{(t_start or 0.0):.3f}s"
+            e_str = f"{t_end:.3f}s" if t_end is not None else "末尾"
+            if t_end is not None and t_start is not None and t_end > t_start:
+                lines.append(f"截取 {s_str} – {e_str} (Δ {t_end - t_start:.3f}s)")
+            else:
+                lines.append(f"截取 {s_str} – {e_str}")
+        i18n.set_text(self.lbl_export_estimate, "\n".join(lines))
+
+    def set_language_mode(self, pref: str, *, persist: bool = True) -> None:
+        """切换界面语言（``auto`` / ``zh`` / ``en``），实时刷新整个主窗口并按需写入设置。"""
+        i18n.set_language_pref(pref)
+        if persist:
+            try:
+                cur = preset_store.read_settings()
+                cur["language"] = i18n.get_language_pref()
+                preset_store.save_settings(cur)
+                self._cache_settings = cur
+            except Exception:  # noqa: BLE001
+                pass
+        self.apply_language()
+
+    def apply_language(self) -> None:
+        """实时同步主窗口、波形工作区与设置抽屉的全部文案至当前语言。"""
+        pref = i18n.get_language_pref()
+        for btn, key in (
+            (getattr(self, "btn_lang_auto", None), "auto"),
+            (getattr(self, "btn_lang_zh", None), "zh"),
+            (getattr(self, "btn_lang_en", None), "en"),
+        ):
+            if btn is not None:
+                btn.blockSignals(True)
+                btn.setChecked(pref == key)
+                btn.blockSignals(False)
+        i18n.translate_widget_tree(self)
+        if hasattr(self, "preview_workspace"):
+            self.preview_workspace.apply_language()
+        self._sync_export_estimate()
+        if hasattr(self, "mode_switch"):
+            self.mode_switch.updateGeometry()
+            self.mode_switch.update()
+
+    def _export_time_range(self) -> tuple[float | None, float | None]:
+        """返回导出截取时间段 ``(time_start_s, time_end_s)``（相对日志起点秒数；未勾选返回 ``(None, None)``）。"""
+        if not hasattr(self, "chk_time_range") or not self.chk_time_range.isChecked():
+            return None, None
+        start = float(self.spin_time_start.value())
+        end_raw = float(self.spin_time_end.value())
+        t_start = start if start > 0.0 else 0.0
+        t_end = end_raw if end_raw > 0.0 else None
+        return t_start, t_end
+
+    def _on_time_range_changed(self, _checked: bool = False) -> None:
+        if not hasattr(self, "chk_time_range"):
+            return
+        enabled = bool(self.chk_time_range.isChecked())
+        self._time_range_group.setVisible(enabled)
+        if enabled:
+            t_start, t_end = self._export_time_range()
+            if t_end is not None and t_start is not None and t_end <= t_start:
+                hint_zh = "结束时间须大于起始时间（或设为 0 表示到末尾）"
+            elif t_end is not None and t_start is not None:
+                hint_zh = f"截取区间：{t_start:.3f} s → {t_end:.3f} s（时长 {t_end - t_start:.3f} s）"
+            elif t_start and t_start > 0.0:
+                hint_zh = f"从 {t_start:.3f} s 导出至日志末尾"
+            else:
+                hint_zh = "请输入起止相对秒数，或一键取自波形视图"
+            i18n.set_text(self.lbl_time_range_hint, hint_zh)
+        self._on_export_option_changed()
+
+    def _canvas_t_to_relative_s(self, val: float) -> float:
+        """将画布坐标时间（支持 relative_s / relative_ms / absolute / unix_s）换算为相对日志起点的秒数。"""
+        canvas = self.preview_workspace.canvas
+        full0 = float(canvas._full[0])  # noqa: SLF001
+        delta = float(val) - full0
+        if getattr(canvas, "_time_format", "relative_s") == "relative_ms":
+            delta /= 1000.0
+        return max(0.0, round(delta, 3))
+
+    def _fill_time_range_from_view(self) -> None:
+        if not self.preview_workspace.has_data():
+            self._notify("请先在波形视图加载数据后再填入视窗范围", level="info", toast=True, duration_ms=2600)
+            return
+        v0, v1 = self.preview_workspace.canvas._view  # noqa: SLF001
+        s0 = self._canvas_t_to_relative_s(min(v0, v1))
+        s1 = self._canvas_t_to_relative_s(max(v0, v1))
+        if s1 <= s0:
+            self._notify("当前波形视窗跨度过小，无法填入", level="warning", toast=True, duration_ms=2600)
+            return
+        self.chk_time_range.setChecked(True)
+        self.spin_time_start.setValue(s0)
+        self.spin_time_end.setValue(s1)
+        self._on_time_range_changed()
+
+    def _fill_time_range_from_ab(self) -> None:
+        canvas = self.preview_workspace.canvas
+        ca = getattr(canvas, "_cursor_a", None)
+        cb = getattr(canvas, "_cursor_b", None)
+        if not self.preview_workspace.has_data() or ca is None or cb is None:
+            self._notify("请先在波形视图开启并放置 A/B 双游标", level="info", toast=True, duration_ms=2600)
+            return
+        s0 = self._canvas_t_to_relative_s(min(float(ca), float(cb)))
+        s1 = self._canvas_t_to_relative_s(max(float(ca), float(cb)))
+        if s1 <= s0:
+            self._notify("A/B 游标时间重合，请拉开游标间距", level="warning", toast=True, duration_ms=2600)
+            return
+        self.chk_time_range.setChecked(True)
+        self.spin_time_start.setValue(s0)
+        self.spin_time_end.setValue(s1)
+        self._on_time_range_changed()
 
     def _on_export_option_changed(self) -> None:
         if hasattr(self, "btn_convert") and self.btn_convert.state() == "done":
@@ -5446,7 +5670,8 @@ class MainWindow(QMainWindow):
 
     # --------------------------------------------------------- 配置预设 ----
     def current_export_policy(self) -> dict:
-        """当前导出策略（6 个字段），与配置里的 ``export`` 完全同构（B3）。"""
+        """当前导出策略（含可选时间范围截取），与配置里的 ``export`` 完全同构（B3）。"""
+        t_start, t_end = self._export_time_range()
         return {
             "split_by_message": bool(self.chk_split.isChecked()),
             "resample_hz": RESAMPLE_CHOICES[max(0, self.combo_resample.currentIndex())][1],
@@ -5454,6 +5679,8 @@ class MainWindow(QMainWindow):
             "time_format": self._current_time_format(),
             "fill_policy": self._fill_policy(),
             "ffill_max_gap_ms": self._fill_gap_ms(),
+            "time_start_s": t_start,
+            "time_end_s": t_end,
         }
 
     def _fill_gap_ms(self) -> float | None:
@@ -5485,6 +5712,16 @@ class MainWindow(QMainWindow):
         gap = export.get("ffill_max_gap_ms")
         self.spin_fill_gap.setValue(float(gap) if isinstance(gap, (int, float))
                                     and not isinstance(gap, bool) and gap > 0 else 0.0)
+        if hasattr(self, "chk_time_range"):
+            ts = export.get("time_start_s")
+            te = export.get("time_end_s")
+            has_ts = isinstance(ts, (int, float)) and not isinstance(ts, bool) and float(ts) >= 0.0
+            has_te = isinstance(te, (int, float)) and not isinstance(te, bool) and float(te) > 0.0
+            active = bool(has_ts or has_te)
+            self.chk_time_range.setChecked(active)
+            self.spin_time_start.setValue(float(ts) if has_ts else 0.0)
+            self.spin_time_end.setValue(float(te) if has_te else 0.0)
+            self._on_time_range_changed()
         self._sync_fill_hint()
         self._sync_convert_params_summary()
 
@@ -8011,14 +8248,13 @@ class MainWindow(QMainWindow):
             try:
                 checkbox.setTristate(True)
                 checkbox.setCheckState(state)
-                checkbox.setText(f"全选（{checked}/{total}）")
+                i18n.set_text(checkbox, f"全选（{checked}/{total}）")
             finally:
                 checkbox.blockSignals(False)
-        chip_text = f"已选 · {checked}"
         for chip_name in ("btn_only_checked", "preview_btn_only_checked"):
             chip = getattr(self, chip_name, None)
             if chip is not None:
-                chip.setText(chip_text)
+                i18n.set_text(chip, f"已选 · {checked}")
         self._sync_export_estimate(checked=checked)
 
     def _set_visible_checked(self, checked: bool) -> None:
@@ -8340,6 +8576,15 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "缺少输入或信号",
                                     "请先添加 .blf 文件，并在右侧勾选要导出的报文/信号。")
             return
+        time_start_s, time_end_s = self._export_time_range()
+        if (time_start_s is not None and time_end_s is not None
+                and time_end_s <= time_start_s):
+            if not self.quiet_dialogs:
+                QMessageBox.warning(
+                    self, "时间范围无效",
+                    f"截取结束时间（{time_end_s:.3f} s）必须大于起始时间（{time_start_s:.3f} s）。"
+                )
+            return
         if out_dir is None:
             default_out = self._pref_dir("last_out_dir", str(Path(self.entries[0].path).parent))
             out_dir = QFileDialog.getExistingDirectory(self, "选择输出目录", default_out)
@@ -8363,6 +8608,9 @@ class MainWindow(QMainWindow):
             # Step 14：填充方式与最大保持时长（0 → None）；不再写兼容字段 `ffill`。
             "fill_policy": self._fill_policy(),
             "ffill_max_gap_ms": self._fill_gap_ms(),
+            # v1.0：可选时间范围截取（相对日志起点秒数，None 表示不限）。
+            "time_start_s": time_start_s,
+            "time_end_s": time_end_s,
             # Step 22：日志路径交给 Rust 侧写 phase 2 预检与 panic（窗口化 exe 必看）。
             "log_path": str(log_path()),
         }

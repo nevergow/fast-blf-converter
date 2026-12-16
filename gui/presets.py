@@ -35,10 +35,13 @@ DEFAULT_EXPORT = {
     "time_format": "relative_s",
     "fill_policy": "hold",
     "ffill_max_gap_ms": None,
+    "time_start_s": None,
+    "time_end_s": None,
 }
 EXPORT_FORMATS = ("csv", "parquet", "xlsx")
 TIME_FORMATS = ("relative_s", "relative_ms", "absolute", "unix_s")
 FILL_POLICIES = ("none", "hold", "linear")
+LANGUAGE_MODES = ("auto", "zh", "en")
 
 #: 缓存设置（Step 19 C1）：``<config_dir>/settings.json``。与预设分离，不参与预设扫描。
 SETTINGS_FILENAME = "settings.json"
@@ -48,7 +51,7 @@ LAST_WORKSPACE_FILENAME = "last_workspace.v1"
 DEFAULT_CACHE_BUDGET_MB = 2048
 CACHE_BUDGET_MIN_MB = 32
 CACHE_BUDGET_MAX_MB = 8192
-DEFAULT_SETTINGS = {"cache_budget_mb": DEFAULT_CACHE_BUDGET_MB, "cache_dir": None}
+DEFAULT_SETTINGS = {"cache_budget_mb": DEFAULT_CACHE_BUDGET_MB, "cache_dir": None, "language": "auto"}
 
 
 class PresetError(Exception):
@@ -216,6 +219,29 @@ def _coerce_export(raw) -> tuple[dict, list[str]]:
             export["ffill_max_gap_ms"] = float(gap)
         else:
             warnings.append(f"最大保持时长 {gap!r} 非法，已回落为 None（不限）")
+    if "time_start_s" in raw:
+        val = raw.get("time_start_s")
+        if val is None:
+            export["time_start_s"] = None
+        elif (isinstance(val, (int, float)) and not isinstance(val, bool)
+              and math.isfinite(float(val)) and float(val) >= 0.0):
+            export["time_start_s"] = float(val)
+        else:
+            warnings.append(f"截取起始时间 {val!r} 非法，已回落为 None")
+    if "time_end_s" in raw:
+        val = raw.get("time_end_s")
+        if val is None:
+            export["time_end_s"] = None
+        elif (isinstance(val, (int, float)) and not isinstance(val, bool)
+              and math.isfinite(float(val)) and float(val) >= 0.0):
+            export["time_end_s"] = float(val)
+        else:
+            warnings.append(f"截取结束时间 {val!r} 非法，已回落为 None")
+    if (export["time_start_s"] is not None and export["time_end_s"] is not None
+            and export["time_end_s"] <= export["time_start_s"]):
+        warnings.append("截取结束时间不大于起始时间，已重置为全量导出")
+        export["time_start_s"] = None
+        export["time_end_s"] = None
     return export, warnings
 
 
@@ -332,6 +358,12 @@ def _coerce_settings(raw) -> tuple[dict, list[str]]:
             settings["cache_dir"] = str(Path(value).expanduser())
         else:
             warnings.append(f"缓存目录 {value!r} 非法，已回落为系统临时目录")
+    if "language" in raw:
+        lang = str(raw.get("language") or "auto").strip().lower()
+        if lang in LANGUAGE_MODES:
+            settings["language"] = lang
+        else:
+            settings["language"] = "auto"
     return settings, warnings
 
 

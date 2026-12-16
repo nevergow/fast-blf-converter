@@ -14,8 +14,6 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-if str(ROOT / "gui") not in sys.path:
-    sys.path.insert(0, str(ROOT / "gui"))
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -264,4 +262,277 @@ def test_v100_convert_page_docked_config_and_format_tiles(qapp, tmp_path: Path, 
         qapp.processEvents()
         assert win._format_tiles[2].isChecked() is True
     finally:
+        win.close()
+
+
+def test_v100_export_time_range_slicing(qapp, tmp_path: Path, monkeypatch) -> None:
+    """CANalyzer 风格时间范围截取：Rust 拆表/宽表重采样/参数校验 + GUI 波形视窗/AB 游标一键填入 + 预设持久化。"""
+    import csv
+    import fast_blf_core as core
+    from gui import presets as preset_store
+
+    blf_path = str(ROOT / "fixtures" / "multi_channel.blf")
+    dbc_path = str(ROOT / "fixtures" / "demo.dbc")
+    selected = {"1": {"VehSpd": ["Spd"], "BattTemp": ["Temp1"]}}
+
+    # 1) 全量导出基线，拿到实际时间跨度
+    out_full = tmp_path / "full"
+    rep_full = core.convert(
+        {
+            "blf_paths": [blf_path],
+            "dbc_by_channel": {1: dbc_path},
+            "selected": selected,
+            "split_by_message": True,
+            "resample_hz": None,
+            "export_format": "csv",
+            "out_dir": str(out_full),
+            "temp_dir": str(tmp_path / "tmp_full"),
+            "time_format": "relative_s",
+        },
+        None,
+    )
+    assert rep_full["ok"] is True
+    veh_full = next(t for t in rep_full["tables"] if "VehSpd" in t["name"])
+    with open(veh_full["path"], "r", encoding="utf-8") as fh:
+        full_ts = [float(r["timestamp"]) for r in csv.DictReader(fh)]
+    assert len(full_ts) >= 10
+    mid_lo = round(full_ts[len(full_ts) // 4], 4)
+    mid_hi = round(full_ts[(len(full_ts) * 3) // 4], 4)
+    assert mid_hi > mid_lo
+
+    # 2) 拆表截取 [mid_lo, mid_hi]：所有导出行时间戳严格落入闭区间内，行数显著减少
+    out_slice = tmp_path / "slice_split"
+    rep_slice = core.convert(
+        {
+            "blf_paths": [blf_path],
+            "dbc_by_channel": {1: dbc_path},
+            "selected": selected,
+            "split_by_message": True,
+            "resample_hz": None,
+            "export_format": "csv",
+            "out_dir": str(out_slice),
+            "temp_dir": str(tmp_path / "tmp_slice"),
+            "time_format": "relative_s",
+            "time_start_s": mid_lo,
+            "time_end_s": mid_hi,
+        },
+        None,
+    )
+    assert rep_slice["ok"] is True
+    veh_slice = next(t for t in rep_slice["tables"] if "VehSpd" in t["name"])
+    with open(veh_slice["path"], "r", encoding="utf-8") as fh:
+        slice_ts = [float(r["timestamp"]) for r in csv.DictReader(fh)]
+    assert 0 < len(slice_ts) < len(full_ts)
+    assert min(slice_ts) >= mid_lo - 1e-6
+    assert max(slice_ts) <= mid_hi + 1e-6
+
+    # 3) 宽表重采样截取：网格严格限定在 [mid_lo, mid_hi]，起始边界 ZOH 保持非空
+    out_wide = tmp_path / "slice_wide"
+    rep_wide = core.convert(
+        {
+            "blf_paths": [blf_path],
+            "dbc_by_channel": {1: dbc_path},
+            "selected": selected,
+            "split_by_message": False,
+            "resample_hz": 20.0,
+            "fill_policy": "hold",
+            "export_format": "csv",
+            "out_dir": str(out_wide),
+            "temp_dir": str(tmp_path / "tmp_wide"),
+            "time_format": "relative_s",
+            "time_start_s": mid_lo,
+            "time_end_s": mid_hi,
+        },
+        None,
+    )
+    assert rep_wide["ok"] is True
+    wide_tbl = rep_wide["tables"][0]
+    with open(wide_tbl["path"], "r", encoding="utf-8") as fh:
+        wide_rows = list(csv.DictReader(fh))
+    assert len(wide_rows) >= 2
+    assert abs(float(wide_rows[0]["timestamp"]) - mid_lo) < 1e-4
+    assert float(wide_rows[-1]["timestamp"]) <= mid_hi + 1e-4
+    assert wide_rows[0]["Spd"] != ""  # 起点处由前值 ZOH 保持，非空
+
+    # 4) 非法时间范围（end <= start）与空交集返回结构化 CoreError
+    with pytest.raises(Exception, match="BAD_CONFIG"):
+        core.convert(
+            {
+                "blf_paths": [blf_path],
+                "dbc_by_channel": {1: dbc_path},
+                "selected": selected,
+                "split_by_message": True,
+                "resample_hz": None,
+                "export_format": "csv",
+                "out_dir": str(tmp_path / "bad"),
+                "temp_dir": str(tmp_path / "tmp_bad"),
+                "time_start_s": 5.0,
+                "time_end_s": 2.0,
+            },
+            None,
+        )
+    with pytest.raises(Exception, match="EMPTY_RESULT"):
+        core.convert(
+            {
+                "blf_paths": [blf_path],
+                "dbc_by_channel": {1: dbc_path},
+                "selected": selected,
+                "split_by_message": True,
+                "resample_hz": None,
+                "export_format": "csv",
+                "out_dir": str(tmp_path / "empty"),
+                "temp_dir": str(tmp_path / "tmp_empty"),
+                "time_start_s": 9999.0,
+                "time_end_s": 10010.0,
+            },
+            None,
+        )
+
+    # 5) GUI 控件、波形视窗 / A-B 游标一键填入与预设往返持久化
+    win = _make_window(tmp_path, monkeypatch)
+    try:
+        ws = win.preview_workspace
+        ws.set_static_data(
+            {
+                "t_min": 10.0, "t_max": 30.0, "t_min_str": "", "t_max_str": "",
+                "series": [
+                    {"channel": 1, "message": "EEC1", "signal": "EngSpeed", "unit": "rpm",
+                     "t": [10.0, 20.0, 30.0], "min": [800.0, 2000.0, 1200.0],
+                     "max": [800.0, 2000.0, 1200.0], "mean": [800.0, 2000.0, 1200.0]},
+                ],
+            },
+            settings={"mode": "lanes"},
+        )
+        ws.canvas.set_ab_mode(True)
+        ws.canvas._cursor_a = 14.5
+        ws.canvas._cursor_b = 22.0
+        win.switch_workspace("convert", animate=False)
+        win.show()
+        qapp.processEvents()
+
+        assert win.chk_time_range.isChecked() is False
+        assert win._export_time_range() == (None, None)
+
+        win.btn_range_from_ab.click()
+        qapp.processEvents()
+        assert win.chk_time_range.isChecked() is True
+        assert win._export_time_range() == (4.5, 12.0)
+
+        pol = win.current_export_policy()
+        assert pol["time_start_s"] == 4.5
+        assert pol["time_end_s"] == 12.0
+        saved = preset_store.save_preset("slice_test", {}, {}, pol)
+        loaded = preset_store.read_preset(saved)
+        assert loaded.export["time_start_s"] == 4.5
+        assert loaded.export["time_end_s"] == 12.0
+    finally:
+        win.close()
+
+
+def test_v100_i18n_auto_locale_and_zero_cjk_leak(qapp, tmp_path: Path, monkeypatch) -> None:
+    """客户端系统语言自动选择 + 实时切换中英文 + 英文模式全界面零中文残留审计。"""
+    from PySide6.QtWidgets import (
+        QAbstractButton, QComboBox, QDoubleSpinBox, QLabel, QLineEdit, QTreeWidget,
+    )
+    from gui import i18n
+
+    # 1) 环境变量与系统语言自动检测
+    monkeypatch.setenv("FBC_LANG", "en")
+    assert i18n.detect_system_language() == "en"
+    assert i18n.current_language() == "en"
+    monkeypatch.setenv("FBC_LANG", "zh")
+    assert i18n.detect_system_language() == "zh"
+    monkeypatch.delenv("FBC_LANG", raising=False)
+
+    # 模拟非中文系统 locale（例如 en_US）→ 自动选择英文
+    class _FakeLocaleEn:
+        def uiLanguages(self):  # noqa: N802
+            return ["en-US", "en"]
+
+        def name(self):
+            return "en_US"
+
+    monkeypatch.setattr(i18n.QLocale, "system", staticmethod(lambda: _FakeLocaleEn()))
+    assert i18n.detect_system_language() == "en"
+
+    # 模拟中文系统 locale（zh_CN）→ 自动选择简体中文
+    class _FakeLocaleZh:
+        def uiLanguages(self):  # noqa: N802
+            return ["zh-Hans-CN", "zh-CN"]
+
+        def name(self):
+            return "zh_CN"
+
+    monkeypatch.setattr(i18n.QLocale, "system", staticmethod(lambda: _FakeLocaleZh()))
+    assert i18n.detect_system_language() == "zh"
+
+    # 2) 主窗口热切换至英文模式并执行全量可见控件零中文残留审计
+    win = _make_window(tmp_path, monkeypatch)
+    try:
+        win.resize(1360, 840)
+        win.set_language_mode("en", persist=False)
+        win.show()
+        qapp.processEvents()
+
+        leaks: list[str] = []
+
+        def _audit_visible(tag: str) -> None:
+            for w in win.findChildren(QAbstractButton):
+                if w.isVisible() and not w.property("i18nSkip"):
+                    if i18n.has_cjk(w.text()):
+                        leaks.append(f"[{tag}] Button {w.objectName()}: {w.text()!r}")
+            for w in win.findChildren(QLabel):
+                if w.isVisible() and not w.property("i18nSkip"):
+                    if i18n.has_cjk(w.text()):
+                        leaks.append(f"[{tag}] Label {w.objectName()}: {w.text()!r}")
+            for w in win.findChildren(QLineEdit):
+                if w.isVisible() and i18n.has_cjk(w.placeholderText()):
+                    leaks.append(f"[{tag}] Placeholder {w.objectName()}: {w.placeholderText()!r}")
+            for w in win.findChildren(QComboBox):
+                if w.isVisible():
+                    for idx in range(w.count()):
+                        if i18n.has_cjk(w.itemText(idx)):
+                            leaks.append(f"[{tag}] Combo {w.objectName()}[{idx}]: {w.itemText(idx)!r}")
+            for w in win.findChildren(QDoubleSpinBox):
+                if w.isVisible() and i18n.has_cjk(w.specialValueText()):
+                    leaks.append(f"[{tag}] Spin {w.objectName()}: {w.specialValueText()!r}")
+            for w in win.findChildren(QTreeWidget):
+                if w.isVisible() and w.headerItem() is not None:
+                    for col in range(w.columnCount()):
+                        txt = w.headerItem().text(col)
+                        if i18n.has_cjk(txt):
+                            leaks.append(f"[{tag}] TreeHdr {w.objectName()}[{col}]: {txt!r}")
+
+        # 审计波形页（含展开侧栏）
+        win.switch_workspace("preview", animate=False)
+        win._set_preview_sidebar_open(True, animate=False)
+        qapp.processEvents()
+        _audit_visible("preview")
+        assert win.btn_source_pill.text() == "Sources"
+        assert win.mode_switch._items[0][1] == "Waveform"
+
+        # 审计批量导出页（含展开时间范围 + 宽表重采样 + ProgressButton）
+        win.switch_workspace("convert", animate=False)
+        win.chk_time_range.setChecked(True)
+        win.chk_split.setChecked(False)
+        qapp.processEvents()
+        _audit_visible("convert")
+        assert win.chk_time_range.text() == "Slice by time range"
+        assert win.btn_convert._display_text == "Start Export"
+
+        # 审计设置抽屉
+        win.btn_settings.click()
+        qapp.processEvents()
+        _audit_visible("settings")
+        win._close_settings_drawer()
+
+        assert leaks == [], f"English UI leaked Chinese text:\n" + "\n".join(leaks)
+
+        # 切回中文模式验证完美还原
+        win.set_language_mode("zh", persist=False)
+        qapp.processEvents()
+        assert win.btn_source_pill.text() == "数据源"
+        assert win.chk_time_range.text() == "按时间范围截取"
+    finally:
+        i18n.set_language_pref("zh")
         win.close()

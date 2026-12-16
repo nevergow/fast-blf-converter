@@ -107,11 +107,13 @@ class ModeSwitch(QWidget):
 
     def sizeHint(self) -> QSize:  # noqa: N802
         n = max(1, len(self._items))
-        return QSize(max(108, 54 * n), 28)
+        fm = self.fontMetrics()
+        max_lbl = max((fm.horizontalAdvance(str(lbl)) for _k, lbl in self._items), default=32)
+        seg_w = max(54, max_lbl + 22)
+        return QSize(max(108, seg_w * n + 8), 28)
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802
-        n = max(1, len(self._items))
-        return QSize(max(96, 48 * n), 28)
+        return self.sizeHint()
 
     def current_key(self) -> str:
         return self._items[self._index][0]
