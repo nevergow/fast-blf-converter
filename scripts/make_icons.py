@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""生成 Fast BLF Converter 精密仪控应用图标（方案 A：Carbon Dark + 信号朱砂红脉冲箭头）。
+"""生成 Fast BLF Converter v1.0.0 精密示波器应用图标（浅色 Alabaster + 深色 Anodized Charcoal 双版本）。
 
-设计原则（对齐 ``gui/theme_tokens.py`` 的 Carbon Dark / Ceramic Light 品牌体系）：
-* **圆角碳黑底板（Squircle）**：暖碳黑渐变（#262421 → #111110）+ 暖灰微高光内描边 +
-  透明外安全边距，在浅色壁纸、白色资源管理器、深色任务栏和 macOS Dock 上均有清晰轮廓；
-* **极简几何主体（≤3 组粗元素，零噪点、零小字）**：
-  1. 信号朱砂红（#F06A4A → #B8381E）脉冲波形快进箭头（示波信号 + 高速转换）；
-  2. 右侧暖瓷白（#F2EFE9）规整结构化数据条（按报文拆表 / 多通道输出）；
-* **分尺寸像素优化（非大图硬裁）**：
-  * ``48..1024px``（桌面 / 资源管理器 / Dock 主稿）：完整 3 条数据条 + 精细高光；
-  * ``32px``（任务栏中图）：增大图形占空比 + 加粗线条 + 2 条高辨识数据条；
-  * ``16..24px``（标题栏 / 小任务栏）：超粗脉冲快进箭头占满核心视野，16px 下依然刀刻般清晰。
+设计原则（对齐 ``gui/theme_tokens.py`` 的 Alabaster & Graphite / Anodized Charcoal 视觉语言）：
+* **双版本自适应（白天 / 夜间主题实时切换）**：
+  * 浅色版（``icon_light.png`` / ``icons_light/``）：象牙白圆角方板 + 哑光炭黑主曲线 + 普鲁士蓝次曲线 + 瑞士陶红游标；
+  * 深色版（``icon.png`` / ``icons/``）：阳极炭黑圆角方板 + 暖钛白主曲线 + 柔和普鲁士蓝次曲线 + 暖陶红游标；
+* **解析级精确交点**：主/次平滑双曲线由解析函数定义，瑞士陶红垂直游标穿过 ``u = 0.62``，游标交点圆心与曲线解析值严格对齐；
+* **分尺寸光学优化（非大图硬裁）**：
+  * ``48..1024px``（桌面 / 资源管理器 / Dock 主稿）：完整双曲线 + 细微泳道参考线 + 顶部游标手柄 + 双精确交点；
+  * ``32px``（任务栏中图）：加粗双曲线 + 游标与主交点，省略参考线与顶帽保持通透；
+  * ``16..24px``（标题栏 / 小任务栏）：加粗主曲线 + 粗陶红游标 + 醒目主交点 + 高对比描边，极小尺寸依旧锐利可辨。
 
 派生全部同步产物：
-* ``gui/assets/icon.png``                     —— 512×512 主图标
-* ``gui/assets/icon.ico``                     —— 运行期多尺寸 ICO（Windows 标题栏/任务栏保真）
-* ``gui/assets/icons/icon_<size>.png``        —— 16/24/32/48/64/128/256 多尺寸运行期 PNG
-* ``packaging/icon.ico``                      —— Windows exe 资源图标（PyInstaller ``EXE(icon=...)``）
-* ``packaging/icon.icns``                     —— macOS 应用图标（``iconutil`` 生成）
+* ``gui/assets/icon.png`` / ``icon_light.png``                 —— 512×512 深/浅色主图标
+* ``gui/assets/icon.ico`` / ``icon_light.ico``                 —— 运行期多尺寸 ICO（深/浅色）
+* ``gui/assets/icons/`` / ``gui/assets/icons_light/``          —— 16/24/32/48/64/128/256 多尺寸运行期 PNG
+* ``packaging/icon.ico``                                       —— Windows exe 资源图标（PyInstaller ``EXE(icon=...)``）
+* ``packaging/icon.icns``                                      —— macOS 应用图标（``iconutil`` 生成）
+* ``docs/assets/banner-v2*.png``                               —— GitHub README 浅/深 × 中/英四版 Hero 横幅
 
 依赖：Pillow（**仅开发期**使用，不进入运行期依赖）。
 
@@ -41,6 +41,9 @@ ROOT = Path(__file__).resolve().parent.parent
 RUNTIME_PNG = ROOT / "gui" / "assets" / "icon.png"
 RUNTIME_ICO = ROOT / "gui" / "assets" / "icon.ico"
 RUNTIME_SIZES_DIR = ROOT / "gui" / "assets" / "icons"
+RUNTIME_LIGHT_PNG = ROOT / "gui" / "assets" / "icon_light.png"
+RUNTIME_LIGHT_ICO = ROOT / "gui" / "assets" / "icon_light.ico"
+RUNTIME_LIGHT_SIZES_DIR = ROOT / "gui" / "assets" / "icons_light"
 PKG_ICO = ROOT / "packaging" / "icon.ico"
 PKG_ICNS = ROOT / "packaging" / "icon.icns"
 
@@ -86,27 +89,22 @@ def _superellipse_points(cx: float, cy: float, rx: float, ry: float,
     return pts
 
 
-def _make_diagonal_gradient(size: int, top_left: tuple[int, int, int],
-                            bottom_right: tuple[int, int, int]):
-    """生成对角线性渐变 RGB 图像（快速向量化列插值）。"""
+def _make_vertical_gradient(size: int, top_rgb: tuple[int, int, int],
+                            bot_rgb: tuple[int, int, int]):
+    """生成纵向平滑渐变 RGBA 图像（用于精密阳极铝/象牙陶瓷底板）。"""
     Image, _, _, _ = _pil()
-    # 先在 256×256 采样空间生成平滑渐变，再双线性放大，毫秒级且无色带。
-    g = 256
-    grad = Image.new("RGB", (g, g))
-    px = grad.load()
-    r0, g0, b0 = top_left
-    r1, g1, b1 = bottom_right
-    denom = float(2 * (g - 1))
-    for y in range(g):
-        for x in range(g):
-            t = (x * 0.85 + y * 1.15) / denom
-            t = max(0.0, min(1.0, t))
-            px[x, y] = (
-                int(round(r0 + (r1 - r0) * t)),
-                int(round(g0 + (g1 - g0) * t)),
-                int(round(b0 + (b1 - b0) * t)),
-            )
-    return grad.resize((size, size), Image.BILINEAR)
+    grad = Image.new("RGB", (1, size))
+    r0, g0, b0 = top_rgb
+    r1, g1, b1 = bot_rgb
+    denom = float(max(1, size - 1))
+    for y in range(size):
+        t = y / denom
+        grad.putpixel((0, y), (
+            int(round(r0 + (r1 - r0) * t)),
+            int(round(g0 + (g1 - g0) * t)),
+            int(round(b0 + (b1 - b0) * t)),
+        ))
+    return grad.resize((size, size), Image.NEAREST).convert("RGBA")
 
 
 def _draw_thick_polyline(draw, points: list[tuple[float, float]], width: float,
@@ -116,242 +114,204 @@ def _draw_thick_polyline(draw, points: list[tuple[float, float]], width: float,
     for (x0, y0), (x1, y1) in zip(points, points[1:]):
         dx, dy = x1 - x0, y1 - y0
         length = math.hypot(dx, dy)
-        if length <= 1e-6:
-            continue
-        nx, ny = -dy / length * radius, dx / length * radius
-        quad = [
-            (x0 + nx, y0 + ny),
-            (x1 + nx, y1 + ny),
-            (x1 - nx, y1 - ny),
-            (x0 - nx, y0 - ny),
-        ]
-        draw.polygon(quad, fill=fill)
-    for x, y in points:
+        if length > 1e-6:
+            nx, ny = -dy / length * radius, dx / length * radius
+            quad = [
+                (x0 + nx, y0 + ny),
+                (x1 + nx, y1 + ny),
+                (x1 - nx, y1 - ny),
+                (x0 - nx, y0 - ny),
+            ]
+            draw.polygon(quad, fill=fill)
+        draw.ellipse((x0 - radius, y0 - radius, x0 + radius, y0 + radius), fill=fill)
+    if points:
+        x, y = points[-1]
         draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=fill)
 
 
-def _draw_capsule(draw, x0: float, y0: float, x1: float, y1: float,
-                  fill: int | tuple[int, ...]) -> None:
-    """绘制水平圆头胶囊条。"""
-    r = (y1 - y0) / 2.0
-    draw.rounded_rectangle((x0, y0, x1, y1), radius=r, fill=fill)
+def _scope_curve1_v(u: float, *, tiny: bool = False) -> float:
+    """主舒展拱形波形解析函数（u ∈ [0.12, 0.88]），保证游标交点数学精确。"""
+    t = (u - 0.12) / 0.76
+    if tiny:
+        return 0.66 - 0.34 * math.sin(t * math.pi * 1.06)
+    return 0.60 - 0.27 * math.sin(t * math.pi * 1.08) * (0.82 + 0.18 * math.sin(t * math.pi))
 
 
-def render_icon(target_size: int):
-    """按目标尺寸参数化超采样渲染「方案 A」应用图标。
+def _scope_curve2_v(u: float) -> float:
+    """次通道平滑爬升曲线解析函数（u ∈ [0.12, 0.88]）。"""
+    t = (u - 0.12) / 0.76
+    return 0.78 - 0.25 * (t ** 1.25) * math.cos((t - 0.72) * 1.15)
 
-    针对不同尺寸自动切换几何占比与细节密度，确保 16px ~ 1024px 全程锐利可辨。
+
+def render_icon(target_size: int, *, light: bool = False):
+    """按目标尺寸与主题模式超采样渲染 v1.0.0 精密示波器应用图标。
+
+    Parameters
+    ----------
+    target_size:
+        输出像素边长（16 ~ 1024）。不同尺寸段采用独立光学粗细与细节取舍。
+    light:
+        ``True`` 渲染 Alabaster 浅色象牙白版本；``False`` 渲染 Anodized Charcoal 深色阳极炭黑版本。
     """
     Image, ImageChops, ImageDraw, ImageFilter = _pil()
 
-    # 超采样倍率：小尺寸用更高倍率做精确像素抗锯齿，大尺寸 2x/4x 兼顾速度与锐度。
     if target_size <= 32:
+        ss = 10
+    elif target_size <= 64:
         ss = 8
-    elif target_size <= 128:
-        ss = 4
     elif target_size <= 256:
-        ss = 3
+        ss = 4
     else:
         ss = 2
     S = target_size * ss
 
-    # 1. 分尺寸几何预设
-    compact_tiny = target_size <= 24       # 16 / 24px：极限清晰，聚焦粗脉冲快进箭头
-    compact_small = 24 < target_size <= 32  # 32px：加粗脉冲箭头 + 2 条暖白粗数据条
+    tiny = target_size <= 24       # 16 / 24px：单主曲线 + 粗游标 + 大交点
+    small = target_size <= 32      # 32px：双曲线 + 游标 + 主交点（省略参考线和手柄）
 
-    if compact_tiny:
-        margin_ratio = 0.035
-        squircle_power = 5.4
-    elif compact_small:
-        margin_ratio = 0.048
-        squircle_power = 5.6
-    else:
-        margin_ratio = 0.075
-        squircle_power = 5.8
-
-    margin = S * margin_ratio
+    margin = S * (0.035 if tiny else 0.055)
     inner = S - 2.0 * margin
     cx = cy = S / 2.0
     half = inner / 2.0
 
-    # 2. 碳黑仪控圆角底板（Squircle）
+    if light:
+        top_rgb, bot_rgb = (252, 251, 248), (237, 233, 224)
+        rim_rgba = (166, 160, 148, 255) if tiny else (194, 188, 176, 240)
+        grid_rgba = (28, 27, 25, 20)
+        c1_rgba = (28, 27, 25, 255)          # 哑光炭黑主曲线
+        c2_rgba = (36, 91, 122, 245)         # 普鲁士蓝次曲线
+        cur_rgba = (194, 77, 44, 255)        # 瑞士陶红游标
+        ring_rgba = (247, 245, 240, 255)     # 象牙白交点外环
+        dot2_rgba = (36, 91, 122, 255)
+    else:
+        top_rgb, bot_rgb = (36, 35, 32), (20, 20, 18)
+        rim_rgba = (102, 98, 90, 235) if tiny else (84, 80, 74, 195)
+        grid_rgba = (255, 255, 255, 22)
+        c1_rgba = (242, 239, 232, 255)       # 暖钛白主曲线
+        c2_rgba = (107, 158, 184, 245)       # 柔和普鲁士蓝次曲线
+        cur_rgba = (218, 102, 62, 255)       # 暖陶红游标
+        ring_rgba = (26, 26, 24, 255)        # 炭黑交点外环
+        dot2_rgba = (107, 158, 184, 255)
+
     canvas = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    sq_pts = _superellipse_points(cx, cy, half, half, power=squircle_power, steps=320)
+
+    # 1. 圆角方板（Squircle）+ 精密倒角边框
+    sq_pts = _superellipse_points(cx, cy, half, half, power=4.6, steps=360)
     plate_mask = Image.new("L", (S, S), 0)
     ImageDraw.Draw(plate_mask).polygon(sq_pts, fill=255)
 
-    # 暖碳黑阳极氧化底色渐变（与 Carbon Dark #111110 / #181816 完美统一）
-    plate_rgb = _make_diagonal_gradient(S, (42, 39, 36), (16, 16, 15)).convert("RGBA")
-
-    # 内部左上角极轻微暖朱砂环境光（提升材质层次，避免死黑）
-    glow_layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    gd = ImageDraw.Draw(glow_layer)
-    gx, gy = cx - inner * 0.10, cy - inner * 0.06
-    gr = inner * 0.42
-    gd.ellipse((gx - gr, gy - gr, gx + gr, gy + gr), fill=(216, 78, 46, 46))
-    glow_layer = glow_layer.filter(ImageFilter.GaussianBlur(radius=max(1.0, inner * 0.14)))
-    plate_rgb = Image.alpha_composite(plate_rgb, glow_layer)
-
-    # 顶部极细高光折面（仪控面板微倒角质感，仅 32px 以上施加避免小图干扰）
-    if not compact_tiny:
-        border_w = max(2.0, inner * (0.022 if compact_small else 0.018))
-        inner_pts = _superellipse_points(
-            cx, cy, half - border_w, half - border_w, power=squircle_power, steps=320
-        )
-        inner_mask = Image.new("L", (S, S), 0)
-        ImageDraw.Draw(inner_mask).polygon(inner_pts, fill=255)
-        rim_mask = ImageChops.subtract(plate_mask, inner_mask)
-        rim_grad = _make_diagonal_gradient(S, (92, 86, 78), (38, 36, 33)).convert("RGBA")
-        rim_grad.putalpha(rim_mask)
-        plate_rgb = Image.alpha_composite(plate_rgb, rim_grad)
-    else:
-        # 16/24px 加一圈 1 逻辑像素清晰的暖灰轮廓，保证在深色任务栏也与背景清晰分离
-        border_w = max(1.0, S * 0.042)
-        inner_pts = _superellipse_points(
-            cx, cy, half - border_w, half - border_w, power=squircle_power, steps=256
-        )
-        inner_mask = Image.new("L", (S, S), 0)
-        ImageDraw.Draw(inner_mask).polygon(inner_pts, fill=255)
-        rim_mask = ImageChops.subtract(plate_mask, inner_mask)
-        rim_solid = Image.new("RGBA", (S, S), (86, 80, 72, 220))
-        rim_solid.putalpha(ImageChops.multiply(rim_mask, Image.new("L", (S, S), 215)))
-        plate_rgb = Image.alpha_composite(plate_rgb, rim_solid)
-
+    plate_rgb = _make_vertical_gradient(S, top_rgb, bot_rgb)
+    border_w = max(2.0, S * (0.048 if tiny else 0.028 if small else 0.016))
+    inner_pts = _superellipse_points(cx, cy, half - border_w, half - border_w, power=4.6, steps=360)
+    inner_mask = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(inner_mask).polygon(inner_pts, fill=255)
+    rim_mask = ImageChops.subtract(plate_mask, inner_mask)
+    rim_layer = Image.new("RGBA", (S, S), rim_rgba)
+    rim_layer.putalpha(ImageChops.multiply(rim_mask, Image.new("L", (S, S), rim_rgba[3])))
+    plate_rgb = Image.alpha_composite(plate_rgb, rim_layer)
     plate_rgb.putalpha(plate_mask)
     canvas = Image.alpha_composite(canvas, plate_rgb)
 
-    # 坐标映射辅助：u, v ∈ [0, 1] 为底板内部归一化坐标
+    draw = ImageDraw.Draw(canvas)
+
     def pt(u: float, v: float) -> tuple[float, float]:
         return (margin + inner * u, margin + inner * v)
 
-    # 3. 核心主体①：信号朱砂红脉冲波形快进箭头
-    arrow_mask = Image.new("L", (S, S), 0)
-    ad = ImageDraw.Draw(arrow_mask)
+    # 2. 极轻微横向泳道分隔参考线（仅 48px+ 呈现，小尺寸留出呼吸空间）
+    if not small:
+        div_w = max(1, int(round(S * 0.0055)))
+        for vy in (0.34, 0.66):
+            draw.line([pt(0.11, vy), pt(0.89, vy)], fill=grid_rgba, width=div_w)
 
-    if compact_tiny:
-        # 16/24px 专稿：极粗示波脉冲 + 对称锐利 Chevron 箭头撑满底板，16px 下刀刻般清晰
-        stroke = inner * 0.125
-        wave_pts = [
-            pt(0.11, 0.52),
-            pt(0.20, 0.52),
-            pt(0.32, 0.24),
-            pt(0.43, 0.76),
-            pt(0.52, 0.50),
-            pt(0.84, 0.50),
-        ]
-        _draw_thick_polyline(ad, wave_pts, stroke, 255)
-        chevron_pts = [
-            pt(0.67, 0.31),
-            pt(0.86, 0.50),
-            pt(0.67, 0.69),
-        ]
-        _draw_thick_polyline(ad, chevron_pts, stroke, 255)
-    elif compact_small:
-        # 32px 专稿：粗脉冲快进箭头 + 右侧 2 条规整暖白数据横条
-        stroke = inner * 0.095
-        wave_pts = [
-            pt(0.10, 0.50),
-            pt(0.17, 0.50),
-            pt(0.27, 0.24),
-            pt(0.37, 0.76),
-            pt(0.45, 0.50),
-            pt(0.63, 0.50),
-        ]
-        _draw_thick_polyline(ad, wave_pts, stroke, 255)
-        chevron_pts = [
-            pt(0.52, 0.34),
-            pt(0.65, 0.50),
-            pt(0.52, 0.66),
-        ]
-        _draw_thick_polyline(ad, chevron_pts, stroke, 255)
-    else:
-        # 48..1024px 主稿：精密脉冲波形 → 水平箭杆 → 对称快进箭头 + 右侧 3 条修长暖白结构化数据条
-        stroke = inner * 0.078
-        wave_pts = [
-            pt(0.105, 0.50),
-            pt(0.165, 0.50),
-            pt(0.255, 0.24),
-            pt(0.355, 0.76),
-            pt(0.430, 0.50),
-            pt(0.605, 0.50),
-        ]
-        _draw_thick_polyline(ad, wave_pts, stroke, 255)
-        chevron_pts = [
-            pt(0.505, 0.35),
-            pt(0.625, 0.50),
-            pt(0.505, 0.65),
-        ]
-        _draw_thick_polyline(ad, chevron_pts, stroke, 255)
+    # 游标精确归一化横坐标，并显式纳入采样点集确保折线精确穿过交点
+    u_cur = 0.62
+    cur_x = margin + inner * u_cur
+    us = sorted(set([0.12 + 0.76 * (i / 64.0) for i in range(65)] + [u_cur]))
 
-    # 给脉冲箭头施加朱砂红高饱和光泽渐变 + 轻微红晕底影
-    if not compact_tiny:
-        shadow_mask = arrow_mask.filter(ImageFilter.GaussianBlur(radius=max(1.0, inner * 0.042)))
-        shadow_layer = Image.new("RGBA", (S, S), (224, 90, 63, 95))
-        shadow_layer.putalpha(ImageChops.multiply(shadow_mask, Image.new("L", (S, S), 110)))
-        shadow_layer.putalpha(ImageChops.multiply(shadow_layer.split()[3], plate_mask))
-        canvas = Image.alpha_composite(canvas, shadow_layer)
+    # 3. 次通道平滑爬升曲线（32px+ 呈现）
+    if not tiny:
+        stroke2 = inner * (0.056 if small else 0.046)
+        pts2 = [pt(u, _scope_curve2_v(u)) for u in us]
+        _draw_thick_polyline(draw, pts2, stroke2, c2_rgba)
 
-    arrow_grad = _make_diagonal_gradient(S, (248, 118, 82), (196, 56, 30)).convert("RGBA")
-    arrow_grad.putalpha(arrow_mask)
-    canvas = Image.alpha_composite(canvas, arrow_grad)
+    # 4. 主通道舒展拱形波形
+    stroke1 = inner * (0.120 if tiny else 0.074 if small else 0.058)
+    pts1 = [pt(u, _scope_curve1_v(u, tiny=tiny)) for u in us]
+    _draw_thick_polyline(draw, pts1, stroke1, c1_rgba)
 
-    # 4. 核心主体②：右侧暖瓷白结构化数据条（修长表格行造型，48px+ 为 3 条，32px 为 2 条）
-    bars_mask = Image.new("L", (S, S), 0)
-    bd = ImageDraw.Draw(bars_mask)
-    if compact_small:
-        x_start = 0.725
-        bar_h = 0.095
-        for v_center, x_end in ((0.36, 0.895), (0.64, 0.875)):
-            x0, y0 = pt(x_start, v_center - bar_h / 2.0)
-            x1, y1 = pt(x_end, v_center + bar_h / 2.0)
-            _draw_capsule(bd, x0, y0, x1, y1, 255)
-    elif not compact_tiny:
-        x_start = 0.695
-        bar_h = 0.072
-        rows = (
-            (0.32, 0.865),  # 上条（短）
-            (0.50, 0.900),  # 中条（最长，与箭尖轴线对齐）
-            (0.68, 0.840),  # 下条（错落节奏，像规整表格列）
+    # 5. 标志性瑞士陶红垂直游标线 + 顶部游标手柄（48px+）
+    cur_w = max(2, int(round(inner * (0.088 if tiny else 0.044 if small else 0.028))))
+    top_y = margin + inner * (0.14 if tiny else 0.13)
+    bot_y = margin + inner * (0.86 if tiny else 0.87)
+    draw.line([(cur_x, top_y), (cur_x, bot_y)], fill=cur_rgba, width=cur_w)
+
+    if not small:
+        hw, hh = inner * 0.115, inner * 0.082
+        draw.rounded_rectangle(
+            (cur_x - hw / 2.0, top_y - hh * 0.1, cur_x + hw / 2.0, top_y + hh * 0.9),
+            radius=inner * 0.024,
+            fill=cur_rgba,
         )
-        for v_center, x_end in rows:
-            x0, y0 = pt(x_start, v_center - bar_h / 2.0)
-            x1, y1 = pt(x_end, v_center + bar_h / 2.0)
-            _draw_capsule(bd, x0, y0, x1, y1, 255)
 
-    if not compact_tiny:
-        bars_grad = _make_diagonal_gradient(S, (247, 244, 238), (218, 212, 202)).convert("RGBA")
-        bars_grad.putalpha(bars_mask)
-        canvas = Image.alpha_composite(canvas, bars_grad)
+    # 6. 解析对齐的游标-波形交点实心圆 + 清晰外描环
+    h1x, h1y = pt(u_cur, _scope_curve1_v(u_cur, tiny=tiny))
+    dot1_r = inner * (0.125 if tiny else 0.080 if small else 0.062)
+    ring1_r = dot1_r * (1.36 if tiny else 1.44)
+    draw.ellipse((h1x - ring1_r, h1y - ring1_r, h1x + ring1_r, h1y + ring1_r), fill=ring_rgba)
+    draw.ellipse((h1x - dot1_r, h1y - dot1_r, h1x + dot1_r, h1y + dot1_r), fill=cur_rgba)
 
-    # 5. 超采样 LANCZOS 下采样到精确目标尺寸
+    if not small:
+        h2x, h2y = pt(u_cur, _scope_curve2_v(u_cur))
+        dot2_r = inner * 0.045
+        ring2_r = dot2_r * 1.48
+        draw.ellipse((h2x - ring2_r, h2y - ring2_r, h2x + ring2_r, h2y + ring2_r), fill=ring_rgba)
+        draw.ellipse((h2x - dot2_r, h2y - dot2_r, h2x + dot2_r, h2y + dot2_r), fill=dot2_rgba)
+
+    canvas.putalpha(ImageChops.multiply(canvas.split()[3], plate_mask))
+
     out = canvas.resize((target_size, target_size), Image.LANCZOS)
     if target_size >= 64:
-        out = out.filter(ImageFilter.UnsharpMask(radius=0.8, percent=30, threshold=2))
+        out = out.filter(ImageFilter.UnsharpMask(radius=0.8, percent=28, threshold=2))
     return out
 
 
-def write_runtime_assets() -> None:
-    """生成运行期 512px 主图、多尺寸 PNG 集与多尺寸运行期 .ico。"""
-    RUNTIME_PNG.parent.mkdir(parents=True, exist_ok=True)
-    RUNTIME_SIZES_DIR.mkdir(parents=True, exist_ok=True)
+def _write_icon_variant(*, light: bool, png_dest: Path, sizes_dir: Path,
+                        ico_dests: tuple[Path, ...]) -> None:
+    label = "浅色 Light" if light else "深色 Dark"
+    png_dest.parent.mkdir(parents=True, exist_ok=True)
+    sizes_dir.mkdir(parents=True, exist_ok=True)
 
-    main_png = render_icon(RUNTIME_SIZE)
-    main_png.save(RUNTIME_PNG, format="PNG", optimize=True)
-    print(f"[ICON] 运行期主图 → {RUNTIME_PNG.relative_to(ROOT)} "
-          f"({RUNTIME_SIZE}px, {RUNTIME_PNG.stat().st_size} B)")
+    main_png = render_icon(RUNTIME_SIZE, light=light)
+    main_png.save(png_dest, format="PNG", optimize=True)
+    print(f"[ICON] 运行期主图（{label}）→ {png_dest.relative_to(ROOT)} "
+          f"({RUNTIME_SIZE}px, {png_dest.stat().st_size} B)")
 
     rendered: dict[int, object] = {}
     for size in ICO_SIZES:
-        img = render_icon(size)
+        img = render_icon(size, light=light)
         rendered[size] = img
-        dest = RUNTIME_SIZES_DIR / f"icon_{size}.png"
+        dest = sizes_dir / f"icon_{size}.png"
         img.save(dest, format="PNG", optimize=True)
-    print(f"[ICON] 运行期多尺寸 PNG → {RUNTIME_SIZES_DIR.relative_to(ROOT)}/ "
+    print(f"[ICON] 运行期多尺寸 PNG（{label}）→ {sizes_dir.relative_to(ROOT)}/ "
           f"({', '.join(str(s) for s in ICO_SIZES)} px)")
 
-    # 同时写 packaging/icon.ico 与 gui/assets/icon.ico（两者完全一致，避免运行期覆盖小尺寸）
-    write_ico(rendered, PKG_ICO)
-    write_ico(rendered, RUNTIME_ICO)
+    for ico_dest in ico_dests:
+        write_ico(rendered, ico_dest)
+
+
+def write_runtime_assets() -> None:
+    """生成深色与浅色双版 512px 主图、多尺寸 PNG 集与多尺寸 .ico。"""
+    _write_icon_variant(
+        light=False,
+        png_dest=RUNTIME_PNG,
+        sizes_dir=RUNTIME_SIZES_DIR,
+        ico_dests=(PKG_ICO, RUNTIME_ICO),
+    )
+    _write_icon_variant(
+        light=True,
+        png_dest=RUNTIME_LIGHT_PNG,
+        sizes_dir=RUNTIME_LIGHT_SIZES_DIR,
+        ico_dests=(RUNTIME_LIGHT_ICO,),
+    )
 
 
 def write_ico(rendered: dict[int, object], dest: Path) -> Path:
@@ -507,9 +467,9 @@ def render_readme_banner(dark: bool = False, lang: str = "zh") -> object:
     glow_right = glow_right.filter(ImageFilter.GaussianBlur(radius=76))
     canvas = Image.alpha_composite(canvas, glow_right)
 
-    # 2. 放置 216px 应用图标（带柔和接触阴影）
+    # 2. 放置 216px 应用图标（浅色横幅用象牙白版，深色横幅用阳极炭黑版）
     icon_size = 216
-    icon_img = render_icon(icon_size)
+    icon_img = render_icon(icon_size, light=(not dark))
     icon_x = 185
     icon_y = (H - icon_size) // 2
 
@@ -595,7 +555,7 @@ def write_readme_banners() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="生成方案 A 多尺寸 PNG / ICO / ICNS 与 README 横幅")
+    parser = argparse.ArgumentParser(description="生成 v1.0.0 浅/深双版多尺寸 PNG / ICO / ICNS 与 README 横幅")
     parser.add_argument(
         "--preview",
         nargs="?",

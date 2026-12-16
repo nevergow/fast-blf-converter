@@ -350,29 +350,37 @@ def _set_windows_app_user_model_id() -> None:
         pass
 
 
-def apply_app_icon(app: QApplication) -> bool:
-    """设应用图标（逐尺寸注册 16~512px 精确像素专稿，避免小尺寸缩糊），返回是否加载成功。
+def apply_app_icon(app: QApplication, *, theme_mode: str | None = None) -> bool:
+    """设应用图标（逐尺寸注册 16~512px 精确像素专稿，并按浅/深色主题自动切换），返回是否加载成功。
 
     图标缺失只记日志不抛：它影响观感不影响功能，绝不该拦住启动。
     """
+    mode = (theme_mode or theme_tokens.get_mode()).strip().lower()
+    use_light = mode == theme_tokens.LIGHT_MODE
     icon = QIcon()
     loaded_sizes: list[int] = []
     override = os.environ.get("FBLF_ICON")
     if not override:
-        sizes_dir = ICON_PATH.parent / "icons"
+        base_dir = ICON_PATH.parent
+        preferred_dir = base_dir / ("icons_light" if use_light else "icons")
+        preferred_png = base_dir / ("icon_light.png" if use_light else "icon.png")
+        preferred_ico = base_dir / ("icon_light.ico" if use_light else "icon.ico")
+
+        sizes_dir = preferred_dir if preferred_dir.is_dir() else (base_dir / "icons")
+        main_png = preferred_png if preferred_png.is_file() else ICON_PATH
+        ico_path = preferred_ico if preferred_ico.is_file() else (base_dir / "icon.ico")
+
         if sizes_dir.is_dir():
             for size in APP_ICON_SIZES:
                 candidate = sizes_dir / f"icon_{size}.png"
                 if candidate.is_file():
                     icon.addFile(str(candidate), QSize(size, size))
                     loaded_sizes.append(size)
-        if ICON_PATH.is_file():
-            icon.addFile(str(ICON_PATH), QSize(512, 512))
+        if main_png.is_file():
+            icon.addFile(str(main_png), QSize(512, 512))
             loaded_sizes.append(512)
-        if icon.isNull():
-            ico_path = ICON_PATH.parent / "icon.ico"
-            if ico_path.is_file():
-                icon = QIcon(str(ico_path))
+        if icon.isNull() and ico_path.is_file():
+            icon = QIcon(str(ico_path))
     else:
         icon = QIcon(str(ICON_PATH))
 
@@ -381,7 +389,8 @@ def apply_app_icon(app: QApplication) -> bool:
         return False
     app.setWindowIcon(icon)
     if loaded_sizes:
-        logger.info("[GUI] 多尺寸窗口图标已加载：%s（%s px）",
+        logger.info("[GUI] 多尺寸窗口图标已加载（%s）：%s（%s px）",
+                    "light" if use_light else "dark",
                     ICON_PATH.parent, ",".join(str(s) for s in loaded_sizes))
     else:
         logger.info("[GUI] 窗口图标已加载：%s", ICON_PATH)
@@ -4226,8 +4235,12 @@ class MainWindow(QMainWindow):
             wipe.start()
 
     def _refresh_theme_visuals(self) -> None:
-        """主题切换后重绘全窗口所有矢量图标与按状态着色的树项。"""
+        """主题切换后重绘全窗口所有矢量图标、应用浅/深色窗口图标与按状态着色的树项。"""
         pal = theme_tokens.current()
+        app_inst = QApplication.instance()
+        if isinstance(app_inst, QApplication):
+            apply_app_icon(app_inst, theme_mode=pal.mode)
+            self.setWindowIcon(app_inst.windowIcon())
         self.act_add_blf.setIcon(ui_icons.icon("folder-plus"))
         self.act_preview.setIcon(ui_icons.icon("waveform"))
         self.act_export_html.setIcon(ui_icons.icon("export-html"))
@@ -11533,13 +11546,13 @@ def _main_impl(argv: list[str] | None = None) -> int:
     app.setApplicationName("Fast BLF Converter")
     app.setApplicationDisplayName("Fast BLF Converter")
     app.setStyle("Fusion")
-    apply_app_icon(app)  # 窗口 / 任务栏 / Dock 图标（gui/assets/icon.png）
     font = _ui_font()
     font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias); app.setFont(font)
     any_selftest = any((selftest, deep, config_test, monotonic_test, progress_test,
                         parse_test, fill_test, plot_test, plot_perf, dump_target is not None))
     initial_mode = theme_tokens.DARK_MODE if any_selftest else theme_tokens.load_saved_mode()
     load_theme(app, initial_mode)
+    apply_app_icon(app, theme_mode=initial_mode)  # 按浅/深色主题加载对应窗口/任务栏/Dock 图标
     if config_test:
         return run_selftest_config()
     if fill_test:

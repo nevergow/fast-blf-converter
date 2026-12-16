@@ -536,3 +536,33 @@ def test_v100_i18n_auto_locale_and_zero_cjk_leak(qapp, tmp_path: Path, monkeypat
     finally:
         i18n.set_language_pref("zh")
         win.close()
+
+
+def test_v100_light_dark_app_icon_switching(qapp, tmp_path: Path, monkeypatch) -> None:
+    """浅色 / 深色双版本应用图标齐备，且切换主题时窗口图标像素即时切换。"""
+    assets_dir = ROOT / "gui" / "assets"
+    assert (assets_dir / "icon.png").is_file()
+    assert (assets_dir / "icon_light.png").is_file()
+    for sz in gui_main.APP_ICON_SIZES:
+        assert (assets_dir / "icons" / f"icon_{sz}.png").is_file()
+        assert (assets_dir / "icons_light" / f"icon_{sz}.png").is_file()
+
+    win = _make_window(tmp_path, monkeypatch)
+    try:
+        win.set_theme_mode(theme_tokens.LIGHT_MODE, persist=False)
+        qapp.processEvents()
+        light_img = win.windowIcon().pixmap(64, 64).toImage()
+        assert not light_img.isNull()
+        # 浅色象牙底板中心左上区域像素应显著明亮（Luma > 200）
+        c_light = light_img.pixelColor(18, 18)
+        assert (c_light.red() + c_light.green() + c_light.blue()) / 3.0 > 200.0
+
+        win.set_theme_mode(theme_tokens.DARK_MODE, persist=False)
+        qapp.processEvents()
+        dark_img = win.windowIcon().pixmap(64, 64).toImage()
+        assert not dark_img.isNull()
+        # 深色阳极炭黑底板对应区域应显著深沉（Luma < 80）
+        c_dark = dark_img.pixelColor(18, 18)
+        assert (c_dark.red() + c_dark.green() + c_dark.blue()) / 3.0 < 80.0
+    finally:
+        win.close()
