@@ -2135,6 +2135,10 @@ QPushButton#dbcQuickAddBtn {
     font-weight: 600;
 }
 
+QPushButton#dbcQuickAddBtn[compact="true"] {
+    padding: 0px;
+}
+
 QPushButton#dbcQuickAddBtn:hover {
     background-color: #263B52;
     border-color: #D4724E;
@@ -2163,6 +2167,10 @@ QPushButton#blfPrimaryAddBtn {
     color: #E89A7B;
     font-size: 11.5px;
     font-weight: 600;
+}
+
+QPushButton#blfPrimaryAddBtn[compact="true"] {
+    padding: 0px;
 }
 
 QPushButton#blfPrimaryAddBtn:hover {

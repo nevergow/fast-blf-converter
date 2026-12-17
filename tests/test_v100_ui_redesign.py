@@ -56,15 +56,17 @@ def _make_window(tmp_path: Path, monkeypatch) -> gui_main.MainWindow:
 
 
 def test_v100_version_and_themes(qapp, tmp_path: Path, monkeypatch) -> None:
-    """1.0.0 版本号全仓一致，浅色瑞士仪表与深色阳极氧化石墨配色令牌准确。"""
+    """版本号全仓一致（Cargo.toml / core / GUI），浅色瑞士仪表与深色阳极氧化石墨配色令牌准确。"""
     cargo_txt = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
     m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_txt)
-    assert m is not None and m.group(1) == "1.0.0"
-    assert core.version() == "1.0.0"
+    assert m is not None
+    expected = m.group(1)
+    assert re.fullmatch(r"\d+\.\d+\.\d+", expected)
+    assert core.version() == expected
 
     gui_main._CACHED_APP_VERSION = None
-    assert gui_main.app_version() == "1.0.0"
-    assert "v1.0.0" in gui_main.window_title_with_version()
+    assert gui_main.app_version() == expected
+    assert f"v{expected}" in gui_main.window_title_with_version()
 
     light = theme_tokens.LIGHT_PALETTE
     dark = theme_tokens.DARK_PALETTE

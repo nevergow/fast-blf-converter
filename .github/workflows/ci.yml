@@ -58,7 +58,7 @@ jobs:
         run: .venv/bin/python tests/acceptance.py
 
       - name: GUI & HTML report regression tests
-        run: .venv/bin/python -m pytest -v tests/test_report_html.py tests/test_v011_features.py tests/test_v100_ui_redesign.py tests/test_gui_regressions.py
+        run: .venv/bin/python -m pytest -v tests/test_report_html.py tests/test_v011_features.py tests/test_v100_ui_redesign.py tests/test_v101_fixes.py tests/test_gui_regressions.py
 
       - name: Offscreen GUI selftests
         run: |

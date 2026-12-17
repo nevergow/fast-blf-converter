@@ -714,6 +714,17 @@ def _draw_glyph(painter: QPainter, name: str, color: QColor, size: float) -> Non
         painter.drawLine(QPointF(12.0, 5.5), QPointF(12.0, 18.5))
         painter.drawLine(QPointF(5.5, 12.0), QPointF(18.5, 12.0))
 
+    elif name == "ref-line":
+        # 水平虚线参考线 + 右端小标记，清晰呼应波形水平参考线
+        dash_pen = QPen(painter.pen())
+        dash_pen.setStyle(Qt.PenStyle.CustomDashLine)
+        dash_pen.setDashPattern([2.4, 2.2])
+        painter.setPen(dash_pen)
+        painter.drawLine(QPointF(3.5, 12.0), QPointF(16.5, 12.0))
+        painter.setPen(pen)
+        painter.drawEllipse(QPointF(19.0, 12.0), 1.7, 1.7)
+        painter.drawLine(QPointF(3.5, 6.0), QPointF(3.5, 18.0))
+
     painter.restore()
 
 

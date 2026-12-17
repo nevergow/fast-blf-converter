@@ -641,6 +641,12 @@ pub struct FileScan {
     pub frame_counts: HashMap<(u32, u32), u64>,
     pub cycle_estimate: HashMap<(u32, u32), f64>,
     pub frame_is_fd: HashMap<(u32, u32), bool>,
+    /// BLF 文件头墙钟 Unix 秒（若有效）。
+    pub start_epoch: Option<f64>,
+    /// 扫描到的最小帧时间戳（秒）。
+    pub t_min: Option<f64>,
+    /// 扫描到的最大帧时间戳（秒）。
+    pub t_max: Option<f64>,
 }
 
 fn file_label(path: &Path) -> String {
@@ -701,6 +707,9 @@ pub fn scan_file_cancellable_with_bytes(
             frame_counts,
             cycle_estimate: HashMap::new(),
             frame_is_fd,
+            start_epoch: None,
+            t_min: None,
+            t_max: None,
         };
     }
 
@@ -831,13 +840,29 @@ pub fn scan_file_cancellable_with_bytes(
     }
 
     let mut cycle_estimate: HashMap<(u32, u32), f64> = HashMap::with_capacity(merged.len());
+    let mut scan_t_min = f64::INFINITY;
+    let mut scan_t_max = f64::NEG_INFINITY;
     for (key, mut acc) in merged {
         frame_counts.insert(key, acc.count);
         frame_is_fd.insert(key, acc.is_fd);
+        if acc.first_ts.is_finite() {
+            scan_t_min = scan_t_min.min(acc.first_ts);
+            scan_t_max = scan_t_max.max(acc.first_ts);
+        }
+        if acc.last_ts.is_finite() {
+            scan_t_min = scan_t_min.min(acc.last_ts);
+            scan_t_max = scan_t_max.max(acc.last_ts);
+        }
         if let Some(med_s) = median(&mut acc.intervals) {
             cycle_estimate.insert(key, med_s * 1000.0);
         }
     }
+    let start_epoch = read_file_timing(path)
+        .wall
+        .and_then(|w| w.epoch_micros())
+        .map(|us| us as f64 / 1_000_000.0);
+    let t_min = scan_t_min.is_finite().then_some(scan_t_min);
+    let t_max = scan_t_max.is_finite().then_some(scan_t_max);
 
     let error = match stream_res {
         Ok(summary) => {
@@ -868,6 +893,9 @@ pub fn scan_file_cancellable_with_bytes(
                 frame_counts,
                 cycle_estimate: HashMap::new(),
                 frame_is_fd,
+                start_epoch,
+                t_min: None,
+                t_max: None,
             };
         }
         Err(Err(())) => {
@@ -898,6 +926,9 @@ pub fn scan_file_cancellable_with_bytes(
         frame_counts,
         cycle_estimate,
         frame_is_fd,
+        start_epoch,
+        t_min,
+        t_max,
     }
 }
 

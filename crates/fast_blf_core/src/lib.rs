@@ -46,8 +46,9 @@ pub use error::{
     EXPORT_INTERNAL, NO_DBC_FOR_CHANNEL,
 };
 pub use exporter::{
-    catch_export_panic, export, export_with_runtime, ExportFormat, ExportOptions,
-    ExportPanicContext, ExportReport, ExportRuntime, FillPolicy, TableResult, TimeFormat,
+    catch_export_panic, export, export_with_runtime, materialize_computed_shards, EnumLookup,
+    ExportFormat, ExportOptions, ExportPanicContext, ExportReport, ExportRuntime, FillPolicy,
+    TableResult, TimeFormat,
 };
 
 // ---------------------------------------------------------------------------
@@ -544,12 +545,16 @@ pub fn scan<'py>(
                                 frames_done: frames,
                                 message: format!("完成 {fname}"),
                             });
+                            let mdf_start = mdf.start_epoch;
                             (
                                 FileScan {
                                     path: path.to_string_lossy().to_string(),
                                     size,
                                     ok: true,
                                     error: None,
+                                    start_epoch: mdf_start.is_finite().then_some(mdf_start),
+                                    t_min: mdf_start.is_finite().then_some(mdf_start),
+                                    t_max: None,
                                     ..Default::default()
                                 },
                                 Some(mdf),
@@ -641,15 +646,57 @@ pub fn scan<'py>(
     // ---------------- files ----------------
     let out = PyDict::new(py);
     let files_list = PyList::empty(py);
+    let mut global_t_min = f64::INFINITY;
+    let mut global_t_max = f64::NEG_INFINITY;
+    let mut global_start_epoch = f64::INFINITY;
+    let mut has_wall_clock = false;
     for file_scan in &scans {
         let file_dict = PyDict::new(py);
         file_dict.set_item("path", &file_scan.path)?;
         file_dict.set_item("size", file_scan.size)?;
         file_dict.set_item("ok", file_scan.ok)?;
         file_dict.set_item("error", file_scan.error.as_deref())?;
+        set_optional_number(py, &file_dict, "start_epoch", file_scan.start_epoch)?;
+        set_optional_number(py, &file_dict, "t_min", file_scan.t_min)?;
+        set_optional_number(py, &file_dict, "t_max", file_scan.t_max)?;
+        let dur = match (file_scan.t_min, file_scan.t_max) {
+            (Some(lo), Some(hi)) if hi >= lo => Some(hi - lo),
+            _ => None,
+        };
+        set_optional_number(py, &file_dict, "duration_s", dur)?;
+        if let Some(se) = file_scan.start_epoch {
+            if se.is_finite() && se > 946_684_800.0 {
+                has_wall_clock = true;
+                global_start_epoch = global_start_epoch.min(se);
+            }
+        }
+        if let Some(lo) = file_scan.t_min {
+            if lo.is_finite() {
+                global_t_min = global_t_min.min(lo);
+            }
+        }
+        if let Some(hi) = file_scan.t_max {
+            if hi.is_finite() {
+                global_t_max = global_t_max.max(hi);
+            }
+        }
         files_list.append(file_dict)?;
     }
     out.set_item("files", files_list)?;
+    let tb_dict = PyDict::new(py);
+    let tb_min = global_t_min.is_finite().then_some(global_t_min);
+    let tb_max = global_t_max.is_finite().then_some(global_t_max);
+    let tb_dur = match (tb_min, tb_max) {
+        (Some(lo), Some(hi)) if hi >= lo => Some(hi - lo),
+        _ => None,
+    };
+    let tb_start = global_start_epoch.is_finite().then_some(global_start_epoch);
+    set_optional_number(py, &tb_dict, "t_min", tb_min)?;
+    set_optional_number(py, &tb_dict, "t_max", tb_max)?;
+    set_optional_number(py, &tb_dict, "duration_s", tb_dur)?;
+    set_optional_number(py, &tb_dict, "start_epoch", tb_start)?;
+    tb_dict.set_item("has_wall_clock", has_wall_clock)?;
+    out.set_item("time_bounds", tb_dict)?;
 
     // ---------------- 跨文件聚合 (channel, id) ----------------
     let mut frame_counts: BTreeMap<(u32, u32), u64> = BTreeMap::new();
@@ -782,6 +829,7 @@ pub fn scan<'py>(
                         signal_dict.set_item("offset", signal.offset)?;
                         set_optional_number(py, &signal_dict, "min", signal.min)?;
                         set_optional_number(py, &signal_dict, "max", signal.max)?;
+                        set_enum_values(py, &signal_dict, &signal.enum_values)?;
                         signals_list.append(signal_dict)?;
                     }
                 }
@@ -868,6 +916,7 @@ pub fn scan<'py>(
                 signal_dict.set_item("offset", signal.offset)?;
                 set_optional_number(py, &signal_dict, "min", signal.min)?;
                 set_optional_number(py, &signal_dict, "max", signal.max)?;
+                set_enum_values(py, &signal_dict, &signal.enum_values)?;
                 signals_list.append(signal_dict)?;
             }
             msg_dict.set_item("signals", signals_list)?;
@@ -957,6 +1006,7 @@ pub fn parse_dbc<'py>(
                     signal_dict.set_item("offset", signal.offset)?;
                     set_optional_number(py, &signal_dict, "min", signal.min)?;
                     set_optional_number(py, &signal_dict, "max", signal.max)?;
+                    set_enum_values(py, &signal_dict, &signal.enum_values)?;
                     signals_list.append(signal_dict)?;
                 }
                 message_dict.set_item("signals", signals_list)?;
@@ -978,9 +1028,25 @@ fn set_optional_number(
     value: Option<f64>,
 ) -> PyResult<()> {
     match value {
-        Some(number) => dict.set_item(key, number),
-        None => dict.set_item(key, py.None()),
+        Some(number) if number.is_finite() => dict.set_item(key, number),
+        _ => dict.set_item(key, py.None()),
     }
+}
+
+/// 当信号包含 DBC `VAL_` 枚举映射时将其序列化为 `enum_values: dict[int, str]`。
+fn set_enum_values(
+    py: Python<'_>,
+    dict: &Bound<'_, PyDict>,
+    enum_values: &[(i64, String)],
+) -> PyResult<()> {
+    if !enum_values.is_empty() {
+        let ev_dict = PyDict::new(py);
+        for (raw_val, desc) in enum_values {
+            ev_dict.set_item(*raw_val, desc)?;
+        }
+        dict.set_item("enum_values", ev_dict)?;
+    }
+    Ok(())
 }
 
 /// 一组样本的中位数（用于跨文件聚合周期估计）；空切片返回 `None`。
@@ -1166,9 +1232,13 @@ pub fn convert<'py>(
             TimeFormat::valid_values()
         ))
     })?;
-    // 可选导出时间范围（相对日志起点的秒数，闭区间 [time_start_s, time_end_s]）。
+    // 可选导出时间范围（相对秒 [time_start_s, time_end_s] 或绝对 Unix 秒 [time_start_abs_s, time_end_abs_s]）。
     let time_start_s: Option<f64> = config_optional(config, "time_start_s", None)?;
     let time_end_s: Option<f64> = config_optional(config, "time_end_s", None)?;
+    let time_start_abs_s: Option<f64> = config_optional(config, "time_start_abs_s", None)?;
+    let time_end_abs_s: Option<f64> = config_optional(config, "time_end_abs_s", None)?;
+    let decode_enum_text: bool = config_optional(config, "decode_enum_text", false)?;
+    let computed_raw: Option<Vec<String>> = config_optional(config, "computed_signals", None)?;
     if let Some(start) = time_start_s {
         if !start.is_finite() || start < 0.0 {
             return Err(CoreError::bad_config(format!(
@@ -1193,6 +1263,24 @@ pub fn convert<'py>(
             .into());
         }
     }
+    if let (Some(start), Some(end)) = (time_start_abs_s, time_end_abs_s) {
+        if !start.is_finite() || !end.is_finite() || end <= start {
+            return Err(CoreError::bad_config(format!(
+                "config 字段 `time_end_abs_s`（{end}）必须大于 `time_start_abs_s`（{start}）"
+            ))
+            .into());
+        }
+    }
+
+    let mut computed_specs: Vec<computed::ComputedSpec> = Vec::new();
+    if let Some(raw_list) = computed_raw {
+        for raw_json in raw_list {
+            let spec: computed::ComputedSpec = serde_json::from_str(&raw_json).map_err(|err| {
+                CoreError::bad_config(format!("计算信号 JSON 格式非法：{err}"))
+            })?;
+            computed_specs.push(spec);
+        }
+    }
 
     // ---------------- 参数转换与校验 ----------------
     let mut dbc_map: BTreeMap<u32, PathBuf> = BTreeMap::new();
@@ -1206,6 +1294,41 @@ pub fn convert<'py>(
             CoreError::bad_config(format!("`selected` 的通道号 `{channel_text}` 不是合法整数"))
         })?;
         selection.channels.insert(channel, messages);
+    }
+    // 记录用户显式勾选的 (ch, msg, sig)，并把计算信号引用的原始依赖信号自动补齐进 Phase 1 解码
+    let user_has_selection = !selection.channels.is_empty();
+    let mut user_selected_triples: BTreeSet<(u32, String, String)> = BTreeSet::new();
+    for (&ch, msgs) in &selection.channels {
+        for (msg, sigs) in msgs {
+            for sig in sigs {
+                user_selected_triples.insert((ch, msg.clone(), sig.clone()));
+            }
+        }
+    }
+    if user_has_selection && !computed_specs.is_empty() {
+        for spec in &computed_specs {
+            for dep in computed::collect_referenced_keys(spec) {
+                if dep.starts_with("calc/") {
+                    continue;
+                }
+                let parts: Vec<&str> = dep.splitn(3, '/').collect();
+                if parts.len() == 3 {
+                    if let Some(ch_str) = parts[0].strip_prefix("ch") {
+                        if let Ok(ch) = ch_str.parse::<u32>() {
+                            let entry = selection
+                                .channels
+                                .entry(ch)
+                                .or_default()
+                                .entry(parts[1].to_string())
+                                .or_default();
+                            if !entry.iter().any(|s| s == parts[2]) {
+                                entry.push(parts[2].to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let format = match export_format.to_ascii_lowercase().as_str() {
@@ -1492,7 +1615,49 @@ pub fn convert<'py>(
         }
 
         // Phase 2：合并与导出（宽表临时文件复用本次专属 run_dir，绝不落到慢速 U 盘 out_dir）。
-        let tables = sink.tables_snapshot();
+        let mut tables = sink.tables_snapshot();
+        if !computed_specs.is_empty() {
+            let comp_warns = materialize_computed_shards(
+                &computed_specs,
+                &mut tables,
+                sink.run_dir(),
+                &opts.file_timings,
+            )?;
+            if !comp_warns.is_empty() {
+                warnings
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .extend(comp_warns);
+            }
+            if user_has_selection {
+                tables.retain(|tkey, shards| {
+                    if tkey.channel == 0 && tkey.message == "Computed" {
+                        return true;
+                    }
+                    shards.signal_names.retain(|sig| {
+                        user_selected_triples.contains(&(tkey.channel, tkey.message.clone(), sig.clone()))
+                    });
+                    !shards.signal_names.is_empty()
+                });
+            }
+        }
+        let mut enum_tables: HashMap<(u32, String, String), EnumLookup> = HashMap::new();
+        if decode_enum_text {
+            for msg in plan.messages() {
+                for sig in &msg.signals {
+                    if !sig.enum_values.is_empty() {
+                        enum_tables.insert(
+                            (msg.channel, msg.name.clone(), sig.name.clone()),
+                            EnumLookup {
+                                factor: sig.factor,
+                                offset: sig.offset,
+                                entries: sig.enum_values.iter().cloned().collect(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
         let export_emit = |payload: Progress| {
             throttle.emit(payload);
         };
@@ -1505,6 +1670,10 @@ pub fn convert<'py>(
             temp_dir: Some(sink.run_dir().to_path_buf()),
             time_start_s,
             time_end_s,
+            time_start_abs_s,
+            time_end_abs_s,
+            decode_enum_text,
+            enum_tables,
         };
         let export_result = export_with_runtime(&tables, &export_opts, &export_emit, &export_runtime);
 

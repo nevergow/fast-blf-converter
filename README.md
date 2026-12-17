@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-1.0.0-1C1B19.svg" alt="Version 1.0.0">
+  <img src="https://img.shields.io/badge/Version-1.0.1-1C1B19.svg" alt="Version 1.0.1">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-245B7A.svg" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20Portable%20%7C%20macOS-2E6F56.svg" alt="Platform">
   <img src="https://img.shields.io/badge/Language-English%20%7C%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-C24D2C.svg" alt="Bilingual">

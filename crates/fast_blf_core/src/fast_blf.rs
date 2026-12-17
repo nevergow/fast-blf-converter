@@ -294,7 +294,9 @@ impl ThreadDecompressor {
                 }
                 Ok(self.scratch.as_slice())
             }
-            _ => Ok(&[]),
+            other => {
+                return Err(format!("unsupported compression method: {other}"));
+            }
         }
     }
 }
@@ -382,7 +384,7 @@ fn decompress_container(raw: RawContainer) -> Result<Vec<u8>, String> {
                 .map_err(|e| format!("io error: {e}"))?;
             Ok(out)
         }
-        _ => Ok(Vec::new()),
+        other => Err(format!("unsupported compression method: {other}")),
     }
 }
 
@@ -539,6 +541,10 @@ fn read_next_batch(
                 uncompressed_hint,
                 payload,
             });
+        } else {
+            read_err = Some(format!("unsupported compression method: {method}"));
+            *eof = true;
+            break;
         }
     }
 

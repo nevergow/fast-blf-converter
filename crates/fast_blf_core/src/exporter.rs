@@ -42,7 +42,7 @@
 //! 测试锁死（见文件末尾 `#[cfg(test)]`）。`resample_hz` 对外的行为契约与任务书一致。
 
 use std::any::Any;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -248,6 +248,37 @@ fn atomic_commit(tmp_path: &Path, final_path: &Path) -> Result<(), CoreError> {
     )))
 }
 
+/// 单个信号的 DBC `VAL_` 枚举查表元数据（用于导出附加 `_text` 状态文字列）。
+#[derive(Debug, Clone)]
+pub struct EnumLookup {
+    pub factor: f64,
+    pub offset: f64,
+    pub entries: HashMap<i64, String>,
+}
+
+impl EnumLookup {
+    /// 将物理值反算回原始整数并查询对应枚举文案（无精确匹配时返回 `None`）。
+    #[inline]
+    pub fn lookup(&self, phys: f64) -> Option<&str> {
+        if !phys.is_finite() {
+            return None;
+        }
+        let raw_f = if self.factor.is_finite() && self.factor != 0.0 {
+            (phys - self.offset) / self.factor
+        } else {
+            phys
+        };
+        if !raw_f.is_finite() {
+            return None;
+        }
+        let raw_i = raw_f.round();
+        if (raw_f - raw_i).abs() > 1e-3 {
+            return None;
+        }
+        self.entries.get(&(raw_i as i64)).map(String::as_str)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExportRuntime {
     /// phase 2 的内存预算（MB），语义与 phase 1 的 `memory_budget_mb` 一致。
@@ -262,6 +293,14 @@ pub struct ExportRuntime {
     pub time_start_s: Option<f64>,
     /// 可选导出时间范围终点（相对日志起点的秒数，闭区间 `[start, end]`）；`None` 表示导出至末尾。
     pub time_end_s: Option<f64>,
+    /// 可选导出绝对时间范围起点（Unix epoch 秒，优先级高于相对秒）；`None` 表示未启用。
+    pub time_start_abs_s: Option<f64>,
+    /// 可选导出绝对时间范围终点（Unix epoch 秒）；`None` 表示导出至末尾。
+    pub time_end_abs_s: Option<f64>,
+    /// 是否为具备 DBC `VAL_` 枚举表的信号追加 `{col}_text` 状态文字列。
+    pub decode_enum_text: bool,
+    /// `(channel, message, signal)` → 枚举查表元数据。
+    pub enum_tables: HashMap<(u32, String, String), EnumLookup>,
 }
 
 impl Default for ExportRuntime {
@@ -273,6 +312,10 @@ impl Default for ExportRuntime {
             temp_dir: None,
             time_start_s: None,
             time_end_s: None,
+            time_start_abs_s: None,
+            time_end_abs_s: None,
+            decode_enum_text: false,
+            enum_tables: HashMap::new(),
         }
     }
 }
@@ -624,6 +667,40 @@ impl TimeWindow {
         transform: &TimeTransform,
         runtime: &ExportRuntime,
     ) -> Result<Self, CoreError> {
+        // 1) 优先处理绝对 Unix 时间范围（与导出 time_format 解耦，任意口径下都精确映射）
+        if runtime.time_start_abs_s.is_some() || runtime.time_end_abs_s.is_some() {
+            if let Some(s) = runtime.time_start_abs_s {
+                if !s.is_finite() {
+                    return Err(CoreError::bad_config(format!(
+                        "time_start_abs_s 必须是有限秒数，收到 {s}"
+                    )));
+                }
+            }
+            if let Some(e) = runtime.time_end_abs_s {
+                if !e.is_finite() {
+                    return Err(CoreError::bad_config(format!(
+                        "time_end_abs_s 必须是有限秒数，收到 {e}"
+                    )));
+                }
+            }
+            if let (Some(s), Some(e)) = (runtime.time_start_abs_s, runtime.time_end_abs_s) {
+                if e <= s {
+                    return Err(CoreError::bad_config(format!(
+                        "time_end_abs_s（{e}）必须大于 time_start_abs_s（{s}）"
+                    )));
+                }
+            }
+            let shift = match opts.time_format {
+                TimeFormat::UnixS => 0.0,
+                TimeFormat::RelativeS | TimeFormat::RelativeMs => -transform.global_min,
+                TimeFormat::Absolute => -(transform.abs_base_micros as f64 / 1_000_000.0),
+            };
+            return Ok(Self {
+                lo: runtime.time_start_abs_s.map(|s| s + shift),
+                hi: runtime.time_end_abs_s.map(|e| e + shift),
+            });
+        }
+
         if let Some(s) = runtime.time_start_s {
             if !s.is_finite() || s < 0.0 {
                 return Err(CoreError::bad_config(format!(
@@ -1168,6 +1245,7 @@ fn export_split_tabular(
             transform,
             window,
         )?)?;
+        df = append_split_enum_columns(df, key, runtime)?;
         let rows = df.height() as u64;
         if rows == 0 && window.is_active() {
             report
@@ -1270,6 +1348,7 @@ fn export_split_xlsx(
             transform,
             window,
         )?)?;
+        let df = append_split_enum_columns(df, key, runtime)?;
         let rows = df.height() as u64;
         if rows == 0 {
             report
@@ -1369,6 +1448,7 @@ fn export_wide_tabular(
     let (wide, warnings) = prepare_wide(tables, opts, transform, window, progress, runtime)?;
     report.warnings.extend(warnings);
     let mut wide = transform.finalize(wide)?;
+    wide = append_wide_enum_columns(wide, tables, runtime)?;
 
     progress(Progress {
         phase: 2,
@@ -1725,6 +1805,7 @@ fn export_wide_resampled_tabular(
             CoreError::export_failed(format!("组装第 {} 个重采样行块失败：{err}", chunk + 1))
         })?;
         let mut chunk_df = transform.finalize(chunk_df)?;
+        chunk_df = append_wide_enum_columns(chunk_df, tables, runtime)?;
 
         match effective {
             ExportFormat::Parquet => {
@@ -1832,6 +1913,7 @@ fn export_wide_xlsx(
     let (wide, warnings) = prepare_wide(tables, opts, transform, window, progress, runtime)?;
     report.warnings.extend(warnings);
     let mut wide = transform.finalize(wide)?;
+    wide = append_wide_enum_columns(wide, tables, runtime)?;
 
     if wide.height() == 0 {
         return Err(CoreError::empty_result("宽表没有任何数据行，无可导出内容"));
@@ -2531,6 +2613,311 @@ fn f64_column(df: &DataFrame, name: &str) -> Result<Vec<f64>, CoreError> {
         .f64()
         .map_err(|err| CoreError::export_failed(format!("列 `{name}` 不是 Float64：{err}")))?;
     Ok(ca.iter().map(|value| value.unwrap_or(f64::NAN)).collect())
+}
+
+/// 在 Phase 1 临时分片之上求值衍生计算信号，并将结果作为虚拟 `Computed` 表写入临时目录并并入 `tables`。
+///
+/// 这样后续拆表 / 宽表 / 重采样 / 时间窗口切片 / CSV·Parquet·XLSX 导出无需任何重复逻辑即可原生支持计算信号。
+pub fn materialize_computed_shards(
+    specs: &[crate::computed::ComputedSpec],
+    tables: &mut BTreeMap<TableKey, TableShards>,
+    run_dir: &Path,
+    file_timings: &[FileTiming],
+) -> Result<Vec<String>, CoreError> {
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    // 1) 收集所有非 calc/ 原始依赖 key
+    let mut dep_keys: BTreeSet<String> = BTreeSet::new();
+    for spec in specs {
+        for k in crate::computed::collect_referenced_keys(spec) {
+            if !k.starts_with("calc/") {
+                dep_keys.insert(k);
+            }
+        }
+    }
+
+    // 2) 从 Phase 1 Parquet 分片加载各依赖信号的原始 (timestamp, value) 序列
+    let mut raw_streams: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
+    for (tkey, shards) in tables.iter() {
+        let needed_sigs: Vec<(String, String)> = shards
+            .signal_names
+            .iter()
+            .filter_map(|sig| {
+                let full_key = format!("ch{}/{}/{}", tkey.channel, tkey.message, sig);
+                if dep_keys.contains(&full_key) {
+                    Some((sig.clone(), full_key))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if needed_sigs.is_empty() {
+            continue;
+        }
+        for shard in &shards.shards {
+            let path = PlRefPath::try_from_path(&shard.path).map_err(|err| {
+                CoreError::export_failed(format!("计算信号读取分片路径失败：{err}"))
+            })?;
+            let mut proj: Vec<Expr> = Vec::with_capacity(1 + needed_sigs.len());
+            proj.push(col("timestamp"));
+            for (sig, _) in &needed_sigs {
+                proj.push(col(sig.as_str()));
+            }
+            let df = LazyFrame::scan_parquet(path, Default::default())
+                .map_err(|err| {
+                    CoreError::export_failed(format!("计算信号扫描分片失败：{err}"))
+                })?
+                .select(proj)
+                .collect()
+                .map_err(|err| {
+                    CoreError::export_failed(format!("计算信号读取分片失败：{err}"))
+                })?;
+            let ts_ca = df
+                .column("timestamp")
+                .map_err(|err| CoreError::export_failed(format!("缺少 timestamp 列：{err}")))?
+                .f64()
+                .map_err(|err| CoreError::export_failed(format!("timestamp 列非浮点：{err}")))?;
+            for (sig, full_key) in &needed_sigs {
+                let Ok(col_s) = df.column(sig.as_str()) else {
+                    continue;
+                };
+                let Ok(val_ca) = col_s.f64() else {
+                    continue;
+                };
+                let buf = raw_streams.entry(full_key.clone()).or_default();
+                for (t_opt, v_opt) in ts_ca.iter().zip(val_ca.iter()) {
+                    if let (Some(t), Some(v)) = (t_opt, v_opt) {
+                        if t.is_finite() && v.is_finite() {
+                            buf.push((t, v));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for pts in raw_streams.values_mut() {
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        pts.dedup_by(|a, b| a.0 == b.0);
+    }
+
+    // 3) 按定义顺序逐一求值（支持链式引用前面的 calc/ 信号），拼装为单一 Computed DataFrame
+    let mut warnings: Vec<String> = Vec::new();
+    let mut joined: Option<LazyFrame> = None;
+    let mut signal_names: Vec<String> = Vec::new();
+    let mut used_names: BTreeSet<String> = BTreeSet::new();
+    used_names.insert("timestamp".to_string());
+
+    for spec in specs {
+        let eval_res = crate::computed::evaluate_computed_signal(spec, &raw_streams);
+        let (times, values) = match eval_res {
+            Ok((ts, vs)) if !ts.is_empty() => (ts, vs),
+            Ok(_) => {
+                warnings.push(format!("计算信号「{}」求值结果为空，已跳过导出", spec.name));
+                continue;
+            }
+            Err(err) => {
+                warnings.push(format!("计算信号「{}」求值失败（已跳过）：{}", spec.name, err.message));
+                continue;
+            }
+        };
+        // 写入 raw_streams 供后续计算信号链式引用
+        let chain_pts: Vec<(f64, f64)> = times
+            .iter()
+            .copied()
+            .zip(values.iter().copied())
+            .collect();
+        raw_streams.insert(spec.key.clone(), chain_pts);
+
+        let base_col = {
+            let clean = crate::decoder::sanitize_identifier(&spec.name);
+            if clean.is_empty() || clean == "timestamp" {
+                format!("calc_{}", signal_names.len() + 1)
+            } else {
+                clean
+            }
+        };
+        let mut col_name = base_col.clone();
+        let mut serial = 2u32;
+        while used_names.contains(&col_name) {
+            col_name = format!("{base_col}_{serial}");
+            serial += 1;
+        }
+        used_names.insert(col_name.clone());
+        signal_names.push(col_name.clone());
+
+        let df = DataFrame::new_infer_height(vec![
+            Column::from(Series::from_vec("timestamp".into(), times)),
+            Column::from(Series::from_vec(col_name.into(), values)),
+        ])
+        .map_err(|err| CoreError::export_failed(format!("构造计算信号表失败：{err}")))?;
+        let lf = df.lazy();
+        joined = Some(match joined {
+            None => lf,
+            Some(acc) => acc.join(
+                lf,
+                [col("timestamp")],
+                [col("timestamp")],
+                JoinArgs::new(JoinType::Full).with_coalesce(JoinCoalesce::CoalesceColumns),
+            ),
+        });
+    }
+
+    let Some(lf) = joined else {
+        return Ok(warnings);
+    };
+    let mut comp_df = lf
+        .sort(["timestamp"], SortMultipleOptions::default())
+        .collect()
+        .map_err(|err| CoreError::export_failed(format!("合并计算信号表失败：{err}")))?;
+    if comp_df.height() == 0 {
+        return Ok(warnings);
+    }
+
+    let (t_min, t_max) = comp_df
+        .column("timestamp")
+        .ok()
+        .and_then(|c| c.f64().ok())
+        .map(|ca| {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for v in ca.iter().flatten() {
+                if v.is_finite() {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+            }
+            (lo.is_finite().then_some(lo), hi.is_finite().then_some(hi))
+        })
+        .unwrap_or((None, None));
+
+    let shard_path = run_dir.join("computed_signals_export.parquet");
+    {
+        let file = File::create(&shard_path).map_err(|err| {
+            CoreError::export_failed(format!("创建计算信号临时分片失败：{err}"))
+        })?;
+        ParquetWriter::new(file)
+            .with_compression(ParquetCompression::Lz4Raw)
+            .set_parallel(false)
+            .finish(&mut comp_df)
+            .map_err(|err| CoreError::export_failed(format!("写入计算信号临时分片失败：{err}")))?;
+    }
+
+    let ref_file = file_timings
+        .first()
+        .map(|t| t.path.clone())
+        .unwrap_or_else(|| shard_path.clone());
+    let key = TableKey {
+        channel: 0,
+        message: "Computed".to_string(),
+        frame_id: 0,
+    };
+    tables.insert(
+        key,
+        TableShards {
+            name: "Ch0_Computed".to_string(),
+            channel: 0,
+            message: "Computed".to_string(),
+            signal_names,
+            shards: vec![ShardRef {
+                path: shard_path,
+                file: ref_file,
+                t_min,
+                t_max,
+            }],
+            rows: comp_df.height() as u64,
+        },
+    );
+    Ok(warnings)
+}
+
+/// 为拆表 DataFrame 中的枚举信号追加紧邻的 `{signal}_text` 状态文字列。
+fn append_split_enum_columns(
+    df: DataFrame,
+    key: &TableKey,
+    runtime: &ExportRuntime,
+) -> Result<DataFrame, CoreError> {
+    if !runtime.decode_enum_text || runtime.enum_tables.is_empty() || df.height() == 0 {
+        return Ok(df);
+    }
+    let mut col_map: HashMap<String, &EnumLookup> = HashMap::new();
+    for name in df.get_column_names() {
+        let s = name.as_str();
+        if s == "timestamp" {
+            continue;
+        }
+        if let Some(lookup) = runtime
+            .enum_tables
+            .get(&(key.channel, key.message.clone(), s.to_string()))
+        {
+            col_map.insert(s.to_string(), lookup);
+        }
+    }
+    append_enum_columns_by_map(df, &col_map)
+}
+
+/// 为宽表 DataFrame 中的枚举信号追加紧邻的 `{final_col}_text` 状态文字列。
+fn append_wide_enum_columns(
+    df: DataFrame,
+    tables: &BTreeMap<TableKey, TableShards>,
+    runtime: &ExportRuntime,
+) -> Result<DataFrame, CoreError> {
+    if !runtime.decode_enum_text || runtime.enum_tables.is_empty() || df.height() == 0 {
+        return Ok(df);
+    }
+    let wide_names = plan_wide_names(tables);
+    let mut col_map: HashMap<String, &EnumLookup> = HashMap::new();
+    for (tkey, shards) in tables {
+        let Some(finals) = wide_names.per_table.get(tkey) else {
+            continue;
+        };
+        for (sig_name, final_name) in shards.signal_names.iter().zip(finals.iter()) {
+            if let Some(lookup) = runtime
+                .enum_tables
+                .get(&(tkey.channel, tkey.message.clone(), sig_name.clone()))
+            {
+                col_map.insert(final_name.clone(), lookup);
+            }
+        }
+    }
+    append_enum_columns_by_map(df, &col_map)
+}
+
+fn append_enum_columns_by_map(
+    df: DataFrame,
+    col_map: &HashMap<String, &EnumLookup>,
+) -> Result<DataFrame, CoreError> {
+    if col_map.is_empty() {
+        return Ok(df);
+    }
+    let existing: BTreeSet<String> = df
+        .get_column_names()
+        .iter()
+        .map(|n| n.to_string())
+        .collect();
+    let mut out_cols: Vec<Column> = Vec::with_capacity(df.width() + col_map.len());
+    for col_item in df.columns() {
+        let cname = col_item.name().to_string();
+        out_cols.push(col_item.clone());
+        let Some(lookup) = col_map.get(&cname) else {
+            continue;
+        };
+        let Ok(ca) = col_item.f64() else {
+            continue;
+        };
+        let mut text_name = format!("{cname}_text");
+        if existing.contains(&text_name) {
+            text_name = format!("{cname}_enum_text");
+        }
+        let vals: Vec<Option<&str>> = ca
+            .iter()
+            .map(|opt| opt.and_then(|v| lookup.lookup(v)))
+            .collect();
+        let text_series = Series::new(text_name.into(), vals);
+        out_cols.push(Column::from(text_series));
+    }
+    DataFrame::new_infer_height(out_cols)
+        .map_err(|err| CoreError::export_failed(format!("附加状态文字枚举列失败：{err}")))
 }
 
 // ---------------------------------------------------------------------------

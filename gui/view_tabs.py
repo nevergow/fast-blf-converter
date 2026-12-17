@@ -263,7 +263,7 @@ class ViewTabStrip(QFrame):
         self._tab_well = QFrame(self)
         self._tab_well.setObjectName("viewTabWell")
         well_row = QHBoxLayout(self._tab_well)
-        well_row.setContentsMargins(3, 3, 3, 3)
+        well_row.setContentsMargins(0, 0, 0, 0)
         well_row.setSpacing(2)
 
         self.tab_bar = _BrowserTabBar(self._tab_well)
@@ -423,11 +423,8 @@ class ViewTabStrip(QFrame):
     def apply_theme(self) -> None:
         pal = theme_tokens.current()
         is_light = pal.mode == theme_tokens.LIGHT_MODE
-        well_bg = "#E7E4DC" if is_light else "#121210"
-        tab_idle_bg = "rgba(255, 255, 255, 0.42)" if is_light else "rgba(255, 255, 255, 0.035)"
-        tab_idle_bd = "#DCD8CE" if is_light else "#262522"
-        tab_sel_bg = pal.surface if is_light else "#282724"
-        tab_sel_bd = "#C8C3B8" if is_light else "#46433D"
+        tab_sel_bg = pal.surface if is_light else "#262522"
+        tab_sel_bd = "#D6D1C6" if is_light else "#3C3A35"
         self.btn_new_tab.setIcon(ui_icons.icon("plus", size=13))
         self.btn_link_time.setIcon(
             ui_icons.icon(
@@ -438,15 +435,14 @@ class ViewTabStrip(QFrame):
         )
         self.setStyleSheet(
             f"QFrame#viewTabStrip {{ background: transparent; border: none; }}"
-            f"QFrame#viewTabWell {{ background: {well_bg}; border: 1px solid {pal.border}; "
-            f"border-radius: 8px; }}"
+            f"QFrame#viewTabWell {{ background: transparent; border: none; }}"
             f"QTabBar#viewTabBarInner {{ background: transparent; border: none; }}"
-            f"QTabBar#viewTabBarInner::tab {{ background: {tab_idle_bg}; color: {pal.text_secondary}; "
-            f"border: 1px solid {tab_idle_bd}; border-radius: 6px; "
-            f"padding: 3px 10px 3px 11px; margin-right: 3px; font-size: 12px; "
-            f"min-width: 72px; max-width: 210px; }}"
+            f"QTabBar#viewTabBarInner::tab {{ background: transparent; color: {pal.text_secondary}; "
+            f"border: 1px solid transparent; border-radius: 7px; "
+            f"padding: 4px 10px 4px 11px; margin-right: 2px; font-size: 12px; "
+            f"min-width: 68px; max-width: 210px; }}"
             f"QTabBar#viewTabBarInner::tab:hover {{ background: {pal.hover}; "
-            f"color: {pal.text_primary}; border-color: {pal.border_hover}; }}"
+            f"color: {pal.text_primary}; border-color: transparent; }}"
             f"QTabBar#viewTabBarInner::tab:selected {{ background: {tab_sel_bg}; "
             f"color: {pal.text_primary}; border: 1px solid {tab_sel_bd}; "
             f"border-bottom: 2px solid {pal.accent}; font-weight: 600; }}"
@@ -454,9 +450,8 @@ class ViewTabStrip(QFrame):
             f"border-radius: 4px; padding: 0px; margin-left: 2px; }}"
             f"QToolButton#viewTabCloseBtn:hover {{ background: {pal.hover}; }}"
             f"QToolButton#viewTabAddBtn {{ background: transparent; color: {pal.text_secondary}; "
-            f"border: 1px solid transparent; border-radius: 5px; }}"
-            f"QToolButton#viewTabAddBtn:hover {{ background: {pal.surface}; color: {pal.text_primary}; "
-            f"border-color: {pal.border}; }}"
+            f"border: 1px solid transparent; border-radius: 6px; }}"
+            f"QToolButton#viewTabAddBtn:hover {{ background: {pal.hover}; color: {pal.text_primary}; }}"
             f"QToolButton#viewTabLinkBtn {{ background: transparent; color: {pal.text_muted}; "
             f"border: 1px solid transparent; border-radius: 7px; }}"
             f"QToolButton#viewTabLinkBtn:hover {{ color: {pal.text_primary}; background: {pal.hover}; "

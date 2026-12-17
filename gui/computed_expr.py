@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import ast
+import fnmatch
 import json
 import math
 import re
@@ -66,6 +67,11 @@ COMPUTED_PRESETS: tuple[ComputedPreset, ...] = (
     ComputedPreset("diff", "微分 dA/dt", "diff(A)", "变化率", "/s", False, "一阶时间导数（如加速度/温升率）"),
     ComputedPreset("integral", "积分 ∫A dt", "integral(A)", "积分", "", False, "梯形数值积分（如安时/里程）"),
     ComputedPreset("power_kw", "电功率 U × I / 1000", "A * B / 1000", "功率", "kW", True, "电压(V) × 电流(A) 换算 kW"),
+    ComputedPreset("energy_wh", "累计能量 (Wh)", "integral(A * B) / 3600", "累计能量", "Wh", True, "电压(V) × 电流(A) 梯形积分换算 Wh"),
+    ComputedPreset("charge_wh", "充电能量 (Wh)", "integral(where(B > 0, A * B, 0)) / 3600", "充电能量", "Wh", True, "仅累计电流 B > 0 的充电能量 (Wh)"),
+    ComputedPreset("discharge_wh", "放电能量 (Wh)", "integral(where(B < 0, -A * B, 0)) / 3600", "放电能量", "Wh", True, "仅累计电流 B < 0 的放电能量 (Wh)"),
+    ComputedPreset("capacity_ah", "累计安时 (Ah)", "integral(A) / 3600", "累计安时", "Ah", False, "电流(A) 对时间积分换算 Ah"),
+    ComputedPreset("cell_spread", "单体最大压差 (max - min)", "max(A, B) - min(A, B)", "单体压差", "V", True, "单体最高/最低压差（也支持通配符批量聚合：spread([CellV_*]) 或 max([CellV_*]) - min([CellV_*])）"),
     ComputedPreset("movavg", "滑动平均 (10 点)", "movavg(A, 10)", "滑动平均", "", False, "10 点尾部移动平均去噪"),
     ComputedPreset("lowpass", "一阶低通滤波 (τ=0.2s)", "lowpass(A, 0.2)", "低通滤波", "", False, "RC 一阶低通滤波平滑抖动"),
     ComputedPreset("scale", "线性缩放 (k·A + b)", "A * 1.0 + 0.0", "换算值", "", False, "自定义斜率与偏置换算"),
@@ -243,9 +249,29 @@ def compile_expression(
 
     vmap = {str(k): str(v) for k, v in (var_map or {}).items() if k and v}
     synthetic_map: dict[str, str] = {}
+    synthetic_wildcard_map: dict[str, list[str]] = {}
+
+    def _expand_wildcard(pattern: str) -> list[str]:
+        pat = str(pattern or "").strip()
+        has_slash = "/" in pat
+        matched: list[str] = []
+        for ck in cat_list:
+            if str(ck).startswith("calc/"):
+                continue
+            target = ck if has_slash else str(ck).split("/", 2)[-1]
+            if fnmatch.fnmatchcase(target, pat):
+                matched.append(ck)
+        if not matched:
+            raise ExprCompileError(f"通配符 `[{pat}]` 未匹配到任何信号，请检查信号名前缀")
+        return matched
 
     def _replace_ref(m: re.Match) -> str:
         raw_tok = (m.group(1) or m.group(2) or "").strip()
+        if any(ch in raw_tok for ch in "*?"):
+            matched = _expand_wildcard(raw_tok)
+            syn = f"__fblf_wild_{len(synthetic_wildcard_map)}__"
+            synthetic_wildcard_map[syn] = matched
+            return syn
         resolved = _resolve_signal_ref(raw_tok, vmap, cat_list, by_sig_name)
         syn = f"__fblf_sig_{len(synthetic_map)}__"
         synthetic_map[syn] = resolved
@@ -265,6 +291,29 @@ def compile_expression(
             referenced.append(key)
         return {"op": "var", "key": key}
 
+    def _fold_balanced(fn_name: str, nodes: list[dict]) -> dict:
+        """平衡二叉树折叠多参数聚合（支持 100+ 单体电压而不爆栈）。"""
+        assert nodes
+        if len(nodes) == 1:
+            return nodes[0]
+        mid = len(nodes) // 2
+        return {
+            "op": "binary",
+            "fn_name": fn_name,
+            "left": _fold_balanced(fn_name, nodes[:mid]),
+            "right": _fold_balanced(fn_name, nodes[mid:]),
+        }
+
+    def _expand_call_args(call_args: list[ast.AST]) -> list[dict]:
+        out: list[dict] = []
+        for arg in call_args:
+            if isinstance(arg, ast.Name) and arg.id in synthetic_wildcard_map:
+                for key in synthetic_wildcard_map[arg.id]:
+                    out.append(_rec_var(key))
+            else:
+                out.append(_visit(arg))
+        return out
+
     def _visit(node: ast.AST) -> dict:
         if isinstance(node, ast.Constant):
             if isinstance(node.value, bool):
@@ -275,6 +324,8 @@ def compile_expression(
 
         if isinstance(node, ast.Name):
             ident = node.id
+            if ident in synthetic_wildcard_map:
+                raise ExprCompileError("通配符信号组只能放在聚合函数 min / max / sum / mean / spread 内使用")
             if ident in synthetic_map:
                 return _rec_var(synthetic_map[ident])
             if ident in vmap:
@@ -363,6 +414,33 @@ def compile_expression(
                 if len(args) != 1:
                     raise ExprCompileError(f"函数 `{fname}` 需要 1 个参数（当前 {len(args)} 个）")
                 return {"op": "unary", "fn_name": _UNARY_FUNCS[fname], "arg": _visit(args[0])}
+            if fname in ("min", "max", "sum", "mean", "avg", "spread"):
+                expanded = _expand_call_args(args)
+                if not expanded:
+                    raise ExprCompileError(f"聚合函数 `{fname}` 至少需要 1 个参数")
+                if fname in ("min", "max"):
+                    return _fold_balanced(fname, expanded)
+                if fname == "sum":
+                    return _fold_balanced("add", expanded)
+                if fname in ("mean", "avg"):
+                    total_ast = _fold_balanced("add", expanded)
+                    if len(expanded) == 1:
+                        return total_ast
+                    return {
+                        "op": "binary",
+                        "fn_name": "div",
+                        "left": total_ast,
+                        "right": {"op": "const", "value": float(len(expanded))},
+                    }
+                if fname == "spread":
+                    if len(expanded) == 1:
+                        return {"op": "const", "value": 0.0}
+                    return {
+                        "op": "binary",
+                        "fn_name": "sub",
+                        "left": _fold_balanced("max", expanded),
+                        "right": _fold_balanced("min", expanded),
+                    }
             if fname in _BINARY_FUNCS:
                 if len(args) != 2:
                     raise ExprCompileError(f"函数 `{fname}` 需要 2 个参数（当前 {len(args)} 个）")

@@ -37,7 +37,11 @@ DEFAULT_EXPORT = {
     "ffill_max_gap_ms": None,
     "time_start_s": None,
     "time_end_s": None,
+    "slice_time_mode": "relative",
+    "decode_enum_text": False,
+    "export_computed": True,
 }
+SLICE_TIME_MODES = ("relative", "absolute")
 EXPORT_FORMATS = ("csv", "parquet", "xlsx")
 TIME_FORMATS = ("relative_s", "relative_ms", "absolute", "unix_s")
 FILL_POLICIES = ("none", "hold", "linear")
@@ -242,6 +246,16 @@ def _coerce_export(raw) -> tuple[dict, list[str]]:
         warnings.append("截取结束时间不大于起始时间，已重置为全量导出")
         export["time_start_s"] = None
         export["time_end_s"] = None
+    if "slice_time_mode" in raw:
+        sm = raw.get("slice_time_mode")
+        if sm in SLICE_TIME_MODES:
+            export["slice_time_mode"] = sm
+        else:
+            warnings.append(f"切片时间模式 {sm!r} 非法，已回落为 relative")
+    if "decode_enum_text" in raw:
+        export["decode_enum_text"] = bool(raw["decode_enum_text"])
+    if "export_computed" in raw:
+        export["export_computed"] = bool(raw["export_computed"])
     return export, warnings
 
 

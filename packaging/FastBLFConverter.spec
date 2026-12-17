@@ -55,6 +55,25 @@ a = Analysis(
         "view_tabs",
         "computed_expr",
         "i18n",
+        "blf_widgets",
+        "signal_tree",
+        "main_worker",
+        "main_dialogs",
+        "theme_loader",
+        "selftest_core",
+        "selftest_convert",
+        "selftest_plot",
+        "plot_format",
+        "plot_dialogs",
+        "plot_pickers",
+        "plot_minimap",
+        "plot_xy",
+        "plot_readout_panels",
+        "plot_signal_panel",
+        "plot_axis_panel",
+        "plot_selected_list",
+        "plot_selected_panel",
+        "plot_style_drawer",
     ],
     hookspath=[],
     hooksconfig={},
@@ -90,7 +109,7 @@ def _read_workspace_version(root: Path) -> str:
         m = _re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo.read_text(encoding="utf-8"))
         if m:
             return m.group(1)
-    return "1.0.0"
+    return "1.0.1"
 
 _APP_VERSION = _read_workspace_version(ROOT)
 _ICON_ICO = ROOT / "packaging" / "icon.ico"

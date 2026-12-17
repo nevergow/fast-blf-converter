@@ -49,3 +49,12 @@
   `extension-module`，因此会链接 `libpython3.12.dylib`；不设这个变量时测试二进制启动即 `SIGABRT`
   `Library not loaded`，看起来像"测试全挂"）。`scripts/dev_install.sh` 里已内置该变量。
 * 探针必须走真实入口（历史教训：只写树节点不写 `dbc_by_channel` → 误报 `EMPTY_RESULT`）。
+
+## 模块化开发规范（强制）
+
+* **禁止继续向巨型文件堆叠代码**：后续所有新增功能、新弹窗、新面板、新导出器或新算法，**必须新建独立的职责单一子模块**（Python 放在 `gui/<feature>.py`，Rust 放在 `crates/fast_blf_core/src/<module>/<subfeature>.rs`），**严禁继续往 `gui/main.py`、`gui/plot_view.py` 或 `crates/fast_blf_core/src/plot_session/mod.rs` 里直接堆砌新代码**。
+* **模块规模与边界**：新增子模块尽量控制在 **300～600 行**以内，保持单一职责；主入口文件仅保留高层装配与路由。
+* **通信解耦**：子模块**禁止**直接读写 `MainWindow`、`PreviewWorkspace` 或 `PlotSession`/`SessionInner` 的私有内部状态；统一通过清晰的数据结构（dataclass / struct）、纯函数或 Qt `Signal`/`Slot` 通信。
+* **兼容与打包同步**：
+  * `gui/` 下所有同级导入必须使用双模式 `try: import foo except ImportError: from gui import foo`，同时兼容脚本启动（`python gui/main.py`）与包导入（`from gui import main`）。
+  * 每新增一个 `gui/*.py` 子模块，必须同步登记到 `packaging/FastBLFConverter.spec` 的 `hiddenimports` 中，确保 PyInstaller 便携包打包不缺模块。

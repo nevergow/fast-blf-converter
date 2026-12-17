@@ -37,15 +37,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QEasingCurve, QEvent, QMimeData, QModelIndex, QObject, QPoint, QPropertyAnimation, QRect, QSize,
-    QSortFilterProxyModel, QThread, QTimer, Qt, QUrl, Signal,
+    QDateTime, QEasingCurve, QEvent, QMimeData, QModelIndex, QObject, QPoint, QPropertyAnimation, QRect, QSize,
+    QSortFilterProxyModel, QThread, QTimeZone, QTimer, Qt, QUrl, Signal,
 )
 from PySide6.QtGui import (
     QAction, QColor, QDesktopServices, QDrag, QFont, QFontDatabase, QIcon, QKeySequence, QPainter,
     QPixmap, QShortcut, QStandardItem, QStandardItemModel,
 )
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDateTimeEdit, QDialog, QDoubleSpinBox,
     QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
     QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStackedWidget,
@@ -53,6 +53,30 @@ from PySide6.QtWidgets import (
 )
 
 try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path 首位
+    from blf_widgets import (
+        BLF_SORT_MODES,
+        LOG_FILE_EXTS,
+        MDF_VIRTUAL_CHANNEL,
+        STATUS_DONE,
+        STATUS_FAILED,
+        STATUS_MERGING,
+        STATUS_PARSING,
+        STATUS_PENDING,
+        BlfFileEntry,
+        BlfFileTree,
+        _ClickScrim,
+        _ElidedLabel,
+        _PreviewBlfList,
+        _is_log_file,
+        _natural_sort_key,
+        _read_log_start_epoch,
+        _read_log_time_bounds,
+        _status_color,
+        _unpack_blf_systemtime,
+        fmt_duration,
+        fmt_float,
+        human_size,
+    )
     from check_delegate import (
         CheckStateDelegate, PLOT_COLOR_ROLE, PLOT_VIS_ROLE, RIGHT_FRAMES_ROLE, RIGHT_META_ROLE,
     )
@@ -63,6 +87,32 @@ try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path �
     import presets as preset_store
     import signal_history
     import theme_tokens
+    from theme_loader import (
+        APP_ICON_SIZES,
+        ICON_PATH,
+        MONO_FONT_FAMILIES,
+        THEME_FONT_DECL,
+        THEME_MONO_DECL,
+        THEME_PATH,
+        UI_FONT_FAMILIES,
+        WINDOWS_APP_USER_MODEL_ID,
+        _APP_ICON_CACHE,
+        _THEME_QSS_CACHE,
+        _cached_font_families,
+        _mono_font,
+        _resolve_font_family,
+        _resolve_mono_family,
+        _resolve_ui_assets_dir,
+        _resource_roots,
+        _runtime_font_decl,
+        _runtime_mono_decl,
+        _set_windows_app_user_model_id,
+        _ui_font,
+        apply_app_icon,
+        load_theme,
+        resolve_icon_path,
+        resolve_theme_path,
+    )
     import ui_kit
     import updater as app_updater
     import view_tabs
@@ -72,8 +122,86 @@ try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path �
         WORKSPACE_DEFAULT_MAX_VISIBLE,
     )
     import report_html as report_builder
+    from selftest_convert import (
+        _csv_first_cells,
+        _linear_expected,
+        _read_fill_csv,
+        _run_gui_convert,
+        _setup_scan_tree,
+        run_selftest_fill,
+        run_selftest_progress,
+        run_selftest_progress_monotonic,
+    )
+    from selftest_core import (
+        _destroy_window,
+        _dump_target,
+        _pump_convert,
+        _pump_scan,
+        run_dump_check_states,
+        run_selftest_config,
+        run_selftest_deep,
+        run_selftest_parse,
+    )
+    from selftest_plot import (
+        _destroy_widget,
+        _percentile,
+        _render_canvas_ms,
+        _write_bulk_dbc,
+        run_selftest_plot,
+        run_selftest_plot_perf,
+    )
+    from signal_tree import (
+        CH_ROLE,
+        DBC_PATH_ROLE,
+        MSG_FRAMES_ROLE,
+        MSG_ROLE,
+        NODE_CHANNEL,
+        NODE_DBC,
+        NODE_MESSAGE,
+        NODE_ROLE,
+        NODE_SIGNAL,
+        SIG_ROLE,
+        TEXT_ROLE,
+        SignalFilterProxy,
+        SignalTreeView,
+    )
     from log_setup import LOGGER_NAME, log_dir, log_path, setup_logging, shutdown_logging
+    from main_dialogs import (
+        CacheSettingsDialog,
+        PresetPickerDialog,
+        ShortcutsDialog,
+    )
+    from main_worker import (
+        Worker,
+        _ORPHAN_MAIN_WORKERS,
+        _close_orphan_session,
+        _reap_or_orphan_worker,
+    )
 except ImportError:  # 作为包导入（gui.main）时
+    from gui.blf_widgets import (
+        BLF_SORT_MODES,
+        LOG_FILE_EXTS,
+        MDF_VIRTUAL_CHANNEL,
+        STATUS_DONE,
+        STATUS_FAILED,
+        STATUS_MERGING,
+        STATUS_PARSING,
+        STATUS_PENDING,
+        BlfFileEntry,
+        BlfFileTree,
+        _ClickScrim,
+        _ElidedLabel,
+        _PreviewBlfList,
+        _is_log_file,
+        _natural_sort_key,
+        _read_log_start_epoch,
+        _read_log_time_bounds,
+        _status_color,
+        _unpack_blf_systemtime,
+        fmt_duration,
+        fmt_float,
+        human_size,
+    )
     from gui.check_delegate import (
         CheckStateDelegate, PLOT_COLOR_ROLE, PLOT_VIS_ROLE, RIGHT_FRAMES_ROLE, RIGHT_META_ROLE,
     )
@@ -84,6 +212,32 @@ except ImportError:  # 作为包导入（gui.main）时
     from gui import presets as preset_store
     from gui import signal_history
     from gui import theme_tokens
+    from gui.theme_loader import (
+        APP_ICON_SIZES,
+        ICON_PATH,
+        MONO_FONT_FAMILIES,
+        THEME_FONT_DECL,
+        THEME_MONO_DECL,
+        THEME_PATH,
+        UI_FONT_FAMILIES,
+        WINDOWS_APP_USER_MODEL_ID,
+        _APP_ICON_CACHE,
+        _THEME_QSS_CACHE,
+        _cached_font_families,
+        _mono_font,
+        _resolve_font_family,
+        _resolve_mono_family,
+        _resolve_ui_assets_dir,
+        _resource_roots,
+        _runtime_font_decl,
+        _runtime_mono_decl,
+        _set_windows_app_user_model_id,
+        _ui_font,
+        apply_app_icon,
+        load_theme,
+        resolve_icon_path,
+        resolve_theme_path,
+    )
     from gui import ui_kit
     from gui import updater as app_updater
     from gui import view_tabs
@@ -93,7 +247,61 @@ except ImportError:  # 作为包导入（gui.main）时
         WORKSPACE_DEFAULT_MAX_VISIBLE,
     )
     from gui import report_html as report_builder
+    from gui.selftest_convert import (
+        _csv_first_cells,
+        _linear_expected,
+        _read_fill_csv,
+        _run_gui_convert,
+        _setup_scan_tree,
+        run_selftest_fill,
+        run_selftest_progress,
+        run_selftest_progress_monotonic,
+    )
+    from gui.selftest_core import (
+        _destroy_window,
+        _dump_target,
+        _pump_convert,
+        _pump_scan,
+        run_dump_check_states,
+        run_selftest_config,
+        run_selftest_deep,
+        run_selftest_parse,
+    )
+    from gui.selftest_plot import (
+        _destroy_widget,
+        _percentile,
+        _render_canvas_ms,
+        _write_bulk_dbc,
+        run_selftest_plot,
+        run_selftest_plot_perf,
+    )
+    from gui.signal_tree import (
+        CH_ROLE,
+        DBC_PATH_ROLE,
+        MSG_FRAMES_ROLE,
+        MSG_ROLE,
+        NODE_CHANNEL,
+        NODE_DBC,
+        NODE_MESSAGE,
+        NODE_ROLE,
+        NODE_SIGNAL,
+        SIG_ROLE,
+        TEXT_ROLE,
+        SignalFilterProxy,
+        SignalTreeView,
+    )
     from gui.log_setup import LOGGER_NAME, log_dir, log_path, setup_logging, shutdown_logging
+    from gui.main_dialogs import (
+        CacheSettingsDialog,
+        PresetPickerDialog,
+        ShortcutsDialog,
+    )
+    from gui.main_worker import (
+        Worker,
+        _ORPHAN_MAIN_WORKERS,
+        _close_orphan_session,
+        _reap_or_orphan_worker,
+    )
 
 #: Step 22：全应用唯一 logger。窗口化 exe 下 stderr 不可用，一切诊断信息走日志文件。
 logger = logging.getLogger(LOGGER_NAME)
@@ -151,9 +359,6 @@ ADD_CHANNEL_TEXT = "添加通道…"
 ADD_CHANNEL_STATUS_TIP = ("手动添加一个通道节点（通道号 1~64，默认预填当前最大通道号 +1）；"
                           "添加后可在该节点上右键「添加 DBC…」")
 KERNEL_MISSING_TEXT = "⚠ Rust 内核未就绪（请先 maturin develop）"
-STATUS_PENDING, STATUS_PARSING, STATUS_MERGING, STATUS_DONE, STATUS_FAILED = (
-    "待处理", "解析中", "合并中", "✓ 已完成", "✗ 失败",
-)
 RESAMPLE_CHOICES: list[tuple[str, float | None]] = [
     ("保持原始时序", None),
     ("1 Hz", 1.0),
@@ -206,29 +411,17 @@ _BUSY_SWEEP_MAX = 95
 _PHASE_HEADINGS = {1: "阶段 1/2 · 解码", 2: "阶段 2/2 · 合并导出"}
 #: 绝对时间输出的正则（用于 ``--selftest-progress`` 校验）。
 ABSOLUTE_TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6}$")
-NODE_ROLE = Qt.ItemDataRole.UserRole + 1
-TEXT_ROLE = Qt.ItemDataRole.UserRole + 2
 #: Step 18：预览设置写在预设 JSON 的一个附加字段里（不改变 presets.py 的 schema）。
 PREVIEW_PRESET_KEY = "preview"
 #: 节点携带的结构化数据（按名字恢复勾选 / 回读 DBC 绑定用）。
-CH_ROLE = Qt.ItemDataRole.UserRole + 3       # 通道号 int
-MSG_ROLE = Qt.ItemDataRole.UserRole + 4      # 报文名 str
-SIG_ROLE = Qt.ItemDataRole.UserRole + 5      # 信号名 str
-DBC_PATH_ROLE = Qt.ItemDataRole.UserRole + 6  # DBC 绝对路径 str
-MSG_FRAMES_ROLE = Qt.ItemDataRole.UserRole + 7  # 报文观测帧数 int
 
 #: 支持的日志文件后缀（Vector BLF + ETAS INCA DAT / ASAM MDF 3.x）。
-LOG_FILE_EXTS = (".blf", ".dat", ".mdf")
 #: INCA / MDF 3.x 在统一信号树中的专属虚拟通道号（与 Rust `mdf3::MDF_VIRTUAL_CHANNEL` 一致）。
-MDF_VIRTUAL_CHANNEL = 100
 
 
-def _is_log_file(path: str) -> bool:
-    return bool(path) and path.lower().endswith(LOG_FILE_EXTS)
 
 
 #: 节点类型（存于 NODE_ROLE）。
-NODE_CHANNEL, NODE_DBC, NODE_MESSAGE, NODE_SIGNAL = "channel", "dbc", "message", "signal"
 
 #: DBC 节点状态文案（对齐任务书 Step 6a 第 1 条）。
 DBC_STATUS_OK, DBC_STATUS_FAIL, DBC_STATUS_PENDING, DBC_STATUS_PARSING = (
@@ -238,16 +431,6 @@ def _dbc_error_color() -> QColor:
     return QColor(theme_tokens.current().error)
 
 
-def _status_color(status: str) -> QColor:
-    pal = theme_tokens.current()
-    mapping = {
-        STATUS_PENDING: pal.text_secondary,
-        STATUS_PARSING: pal.accent,
-        STATUS_MERGING: pal.accent,
-        STATUS_DONE: pal.success,
-        STATUS_FAILED: pal.error,
-    }
-    return QColor(mapping.get(status, pal.text_primary))
 
 
 DBC_ERROR_COLOR = QColor("#F06478")  # 向后兼容常量；运行期优先走 _dbc_error_color()
@@ -267,164 +450,31 @@ DUMP_CHECK_WIDTH = 420
 
 # --------------------------------------------------------------- 资源路径 ----
 # 主题等只读资源需要同时适配开发态与 PyInstaller 冻结态，定位逻辑统一收敛在此处。
-def _resource_roots() -> list[Path]:
-    """返回只读资源的候选根目录（冻结态优先，开发态兜底）。
-
-    * 冻结态（PyInstaller onedir）：可执行文件同级目录优先（绿色包在该处复制了一份
-      可手工改的 ``gui/theme.qss``），其次 ``sys._MEIPASS``（onedir 下即 ``_internal``，
-      spec 的 datas 落点），最后同级 ``_internal`` 目录，以兼容不同 PyInstaller 版本。
-    * 开发态：本文件所在目录（``gui/``）与当前工作目录。
-    """
-    roots: list[Path] = []
-    if getattr(sys, "frozen", False):
-        exe_dir = Path(sys.executable).resolve().parent
-        for candidate in (exe_dir, getattr(sys, "_MEIPASS", None), exe_dir / "_internal"):
-            if candidate:
-                path = Path(candidate)
-                if path not in roots:
-                    roots.append(path)
-    for candidate in (Path(__file__).resolve().parent, Path.cwd()):
-        if candidate not in roots:
-            roots.append(candidate)
-    return roots
 
 
-def resolve_theme_path(mode: str | None = None) -> Path:
-    """定位对应主题的 QSS：``FBLF_THEME`` 环境变量 > 资源根 ``gui/theme[_light].qss``。"""
-    override = os.environ.get("FBLF_THEME")
-    active = (mode or theme_tokens.get_mode()).strip().lower()
-    filename = "theme_light.qss" if active == theme_tokens.LIGHT_MODE else "theme.qss"
-    candidates: list[Path] = []
-    if override and active == theme_tokens.DARK_MODE:
-        candidates.append(Path(override).expanduser())
-    for root in _resource_roots():
-        candidates.append(root / "gui" / filename)  # spec datas 目标目录
-        candidates.append(root / filename)          # 扁平布局兜底
-    for path in candidates:
-        if path.is_file():
-            return path
-    return candidates[0]
 
 
-THEME_PATH = resolve_theme_path(theme_tokens.DARK_MODE)
 
 
-def resolve_icon_path() -> Path:
-    """定位窗口图标 ``gui/assets/icon.png``：``FBLF_ICON`` 环境变量 > 资源根下 ``gui/assets``。
-
-    与 :func:`resolve_theme_path` 共用 :func:`_resource_roots`：spec 的 ``datas`` 把
-    ``gui/assets`` 原样放进产物的 ``gui/assets``，所以开发态与冻结态的**相对路径一致**，
-    不需要分支。``gui/assets/icon.png`` 由 ``scripts/make_icons.py`` 从设计稿生成，是
-    唯一图标源（.ico / .icns 是同一次生成的派生物）。
-    """
-    override = os.environ.get("FBLF_ICON")
-    candidates: list[Path] = []
-    if override:
-        candidates.append(Path(override).expanduser())
-    for root in _resource_roots():
-        candidates.append(root / "gui" / "assets" / "icon.png")  # spec datas 目标目录
-        candidates.append(root / "assets" / "icon.png")         # 扁平布局兜底
-    for path in candidates:
-        if path.is_file():
-            return path
-    return candidates[0]
 
 
-ICON_PATH = resolve_icon_path()
 
 
-APP_ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
-WINDOWS_APP_USER_MODEL_ID = "FastBLFConverter.Desktop"
 
 
-def _set_windows_app_user_model_id() -> None:
-    """在 Windows 上注册独立 AppUserModelID，避免任务栏图标被归并或缓存错乱。"""
-    if sys.platform != "win32":
-        return
-    try:
-        import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-            WINDOWS_APP_USER_MODEL_ID
-        )
-    except Exception:  # noqa: BLE001 - 非致命，绝不阻断启动
-        pass
 
 
-def apply_app_icon(app: QApplication, *, theme_mode: str | None = None) -> bool:
-    """设应用图标（逐尺寸注册 16~512px 精确像素专稿，并按浅/深色主题自动切换），返回是否加载成功。
 
-    图标缺失只记日志不抛：它影响观感不影响功能，绝不该拦住启动。
-    """
-    mode = (theme_mode or theme_tokens.get_mode()).strip().lower()
-    use_light = mode == theme_tokens.LIGHT_MODE
-    icon = QIcon()
-    loaded_sizes: list[int] = []
-    override = os.environ.get("FBLF_ICON")
-    if not override:
-        base_dir = ICON_PATH.parent
-        preferred_dir = base_dir / ("icons_light" if use_light else "icons")
-        preferred_png = base_dir / ("icon_light.png" if use_light else "icon.png")
-        preferred_ico = base_dir / ("icon_light.ico" if use_light else "icon.ico")
 
-        sizes_dir = preferred_dir if preferred_dir.is_dir() else (base_dir / "icons")
-        main_png = preferred_png if preferred_png.is_file() else ICON_PATH
-        ico_path = preferred_ico if preferred_ico.is_file() else (base_dir / "icon.ico")
 
-        if sizes_dir.is_dir():
-            for size in APP_ICON_SIZES:
-                candidate = sizes_dir / f"icon_{size}.png"
-                if candidate.is_file():
-                    icon.addFile(str(candidate), QSize(size, size))
-                    loaded_sizes.append(size)
-        if main_png.is_file():
-            icon.addFile(str(main_png), QSize(512, 512))
-            loaded_sizes.append(512)
-        if icon.isNull() and ico_path.is_file():
-            icon = QIcon(str(ico_path))
-    else:
-        icon = QIcon(str(ICON_PATH))
 
-    if icon.isNull():
-        logger.warning("[GUI] 未能加载窗口图标 %s（不影响启动）", ICON_PATH)
-        return False
-    app.setWindowIcon(icon)
-    if loaded_sizes:
-        logger.info("[GUI] 多尺寸窗口图标已加载（%s）：%s（%s px）",
-                    "light" if use_light else "dark",
-                    ICON_PATH.parent, ",".join(str(s) for s in loaded_sizes))
-    else:
-        logger.info("[GUI] 窗口图标已加载：%s", ICON_PATH)
-    return True
 
 
 # ------------------------------------------------------------------- 小工具 --
-def human_size(num_bytes: int) -> str:
-    """把字节数格式化成便于阅读的字符串。"""
-    try:
-        size = float(num_bytes)
-    except (TypeError, ValueError):
-        return "—"
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if size < 1024.0 or unit == "TB":
-            return f"{int(size)} {unit}" if unit == "B" else f"{size:.1f} {unit}"
-        size /= 1024.0
-    return f"{size:.1f} TB"
 
 
-def fmt_float(value: float, digits: int = 3) -> str:
-    """去掉无意义的小数尾零（100ms 而不是 100.00ms）。"""
-    return f"{value:.{digits}f}".rstrip("0").rstrip(".") or "0"
 
 
-def fmt_duration(seconds: float) -> str:
-    """秒 → ``MM:SS``（不足 1 小时）或 ``H:MM:SS``（进度区的「已用 / 用时」）。"""
-    try:
-        total = max(0, int(seconds))
-    except (TypeError, ValueError):
-        total = 0
-    hours, remainder = divmod(total, 3600)
-    minutes, secs = divmod(remainder, 60)
-    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes:02d}:{secs:02d}"
 
 
 if sys.version_info < (3, 10):  # PySide6 6.10 与 Rust 扩展都要求 3.10+
@@ -439,1476 +489,48 @@ def tune(widget, **props) -> None:
         setter(*value) if isinstance(value, tuple) else setter(value)
 
 
-def _natural_sort_key(text: str) -> tuple:
-    """自然文件名排序键（如 log_2.blf 排在 log_10.blf 前面）。"""
-    parts = re.split(r"(\d+)", str(text or "").lower())
-    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts if p)
 
 
-def _read_log_start_epoch(path: str) -> float | None:
-    """O(1) 仅读文件头获取录制启动 Unix 秒（BLF LOGG 墙钟 / INCA MDF3 HDBLOCK；缺省返回 mtime）。"""
-    try:
-        with open(path, "rb") as fh:
-            head = fh.read(228)
-        if len(head) >= 56 and head[0:4] == b"LOGG":
-            year, month, _dow, day, hour, minute, second, millis = struct.unpack_from("<8H", head, 40)
-            if 1970 <= year <= 2200 and 1 <= month <= 12 and 1 <= day <= 31 and hour <= 23 and minute <= 59 and second <= 59:
-                dt = datetime(year, month, day, hour, minute, second, min(999, millis) * 1000, tzinfo=timezone.utc)
-                return dt.timestamp()
-        elif len(head) >= 98 and head[0:3] == b"MDF" and head[64:66] == b"HD":
-            # MDF 3.x HDBLOCK: offset 64 + 18 = 82 (DD:MM:YYYY 10B), offset 64 + 28 = 92 (HH:MM:SS 8B)
-            d_str = head[82:92].decode("ascii", errors="ignore").strip("\x00 ")
-            t_str = head[92:100].decode("ascii", errors="ignore").strip("\x00 ")
-            if len(d_str) == 10 and len(t_str) == 8:
-                dd, mm, yyyy = int(d_str[0:2]), int(d_str[3:5]), int(d_str[6:10])
-                hh, mi, ss = int(t_str[0:2]), int(t_str[3:5]), int(t_str[6:8])
-                if 1970 <= yyyy <= 2200 and 1 <= mm <= 12 and 1 <= dd <= 31:
-                    return datetime(yyyy, mm, dd, hh, mi, ss, tzinfo=timezone.utc).timestamp()
-    except Exception:  # noqa: BLE001 - 损坏/不可读文件静默回退到 mtime
-        pass
-    try:
-        return float(os.path.getmtime(path))
-    except OSError:
-        return None
 
 
-BLF_SORT_MODES: list[tuple[str, str]] = [
-    ("按录制时间升序（推荐）", "time_asc"),
-    ("按文件名自然排序 (A→Z)", "name_asc"),
-    ("按文件名降序 (Z→A)", "name_desc"),
-    ("按文件大小降序", "size_desc"),
-]
+
+
+
+
 
 
 # ------------------------------------------------------- 左侧：文件列表条目 --
-@dataclass
-class BlfFileEntry:
-    """单个待处理 BLF（与文件树一行一一对应）。"""
-
-    path: str
-    size: int
-    status: str = STATUS_PENDING
-    error: str | None = None
-    start_ts: float | None = None
-    item: QTreeWidgetItem | None = field(default=None, repr=False)
-
-    @property
-    def name(self) -> str:
-        return os.path.basename(self.path)
-
-    def apply_status(self, status: str, error: str | None = None) -> None:
-        self.status = status
-        if error is not None:
-            self.error = error
-        if self.item is None:
-            return
-        self.item.setText(2, status); self.item.setForeground(2, _status_color(status))
-        self.item.setToolTip(0, self.path if not self.error else f"{self.path}\n{self.error}")
 
 
-class BlfFileTree(QTreeWidget):
-    """左树：支持从资源管理器拖入多个 ``.blf`` 或文件夹（递归收集），空列表时展示拖拽引导。"""
-
-    files_dropped = Signal(list)
-    remove_requested = Signal()
-    clear_requested = Signal()
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("blfFileTree")
-        self._drop_enabled = True
-        self.setAcceptDrops(True)
-        self.setColumnCount(3)
-        self.setHeaderLabels(["文件名", "大小", "状态"])
-        self.setRootIsDecorated(False)
-        self.setAlternatingRowColors(True)
-        self.setUniformRowHeights(True)
-        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.customContextMenuRequested.connect(self._on_context_menu)
-        header = self.header()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.setMinimumWidth(280)
-
-        # 空态引导浮层：直接挂在 viewport 上且透传鼠标事件，拖拽到任意位置都可命中 dropEvent。
-        self._empty_overlay = QWidget(self.viewport())
-        self._empty_overlay.setObjectName("emptyDropHint")
-        self._empty_overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        ov_layout = QVBoxLayout(self._empty_overlay)
-        ov_layout.setContentsMargins(16, 10, 16, 10)
-        ov_layout.setSpacing(4)
-        ov_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        self._empty_icon_lbl = QLabel(self._empty_overlay)
-        self._empty_icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._empty_icon_lbl.setPixmap(
-            ui_icons.pixmap("upload-drop", size=24, color=theme_tokens.current().icon_empty))
-        ov_layout.addWidget(self._empty_icon_lbl)
-
-        title_lbl = QLabel("拖入 .blf / .dat 日志文件至此", self._empty_overlay)
-        title_lbl.setObjectName("emptyDropTitle")
-        title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        ov_layout.addWidget(title_lbl)
-
-        sub_lbl = QLabel("或点击右上角「+ 添加文件」", self._empty_overlay)
-        sub_lbl.setObjectName("emptyDropSub")
-        sub_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        sub_lbl.setWordWrap(False)
-        ov_layout.addWidget(sub_lbl)
-
-    def refresh_theme_icon(self) -> None:
-        self._empty_icon_lbl.setPixmap(
-            ui_icons.pixmap("upload-drop", size=24, color=theme_tokens.current().icon_empty))
-
-    def set_empty_hint_visible(self, visible: bool) -> None:
-        self._empty_overlay.setVisible(bool(visible))
-        if visible:
-            self._empty_overlay.setGeometry(self.viewport().rect())
-
-    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        super().resizeEvent(event)
-        self._empty_overlay.setGeometry(self.viewport().rect())
-
-    def set_drops_enabled(self, enabled: bool) -> None:
-        self._drop_enabled = bool(enabled)
-
-    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and self.selectedItems():
-            self.remove_requested.emit()
-            event.accept()
-            return
-        super().keyPressEvent(event)
-
-    def _on_context_menu(self, pos: QPoint) -> None:
-        if self.topLevelItemCount() == 0:
-            return
-        item = self.itemAt(pos)
-        if item is not None and not item.isSelected():
-            self.clearSelection()
-            item.setSelected(True)
-        menu = QMenu(self)
-        act_remove = None
-        act_open_dir = None
-        sel = self.selectedItems()
-        if sel:
-            label = f"移除选中的 {len(sel)} 个文件" if len(sel) > 1 else "移除此 BLF 文件"
-            act_remove = menu.addAction(ui_icons.icon("remove", size=13), label)
-            if len(sel) == 1:
-                fpath = (sel[0].toolTip(0) or "").splitlines()[0]
-                if fpath and os.path.exists(os.path.dirname(fpath)):
-                    act_open_dir = menu.addAction(ui_icons.icon("folder-open", size=13), "打开文件所在目录")
-            menu.addSeparator()
-        act_clear = menu.addAction(ui_icons.icon("trash", size=13), "清空全部 BLF 文件")
-        chosen = menu.exec(self.viewport().mapToGlobal(pos))
-        if act_remove is not None and chosen is act_remove:
-            self.remove_requested.emit()
-        elif act_open_dir is not None and chosen is act_open_dir and sel:
-            fpath = (sel[0].toolTip(0) or "").splitlines()[0]
-            if fpath and os.path.exists(os.path.dirname(fpath)):
-                QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(fpath).parent)))
-        elif chosen is act_clear:
-            self.clear_requested.emit()
-
-    @staticmethod
-    def _blf_paths(mime) -> list[str]:
-        """接受 ``.blf`` / ``.dat`` / ``.mdf`` 文件以及包含日志的文件夹（递归扫描）。"""
-        found: list[str] = []
-        seen: set[str] = set()
-        if not mime.hasUrls():
-            return found
-        for url in mime.urls():
-            local = url.toLocalFile()
-            if not local:
-                continue
-            if os.path.isdir(local):
-                for root, _dirs, files in os.walk(local):
-                    for fname in sorted(files):
-                        if _is_log_file(fname):
-                            full = os.path.join(root, fname)
-                            if full not in seen:
-                                seen.add(full)
-                                found.append(full)
-            elif _is_log_file(local) and local not in seen:
-                seen.add(local)
-                found.append(local)
-        return found
-
-    def _has_drop_candidate(self, mime) -> bool:
-        if not self._drop_enabled or not mime.hasUrls():
-            return False
-        for url in mime.urls():
-            local = url.toLocalFile()
-            if local and (_is_log_file(local) or os.path.isdir(local)):
-                return True
-        return False
-
-    def _set_drop_active(self, active: bool) -> None:
-        val = bool(active)
-        if bool(self.property("dropActive")) == val:
-            return
-        self.setProperty("dropActive", val)
-        self.style().unpolish(self)
-        self.style().polish(self)
-        self.viewport().update()
-
-    def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        if self._has_drop_candidate(event.mimeData()):
-            self._set_drop_active(True)
-            event.acceptProposedAction()
-        else:
-            event.ignore()
-
-    def dragMoveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        if self._has_drop_candidate(event.mimeData()):
-            self._set_drop_active(True)
-            event.acceptProposedAction()
-        else:
-            self._set_drop_active(False)
-            event.ignore()
-
-    def dragLeaveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        self._set_drop_active(False)
-        super().dragLeaveEvent(event)
-
-    def dropEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        self._set_drop_active(False)
-        if not self._drop_enabled:
-            event.ignore()
-            return
-        # 仅取顶层本地路径，绝不在 dropEvent 中同步 os.walk 阻塞系统拖拽会话。
-        raw_paths = [
-            url.toLocalFile() for url in event.mimeData().urls()
-            if url.toLocalFile() and (_is_log_file(url.toLocalFile()) or os.path.isdir(url.toLocalFile()))
-        ]
-        if raw_paths:
-            event.acceptProposedAction()
-            QTimer.singleShot(0, lambda p=raw_paths: self.files_dropped.emit(p))
-        else:
-            event.ignore()
 
 
 # ------------------------- 右侧：信号筛选代理（模糊过滤，保留匹配项的祖先与后代） --
-class SignalFilterProxy(QSortFilterProxyModel):
-    """支持多关键词 AND 搜索（命中祖先自动展示全部后代）、只看已选、隐藏0帧。"""
-
-    def __init__(self, parent: QObject | None = None) -> None:
-        super().__init__(parent)
-        self.setDynamicSortFilter(True)
-        self.setRecursiveFilteringEnabled(False)
-        self._keyword = ""
-        self._terms: list[str] = []
-        self._only_checked = False
-        self._hide_zero_frame = False
-
-    def _refilter(self) -> None:
-        if hasattr(self, "beginFilterChange") and hasattr(self, "endFilterChange"):
-            self.beginFilterChange()
-            self.endFilterChange()
-        else:
-            self.invalidateFilter()
-
-    def set_keyword(self, text: str) -> None:
-        cleaned = (text or "").strip().lower()
-        self._keyword = cleaned
-        self._terms = [term for term in cleaned.split() if term]
-        self._refilter()
-
-    def keyword(self) -> str:
-        return self._keyword
-
-    def set_only_checked(self, enabled: bool) -> None:
-        flag = bool(enabled)
-        if self._only_checked != flag:
-            self._only_checked = flag
-            self._refilter()
-
-    def set_hide_zero_frame(self, enabled: bool) -> None:
-        flag = bool(enabled)
-        if self._hide_zero_frame != flag:
-            self._hide_zero_frame = flag
-            self._refilter()
-
-    def has_active_filter(self) -> bool:
-        return bool(self._terms or self._only_checked or self._hide_zero_frame)
-
-    def _matches_text(self, index: QModelIndex) -> bool:
-        if not self._terms:
-            return True
-        hay = str(index.data(TEXT_ROLE) or "").lower()
-        return all(term in hay for term in self._terms)
-
-    def _ancestor_matches_text(self, index: QModelIndex) -> bool:
-        if not self._terms:
-            return False
-        parent = index.parent()
-        while parent.isValid():
-            if self._matches_text(parent):
-                return True
-            parent = parent.parent()
-        return False
-
-    def _passes_node_filters(self, index: QModelIndex) -> bool:
-        kind = index.data(NODE_ROLE)
-        if self._hide_zero_frame:
-            if kind == NODE_MESSAGE:
-                frames = index.data(MSG_FRAMES_ROLE)
-                if frames is not None and int(frames) <= 0:
-                    return False
-            elif kind == NODE_SIGNAL:
-                parent = index.parent()
-                if parent.isValid() and parent.data(NODE_ROLE) == NODE_MESSAGE:
-                    frames = parent.data(MSG_FRAMES_ROLE)
-                    if frames is not None and int(frames) <= 0:
-                        return False
-        if self._only_checked:
-            if kind == NODE_SIGNAL:
-                state = index.data(Qt.ItemDataRole.CheckStateRole)
-                if state != Qt.CheckState.Checked:
-                    return False
-            elif kind == NODE_MESSAGE and self.sourceModel().rowCount(index) == 0:
-                state = index.data(Qt.ItemDataRole.CheckStateRole)
-                if state != Qt.CheckState.Checked:
-                    return False
-        return True
-
-    def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:  # noqa: N802
-        if not self.has_active_filter():
-            return True
-        model = self.sourceModel()
-        if model is None:
-            return True
-        index = model.index(source_row, 0, source_parent)
-        if not index.isValid():
-            return False
-        if not self._passes_node_filters(index):
-            return False
-        kind = index.data(NODE_ROLE)
-        row_count = model.rowCount(index)
-        # 叶子节点（信号，或无子信号的报文）
-        if kind == NODE_SIGNAL or (kind == NODE_MESSAGE and row_count == 0):
-            if not self._terms:
-                return True
-            return self._matches_text(index) or self._ancestor_matches_text(index)
-        # 非叶子节点：有可见子节点即保留
-        if any(self.filterAcceptsRow(row, index) for row in range(row_count)):
-            return True
-        # 无筛选开关（只看已选/隐藏0帧）时，无子节点的通道/DBC自身命中关键词仍保留
-        if not self._only_checked and not self._hide_zero_frame and self._terms:
-            return self._matches_text(index) or self._ancestor_matches_text(index)
-        return False
 
 
-class SignalTreeView(QTreeView):
-    """信号树视图：视图挂的是过滤代理模型，但全应用按**源模型索引**定位节点。
-
-    Qt 6 起 ``QTreeView.isExpanded(index)`` 只认视图自己的模型（这里是
-    :class:`SignalFilterProxy`），传入 ``signal_model`` 的索引一律返回 False；
-    ``expand()`` / ``scrollTo()`` 同理。而“通道 / DBC 节点是否展开在 DBC 名称
-    层级”这件事在代码与自检里都是拿源索引说话的，所以这层把外部传入的源索引
-    先映射到代理侧再交给 Qt，避免调用方每处都手写 ``mapFromSource``。
-
-    同时支持：
-    * 预览模式 Option A：点击右侧眼睛热区仅发 ``eye_clicked``；悬停信号行发 ``signal_hovered``；
-    * 拖拽信号/报文至「已选信号」栏或波形画布（``SIGNAL_DRAG_MIME``）；
-    * 拖入外部 ``.dbc`` / ``.blf`` 文件时，悬停在通道行及其子节点上实时自动选中对应通道。
-    """
-
-    eye_clicked = Signal(QModelIndex)
-    signal_hovered = Signal(QModelIndex)
-    external_files_dropped = Signal(list, object)
-    drop_channel_hovered = Signal(object)
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._hovered_sig_index: QModelIndex = QModelIndex()
-        self._drop_hover_channel: int | None = None
-        self._drop_enabled: bool = True
-        self.setMouseTracking(True)
-        self.viewport().setMouseTracking(True)
-        self.setDragEnabled(True)
-        self.setAcceptDrops(True)
-        self.setDragDropMode(QAbstractItemView.DragDropMode.DragDrop)
-        self.setDefaultDropAction(Qt.DropAction.CopyAction)
-
-    def set_drops_enabled(self, enabled: bool) -> None:
-        self._drop_enabled = bool(enabled)
-
-    def _view_index(self, index: QModelIndex) -> QModelIndex:
-        """把源模型索引映射到代理侧；不可见（被搜索框过滤）时返回无效索引。"""
-        proxy = self.model()
-        if not index.isValid():
-            return index
-        if index.model() is proxy or not isinstance(proxy, QSortFilterProxyModel):
-            return index
-        return proxy.mapFromSource(index)
-
-    def isExpanded(self, index: QModelIndex) -> bool:  # noqa: N802 - 对齐 Qt 命名
-        return super().isExpanded(self._view_index(index))
-
-    def expand(self, index: QModelIndex) -> None:  # noqa: N802 - 对齐 Qt 命名
-        super().expand(self._view_index(index))
-
-    def scrollTo(self, index: QModelIndex,  # noqa: N802 - 对齐 Qt 命名
-                 hint: QAbstractItemView.ScrollHint =
-                 QAbstractItemView.ScrollHint.EnsureVisible) -> None:
-        super().scrollTo(self._view_index(index), hint)
-
-    def _hits_eye(self, index: QModelIndex, pos: QPoint) -> bool:
-        if not index.isValid():
-            return False
-        delegate = self.itemDelegate()
-        if not isinstance(delegate, CheckStateDelegate) or not delegate.show_eye:
-            return False
-        if index.data(PLOT_VIS_ROLE) is None:
-            return False
-        state = index.data(Qt.ItemDataRole.CheckStateRole)
-        if state != Qt.CheckState.Checked:
-            return False
-        return CheckStateDelegate.eye_rect(self.visualRect(index)).contains(pos)
-
-    def _hits_checkbox(self, index: QModelIndex, pos: QPoint) -> bool:
-        if not index.isValid():
-            return False
-        if not CheckStateDelegate.applies(index):
-            return False
-        r = self.visualRect(index)
-        return r.left() <= pos.x() <= r.left() + 26
-
-    def _collect_signal_keys_from_index(self, view_index: QModelIndex,
-                                        out: list[str], seen: set[str]) -> None:
-        proxy = self.model()
-        if proxy is None or not view_index.isValid():
-            return
-        if isinstance(proxy, QSortFilterProxyModel):
-            src_index = proxy.mapToSource(view_index)
-            src_model = proxy.sourceModel()
-        else:
-            src_index = view_index
-            src_model = proxy
-        if not isinstance(src_model, QStandardItemModel):
-            return
-        item = src_model.itemFromIndex(src_index)
-        if item is None:
-            return
-
-        def _walk(node: QStandardItem) -> None:
-            if node.data(NODE_ROLE) == NODE_SIGNAL:
-                ch = node.data(CH_ROLE)
-                msg = node.data(MSG_ROLE)
-                sig = node.data(SIG_ROLE)
-                if ch is not None and msg and sig:
-                    key = f"ch{int(ch)}/{msg}/{sig}"
-                    if key not in seen:
-                        seen.add(key)
-                        out.append(key)
-                return
-            for row in range(node.rowCount()):
-                child = node.child(row)
-                if child is not None:
-                    _walk(child)
-
-        _walk(item)
-
-    def startDrag(self, supported_actions) -> None:  # noqa: N802 - Qt 命名
-        del supported_actions
-        keys: list[str] = []
-        seen: set[str] = set()
-        selected = self.selectionModel().selectedRows(0) if self.selectionModel() else []
-        if not selected and self.currentIndex().isValid():
-            selected = [self.currentIndex()]
-        for idx in selected:
-            self._collect_signal_keys_from_index(idx, keys, seen)
-        if not keys:
-            return
-        mime = QMimeData()
-        mime.setData(SIGNAL_DRAG_MIME, json.dumps(keys, ensure_ascii=False).encode("utf-8"))
-        drag = QDrag(self)
-        drag.setMimeData(mime)
-        drag.exec(Qt.DropAction.CopyAction)
-
-    @staticmethod
-    def _external_urls_kind(mime: QMimeData) -> tuple[bool, bool, list[str]]:
-        """返回 ``(has_dbc, has_blf_or_dir, local_paths)``。"""
-        if not mime.hasUrls():
-            return False, False, []
-        has_dbc = False
-        has_blf = False
-        paths: list[str] = []
-        for url in mime.urls():
-            local = url.toLocalFile()
-            if not local:
-                continue
-            low = local.lower()
-            if low.endswith(".dbc"):
-                has_dbc = True
-                paths.append(local)
-            elif _is_log_file(local) or os.path.isdir(local):
-                has_blf = True
-                paths.append(local)
-        return has_dbc, has_blf, paths
-
-    def _channel_index_at(self, viewport_pos: QPoint) -> tuple[int | None, QModelIndex]:
-        """定位悬停坐标对应的顶层通道索引与通道号（悬停在通道/DBC/报文/信号任意子节点均可命中）。"""
-        idx = self.indexAt(viewport_pos)
-        if not idx.isValid():
-            return None, QModelIndex()
-        cur = idx
-        while cur.parent().isValid():
-            cur = cur.parent()
-        ch_val = cur.data(CH_ROLE)
-        if ch_val is None:
-            ch_val = idx.data(CH_ROLE)
-        if ch_val is None:
-            return None, QModelIndex()
-        try:
-            return int(ch_val), cur
-        except (TypeError, ValueError):
-            return None, QModelIndex()
-
-    def highlight_drop_at_viewport_pos(self, viewport_pos: QPoint) -> int | None:
-        """拖拽悬停在树视口坐标上时实时高亮并选中对应通道行，同时支持边缘自动滚动。"""
-        vh = self.viewport().height()
-        if vh > 48:
-            bar = self.verticalScrollBar()
-            if viewport_pos.y() < 22 and bar.value() > bar.minimum():
-                bar.setValue(bar.value() - 1)
-            elif viewport_pos.y() > vh - 22 and bar.value() < bar.maximum():
-                bar.setValue(bar.value() + 1)
-        ch, ch_idx = self._channel_index_at(viewport_pos)
-        if ch is not None and ch_idx.isValid():
-            if self.currentIndex() != ch_idx:
-                self.setCurrentIndex(ch_idx)
-            sel_model = self.selectionModel()
-            if sel_model is not None:
-                from PySide6.QtCore import QItemSelectionModel
-                sel_model.select(
-                    ch_idx,
-                    QItemSelectionModel.SelectionFlag.ClearAndSelect
-                    | QItemSelectionModel.SelectionFlag.Rows,
-                )
-            if self._drop_hover_channel != ch:
-                self._drop_hover_channel = ch
-                self.drop_channel_hovered.emit(ch)
-            self.viewport().update()
-            return ch
-        if self._drop_hover_channel is not None:
-            self._drop_hover_channel = None
-            self.drop_channel_hovered.emit(None)
-        return None
-
-    def drop_hover_channel(self) -> int | None:
-        return self._drop_hover_channel
-
-    def clear_drop_hover(self) -> None:
-        if self._drop_hover_channel is not None:
-            self._drop_hover_channel = None
-            self.drop_channel_hovered.emit(None)
-            self.viewport().update()
-
-    def _drop_viewport_pos(self, event) -> QPoint:
-        """兼容 QTreeView/viewport 坐标系，避免重复扣减内边距。"""
-        pt = event.position().toPoint()
-        if self.viewport().rect().contains(pt):
-            return pt
-        return self.viewport().mapFrom(self, pt)
-
-    def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        if not self._drop_enabled:
-            event.ignore()
-            return
-        has_dbc, has_blf, _paths = self._external_urls_kind(event.mimeData())
-        if has_dbc or has_blf:
-            if has_dbc:
-                self.highlight_drop_at_viewport_pos(self._drop_viewport_pos(event))
-            event.acceptProposedAction()
-            return
-        event.ignore()
-
-    def dragMoveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        if not self._drop_enabled:
-            event.ignore()
-            return
-        has_dbc, has_blf, _paths = self._external_urls_kind(event.mimeData())
-        if has_dbc or has_blf:
-            if has_dbc:
-                self.highlight_drop_at_viewport_pos(self._drop_viewport_pos(event))
-            event.acceptProposedAction()
-            return
-        event.ignore()
-
-    def dragLeaveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        self.clear_drop_hover()
-        super().dragLeaveEvent(event)
-
-    def dropEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        if not self._drop_enabled:
-            self.clear_drop_hover()
-            event.ignore()
-            return
-        has_dbc, has_blf, paths = self._external_urls_kind(event.mimeData())
-        if (has_dbc or has_blf) and paths:
-            ch = None
-            if has_dbc:
-                vp_pos = self._drop_viewport_pos(event)
-                # 仅当鼠标精准落在通道行/DBC 行本身时才直接绑定该通道；落在空白或展开后的信号子节点上时交由弹窗选择通道。
-                idx = self.indexAt(vp_pos)
-                if idx.isValid():
-                    node_type = idx.data(NODE_ROLE)
-                    if node_type in (NODE_CHANNEL, NODE_DBC):
-                        ch = self.highlight_drop_at_viewport_pos(vp_pos)
-            self.clear_drop_hover()
-            event.acceptProposedAction()
-            QTimer.singleShot(0, lambda p=list(paths), c=ch: self.external_files_dropped.emit(p, c))
-            return
-        self.clear_drop_hover()
-        event.ignore()
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        if event.button() == Qt.MouseButton.LeftButton:
-            pos = event.position().toPoint()
-            index = self.indexAt(pos)
-            if self._hits_eye(index, pos):
-                self.eye_clicked.emit(index)
-                event.accept()
-                return
-        super().mousePressEvent(event)
-
-    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        if event.button() == Qt.MouseButton.LeftButton:
-            pos = event.position().toPoint()
-            index = self.indexAt(pos)
-            if self._hits_eye(index, pos):
-                self.eye_clicked.emit(index)
-                event.accept()
-                return
-            if self._hits_checkbox(index, pos):
-                # 点击复选框位置只按单击切换，不额外触发双击选中逻辑，避免连翻两次
-                event.accept()
-                return
-        super().mouseDoubleClickEvent(event)
-
-    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        pos = event.position().toPoint()
-        index = self.indexAt(pos)
-        if self._hits_eye(index, pos):
-            self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
-        else:
-            self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
-        if index.isValid() and index.data(NODE_ROLE) == NODE_SIGNAL:
-            if index != self._hovered_sig_index:
-                self._hovered_sig_index = index
-                self.signal_hovered.emit(index)
-        elif self._hovered_sig_index.isValid():
-            self._hovered_sig_index = QModelIndex()
-            self.signal_hovered.emit(QModelIndex())
-        super().mouseMoveEvent(event)
-
-    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
-        if self._hovered_sig_index.isValid():
-            self._hovered_sig_index = QModelIndex()
-            self.signal_hovered.emit(QModelIndex())
-        super().leaveEvent(event)
 
 
 # --------------------------- 工作线程：内核调用全部在此，UI 只通过信号接收 ---
-class Worker(QThread):
-    """``mode="scan"`` 调 ``core.scan``；``mode="convert"`` 调 ``core.convert``。"""
-
-    progress = Signal(dict)
-    finished_ok = Signal(dict)
-    failed = Signal(str)
-
-    def __init__(self, mode: str, config: dict | None = None, blf_paths: list[str] | None = None,
-                 dbc_map: dict[int, str] | None = None,
-                 initial_keys: list[str] | None = None,
-                 report_meta: dict | None = None,
-                 report_out_path: str | None = None,
-                 parent: QObject | None = None) -> None:
-        super().__init__(parent)
-        self.mode = mode
-        self.config = config or {}
-        self.blf_paths = list(blf_paths or [])
-        self.dbc_map = dict(dbc_map or {})
-        #: Step 18：打开 PlotSession 时首屏激活的信号（最多 3 条，按勾选顺序）。
-        self.initial_keys = list(initial_keys or [])
-        self.report_meta = dict(report_meta or {})
-        self.report_out_path = report_out_path
-        #: 内核异常的稳定错误码（如 CACHE_BUDGET_EXCEEDED / CANCELLED），供预览窗口/状态区区分处理。
-        self.error_code: str | None = None
-        self._cancelled = False
-
-    def cancel(self) -> None:
-        """请求取消：通过 progress 回调协作中断 Rust 解码与合并阶段。"""
-        self._cancelled = True
-
-    def _progress_bridge(self, payload: dict) -> None:
-        """运行在 Rust 工作线程：只允许 emit，禁止触碰任何控件。"""
-        if self._cancelled:
-            raise RuntimeError("CANCELLED: 用户已取消任务")
-        self.progress.emit(dict(payload))
-
-    def run(self) -> None:  # noqa: D401 - QThread 入口
-        if core is None:
-            self.failed.emit(KERNEL_MISSING_TEXT)
-            return
-        try:
-            if self.mode == "scan":
-                report = core.scan(self.blf_paths, self.dbc_map, self._progress_bridge)
-            elif self.mode == "parse_dbc":
-                if hasattr(core, "parse_dbc"):
-                    report = core.parse_dbc(self.dbc_map)
-                else:
-                    report = core.scan([], self.dbc_map, None)
-            elif self.mode == "series":
-                # Step 16：画图数据只走 series_for_plot（内核侧抽稀），GUI 不解码 BLF。
-                report = core.series_for_plot(self.config)
-            elif self.mode == "export_html":
-                self.progress.emit({"message": "正在抽稀采样数据…"})
-                series_report = core.series_for_plot(self.config)
-                if self._cancelled:
-                    raise RuntimeError("CANCELLED: 用户已取消任务")
-                if not isinstance(series_report, dict) or not series_report.get("ok"):
-                    raise RuntimeError("取数失败：内核返回 ok=False")
-                self.progress.emit({"message": "正在渲染离线 HTML 报告…"})
-                out_path = self.report_out_path or report_builder.default_report_name()
-                report = report_builder.generate_report(series_report, self.report_meta, out_path)
-            elif self.mode == "session":
-                report = self._open_plot_session()
-            else:
-                report = core.convert(self.config, self._progress_bridge)
-        except BaseException as exc:  # noqa: BLE001 - pyo3 PanicException 是 BaseException 子类
-            # Step 22：``pyo3_runtime.PanicException`` 不走 ``Exception``，必须抓 BaseException，
-            # 否则 QThread 里 panic 会静默吞掉（窗口化下连 stderr 都没有）。先落盘再按原路径上报。
-            text = str(exc)
-            if self._cancelled or "CANCELLED" in text or "用户已取消" in text:
-                self.error_code = "CANCELLED"
-                logger.info("worker cancelled mode=%s", self.mode)
-                self.failed.emit("已取消任务")
-                return
-            self.error_code = next((code for code in (
-                "CACHE_BUDGET_EXCEEDED", "BAD_CONFIG", "EMPTY_RESULT", "DISK_FULL",
-                "BLF_OPEN", "BLF_PARSE", "DBC_PARSE") if code in text), None)
-            logger.exception("worker failed mode=%s code=%s", self.mode, self.error_code)
-            self.failed.emit(f"{type(exc).__name__}: {text}")
-            return
-        if isinstance(report, dict):
-            self.finished_ok.emit(report)
-        else:
-            self.failed.emit(f"内核返回了非预期类型：{type(report).__name__}")
-
-    def _open_plot_session(self) -> dict:
-        """Step 18：在 Worker 线程里打开 PlotSession，带确定进度 + 首屏预激活。
-
-        返回给主线程的 dict 里直接携带 PlotSession 对象；**所有** ``view()`` 都由
-        预览窗口在窗口变化时调用，Worker 这里只做 open / add_signals / stats。
-        """
-        session = core.open_plot_session(self.config, self._progress_bridge)
-        try:
-            if self._cancelled:
-                raise RuntimeError("CANCELLED: 用户已取消任务")
-            time_format = str(self.config.get("time_format") or "relative_s")
-            # 使用 O(1) 轻量 time_bounds 探测 absolute 与 unix_s，避免对 2 万信号 DBC 重复 4 次序列化 info()。
-            has_tb = hasattr(session, "time_bounds")
-            if time_format == "absolute":
-                abs_info = session.time_bounds() if has_tb else session.info()
-            else:
-                session.set_time_format("absolute")
-                abs_info = session.time_bounds() if has_tb else session.info()
-            if time_format == "unix_s":
-                raw_info = abs_info if time_format == "absolute" else (session.time_bounds() if has_tb else session.info())
-            else:
-                session.set_time_format("unix_s")
-                raw_info = session.time_bounds() if has_tb else session.info()
-            session.set_time_format(time_format)
-            raw_min = float(raw_info.get("t_min") or 0.0)
-            raw_max = float(raw_info.get("t_max") or (raw_min + 1.0))
-            keys = [str(key) for key in self.initial_keys if key]
-            if not keys:
-                info_init = session.info()
-                keys = [str(item.get("key")) for item in (info_init.get("signals") or [])
-                        if item.get("cached")][:3]
-            if self._cancelled:
-                raise RuntimeError("CANCELLED: 用户已取消任务")
-            if keys:
-                self.progress.emit({
-                    "phase": 3,
-                    "stage": "pyramid",
-                    "done": 0,
-                    "total": len(keys),
-                    "message": f"正在建立曲线索引（{len(keys)} 条信号）…",
-                })
-                session.add_signals(keys)
-                self.progress.emit({
-                    "phase": 3,
-                    "stage": "pyramid",
-                    "done": len(keys),
-                    "total": len(keys),
-                    "message": "曲线索引就绪",
-                })
-            if self._cancelled:
-                raise RuntimeError("CANCELLED: 用户已取消任务")
-            stats = session.stats(keys) if keys else []
-            # 优先使用 O(K) 轻量 info_for_keys，避免在 2 万信号 DBC 上持 GIL 全量序列化卡顿 UI
-            sel_keys: list[str] = []
-            for ch, msgs in (self.config.get("selected") or {}).items():
-                if isinstance(msgs, dict):
-                    for mname, sigs in msgs.items():
-                        for sname in (sigs or []):
-                            sel_keys.append(f"ch{ch}/{mname}/{sname}")
-            info_keys = list(dict.fromkeys([*keys, *sel_keys]))
-            if info_keys and hasattr(session, "info_for_keys"):
-                info = session.info_for_keys(info_keys)
-            else:
-                info = session.info()
-            return {
-                "session": session,
-                "info": info,
-                "stats": stats,
-                "initial_keys": keys,
-                "config": dict(self.config),
-                "format_meta": {
-                    "raw_min": raw_min,
-                    "raw_max": raw_max,
-                    "abs_min_str": abs_info.get("t_min_str"),
-                    "abs_max_str": abs_info.get("t_max_str"),
-                },
-            }
-        except Exception:
-            # 任何失败都必须释放句柄，避免缓存文件句柄泄漏。
-            try:
-                session.close()
-            except Exception:  # noqa: BLE001
-                pass
-            raise
 
 
 #: 关闭主窗口时仍在运行的后台线程孤儿集合，防止父对象销毁触发 Qt 线程终止异常。
-_ORPHAN_MAIN_WORKERS: set[QThread] = set()
 
 
-def _close_orphan_session(report: object) -> None:
-    """孤儿 session Worker 延迟结束时立即关闭其 PlotSession 句柄，避免句柄泄漏。"""
-    if isinstance(report, dict) and report.get("session") is not None:
-        try:
-            report["session"].close()
-        except Exception:  # noqa: BLE001
-            pass
 
 
-def _reap_or_orphan_worker(worker: QThread | None, wait_ms: int = 3000) -> None:
-    """协作取消并在 ``wait_ms`` 内等待线程结束；超时仍在跑则脱离父对象并延后回收。"""
-    if worker is None:
-        return
-    cancel = getattr(worker, "cancel", None)
-    if callable(cancel):
-        try:
-            cancel()
-        except Exception:  # noqa: BLE001
-            pass
-    try:
-        running = worker.isRunning()
-    except RuntimeError:
-        return
-    if running:
-        worker.wait(max(0, int(wait_ms)))
-        try:
-            running = worker.isRunning()
-        except RuntimeError:
-            return
-    if not running:
-        return
-    for sig_name in ("progress", "finished_ok", "failed", "finished"):
-        sig = getattr(worker, sig_name, None)
-        if sig is not None:
-            try:
-                sig.disconnect()
-            except (RuntimeError, TypeError):
-                pass
-    finished_ok = getattr(worker, "finished_ok", None)
-    if finished_ok is not None:
-        try:
-            finished_ok.connect(_close_orphan_session)
-        except (RuntimeError, TypeError):
-            pass
-    try:
-        worker.setParent(None)
-    except RuntimeError:
-        return
-    _ORPHAN_MAIN_WORKERS.add(worker)
-
-    def _cleanup_orphan(w: QThread = worker) -> None:
-        _ORPHAN_MAIN_WORKERS.discard(w)
-        try:
-            w.deleteLater()
-        except RuntimeError:
-            pass
-
-    try:
-        worker.finished.connect(_cleanup_orphan)
-        if not worker.isRunning():
-            _cleanup_orphan()
-    except RuntimeError:
-        _ORPHAN_MAIN_WORKERS.discard(worker)
 
 
 # ------------------------------------------------------- 缓存设置对话框（C2）
-class CacheSettingsDialog(QDialog):
-    """帧缓存设置：上限 32..8192 MiB + 自定义缓存目录（空 = 系统临时目录）。
-
-    校验失败**不弹错误框**：在对话框内就地显示红字，保持输入焦点不动。
-    """
-
-    def __init__(self, budget: int, cache_dir: str | None,
-                 parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("帧缓存设置")
-        self.setModal(True)
-        self.setMinimumWidth(520)
-        self._values: tuple[int, str | None] = (
-            int(budget), str(cache_dir) if cache_dir else None)
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(16, 14, 16, 12)
-        outer.setSpacing(10)
-        form = QFormLayout()
-        form.setHorizontalSpacing(12)
-        form.setVerticalSpacing(10)
-        self.spin_cache = QSpinBox(self)
-        tune(self.spin_cache, range=(preset_store.CACHE_BUDGET_MIN_MB,
-                                     preset_store.CACHE_BUDGET_MAX_MB),
-             value=int(budget), suffix=" MiB")
-        self.spin_cache.setToolTip(
-            f"帧缓存磁盘上限，允许 {preset_store.CACHE_BUDGET_MIN_MB}.."
-            f"{preset_store.CACHE_BUDGET_MAX_MB} MiB（默认 "
-            f"{preset_store.DEFAULT_CACHE_BUDGET_MB} MiB）")
-        form.addRow("帧缓存上限 (MiB)：", self.spin_cache)
-        dir_row = QHBoxLayout()
-        dir_row.setSpacing(8)
-        self.edit_cache_dir = QLineEdit(self)
-        self.edit_cache_dir.setPlaceholderText("留空 = 系统临时目录")
-        self.edit_cache_dir.setText(str(cache_dir) if cache_dir else "")
-        self.edit_cache_dir.setToolTip("帧缓存落盘目录；留空时使用系统临时目录")
-        dir_row.addWidget(self.edit_cache_dir, 1)
-        self.btn_pick_dir = QPushButton("选择…", self)
-        self.btn_pick_dir.clicked.connect(self._pick_dir)
-        dir_row.addWidget(self.btn_pick_dir, 0)
-        form.addRow("缓存目录：", dir_row)
-
-        usage_row = QHBoxLayout()
-        usage_row.setSpacing(8)
-        self.lbl_usage = QLabel("", self)
-        self.lbl_usage.setObjectName("hintLabel")
-        usage_row.addWidget(self.lbl_usage, 1)
-        self.btn_clear_cache = QPushButton("清理空闲缓存", self)
-        self.btn_clear_cache.setObjectName("ghostButton")
-        self.btn_clear_cache.clicked.connect(self._clear_cache)
-        usage_row.addWidget(self.btn_clear_cache, 0)
-        form.addRow("磁盘占用：", usage_row)
-
-        outer.addLayout(form)
-        hint = QLabel("设置保存后立即生效：下一次打开预览即使用新的上限 / 目录。")
-        tune(hint, objectName="hintLabel", wordWrap=True)
-        outer.addWidget(hint)
-        self.lbl_error = QLabel("")
-        self.lbl_error.setWordWrap(True)
-        self.lbl_error.setStyleSheet(f"color: {theme_tokens.current().error};")
-        self.lbl_error.setVisible(False)
-        outer.addWidget(self.lbl_error)
-        buttons = QHBoxLayout()
-        buttons.addStretch(1)
-        self.btn_cancel = QPushButton("取消", self)
-        self.btn_cancel.clicked.connect(self.reject)
-        buttons.addWidget(self.btn_cancel)
-        self.btn_save = QPushButton("保存", self)
-        self.btn_save.setObjectName("primaryButton")
-        self.btn_save.clicked.connect(self.accept)
-        buttons.addWidget(self.btn_save)
-        outer.addLayout(buttons)
-        self.edit_cache_dir.textChanged.connect(lambda _t: self._refresh_usage())
-        self._refresh_usage()
-
-    def _refresh_usage(self) -> None:
-        raw_dir = self.edit_cache_dir.text().strip() or None
-        total_bytes, count = preset_store.cache_dir_usage(raw_dir)
-        self.lbl_usage.setText(f"{human_size(total_bytes)}（{count} 个缓存目录）")
-        self.btn_clear_cache.setEnabled(count > 0)
-
-    def _clear_cache(self) -> None:
-        raw_dir = self.edit_cache_dir.text().strip() or None
-        removed, freed, skipped = preset_store.clear_cache_dir(raw_dir)
-        self._refresh_usage()
-        note = f"已清理 {removed} 个缓存，释放 {human_size(freed)}"
-        if skipped:
-            note += f"（跳过 {skipped} 个正在使用中的缓存）"
-        self.lbl_usage.setText(note)
-
-    def _pick_dir(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(
-            self, "选择帧缓存目录", self.edit_cache_dir.text().strip() or str(Path.home()))
-        if chosen:
-            self.edit_cache_dir.setText(chosen)
-
-    def accept(self) -> None:  # noqa: D401 - QDialog 命名
-        """保存前校验范围与目录可写性；非法值就地红字，不关闭对话框。"""
-        budget = int(self.spin_cache.value())
-        if not (preset_store.CACHE_BUDGET_MIN_MB <= budget
-                <= preset_store.CACHE_BUDGET_MAX_MB):
-            self.lbl_error.setText(
-                f"帧缓存上限必须在 {preset_store.CACHE_BUDGET_MIN_MB}.."
-                f"{preset_store.CACHE_BUDGET_MAX_MB} MiB 之间，当前为 {budget} MiB。")
-            self.lbl_error.setVisible(True)
-            self.spin_cache.setFocus()
-            return
-        raw_dir = self.edit_cache_dir.text().strip() or None
-        if raw_dir and not preset_store.is_dir_writable(raw_dir):
-            self.lbl_error.setText(f"缓存目录不可创建或无写入权限：{raw_dir}")
-            self.lbl_error.setVisible(True)
-            self.edit_cache_dir.setFocus()
-            return
-        self._values = (budget, raw_dir)
-        self.lbl_error.clear()
-        self.lbl_error.setVisible(False)
-        super().accept()
-
-    def values(self) -> tuple[int, str | None]:
-        """返回 ``(cache_budget_mb, cache_dir|None)``（仅在 accept 后有效）。"""
-        return self._values
 
 
-class _ClickScrim(QWidget):
-    """全局设置抽屉展开时的轻量半透明遮罩，点击抽屉外区域自动收起。"""
-
-    clicked = Signal()
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("settingsScrim")
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.hide()
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit()
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def paintEvent(self, _event) -> None:  # noqa: N802 - Qt 命名
-        painter = QPainter(self)
-        is_dark = theme_tokens.get_mode() == theme_tokens.DARK_MODE
-        painter.fillRect(self.rect(), QColor(0, 0, 0, 72) if is_dark else QColor(15, 23, 42, 34))
-        painter.end()
 
 
 # ----------------------------------------------------------------- 主窗口 ----
-class _ElidedLabel(QLabel):
-    """单行自动中间省略标签：防止超长 BLF 文件名挤压右侧大小与删除按钮。"""
-
-    def __init__(self, text: str = "", parent: QWidget | None = None,
-                 mode: Qt.TextElideMode = Qt.TextElideMode.ElideMiddle) -> None:
-        super().__init__(text, parent)
-        self._full_text = str(text or "")
-        self._elide_mode = mode
-        self.setMinimumWidth(0)
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-
-    def setText(self, text: str) -> None:  # noqa: N802 - Qt 命名
-        self._full_text = str(text or "")
-        self._update_elide()
-
-    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        super().resizeEvent(event)
-        self._update_elide()
-
-    def _update_elide(self) -> None:
-        w = max(16, self.contentsRect().width())
-        elided = self.fontMetrics().elidedText(self._full_text, self._elide_mode, w)
-        super().setText(elided)
 
 
-class _PreviewBlfList(QListWidget):
-    """预览侧栏 BLF 列表：支持直接拖入 .blf/文件夹、Delete 键删除与右键菜单移除。"""
-
-    files_dropped = Signal(list)
-    remove_paths_requested = Signal(list)
-    clear_requested = Signal()
-    sort_requested = Signal(str)
-    drop_hover_changed = Signal(bool)
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("previewBlfList")
-        self._drop_enabled = True
-        self.setAcceptDrops(True)
-        self.setAlternatingRowColors(False)
-        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.customContextMenuRequested.connect(self._on_context_menu)
-
-    def set_drops_enabled(self, enabled: bool) -> None:
-        self._drop_enabled = bool(enabled)
-
-    def keyPressEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
-            paths = [
-                str(it.data(Qt.ItemDataRole.UserRole) or "")
-                for it in self.selectedItems()
-                if it is not None and it.data(Qt.ItemDataRole.UserRole)
-            ]
-            if paths:
-                self.remove_paths_requested.emit(paths)
-                event.accept()
-                return
-        super().keyPressEvent(event)
-
-    def _on_context_menu(self, pos: QPoint) -> None:
-        if self.count() == 0:
-            return
-        item = self.itemAt(pos)
-        if item is not None and not item.isSelected():
-            self.clearSelection()
-            item.setSelected(True)
-        sel = [it for it in self.selectedItems() if it is not None and it.data(Qt.ItemDataRole.UserRole)]
-        menu = QMenu(self)
-        act_rm = None
-        act_open = None
-        if sel:
-            label = f"移除选中的 {len(sel)} 个 BLF" if len(sel) > 1 else "移除此 BLF 文件"
-            act_rm = menu.addAction(ui_icons.icon("remove", size=13), label)
-            if len(sel) == 1:
-                fpath = str(sel[0].data(Qt.ItemDataRole.UserRole) or "")
-                if fpath and os.path.exists(os.path.dirname(fpath)):
-                    act_open = menu.addAction(ui_icons.icon("folder-open", size=13), "打开文件所在目录")
-            menu.addSeparator()
-        sort_menu = menu.addMenu(ui_icons.icon("sliders-h", size=13), "排序方式")
-        sort_actions: dict[QAction, str] = {}
-        for s_lbl, s_key in BLF_SORT_MODES:
-            sa = sort_menu.addAction(s_lbl)
-            sort_actions[sa] = s_key
-        menu.addSeparator()
-        act_select_all = menu.addAction("全选全部 BLF (Ctrl+A)")
-        act_clear = menu.addAction(ui_icons.icon("trash", size=13), "清空全部 BLF 文件")
-        chosen = menu.exec(self.viewport().mapToGlobal(pos))
-        if chosen in sort_actions:
-            self.sort_requested.emit(sort_actions[chosen])
-        elif act_rm is not None and chosen is act_rm:
-            self.remove_paths_requested.emit([str(it.data(Qt.ItemDataRole.UserRole)) for it in sel])
-        elif act_open is not None and chosen is act_open and sel:
-            fpath = str(sel[0].data(Qt.ItemDataRole.UserRole) or "")
-            if fpath and os.path.exists(os.path.dirname(fpath)):
-                QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(fpath).parent)))
-        elif chosen is act_select_all:
-            self.selectAll()
-        elif chosen is act_clear:
-            self.clear_requested.emit()
-
-    def _set_drop_active(self, active: bool) -> None:
-        val = bool(active)
-        if bool(self.property("dropActive")) != val:
-            self.setProperty("dropActive", val)
-            self.style().unpolish(self)
-            self.style().polish(self)
-            self.viewport().update()
-        self.drop_hover_changed.emit(val)
-
-    def _has_blf_drop(self, mime: QMimeData) -> bool:
-        if not self._drop_enabled or not mime.hasUrls():
-            return False
-        for url in mime.urls():
-            local = url.toLocalFile()
-            if local and (_is_log_file(local) or os.path.isdir(local)):
-                return True
-        return False
-
-    def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        if self._has_blf_drop(event.mimeData()):
-            self._set_drop_active(True)
-            event.acceptProposedAction()
-        else:
-            event.ignore()
-
-    def dragMoveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        if self._has_blf_drop(event.mimeData()):
-            self._set_drop_active(True)
-            event.acceptProposedAction()
-        else:
-            self._set_drop_active(False)
-            event.ignore()
-
-    def dragLeaveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        self._set_drop_active(False)
-        super().dragLeaveEvent(event)
-
-    def dropEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        self._set_drop_active(False)
-        if not self._drop_enabled:
-            event.ignore()
-            return
-        raw_paths = [
-            url.toLocalFile() for url in event.mimeData().urls()
-            if url.toLocalFile() and (_is_log_file(url.toLocalFile()) or os.path.isdir(url.toLocalFile()))
-        ]
-        if raw_paths:
-            event.acceptProposedAction()
-            QTimer.singleShot(0, lambda p=raw_paths: self.files_dropped.emit(p))
-        else:
-            event.ignore()
 
 
-class PresetPickerDialog(QDialog):
-    """可搜索的配置预设选择器：显示名称、修改时间、DBC / 信号 / 标签页 / 参考线摘要。"""
-
-    def __init__(
-        self,
-        presets: list,
-        *,
-        title: str = "选择配置",
-        action_text: str = "确定",
-        preview_reader=None,
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self.setWindowTitle(title)
-        self.resize(520, 400)
-        self.setMinimumSize(420, 300)
-        self._presets = list(presets or [])
-        self._filtered: list = []
-        self._selected_preset = None
-        self._meta_cache: dict[str, str] = {}
-        self._preview_reader = preview_reader
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(10)
-
-        self.edit_search = QLineEdit(self)
-        self.edit_search.setPlaceholderText("搜索配置名、DBC 或导出格式…")
-        self.edit_search.setClearButtonEnabled(True)
-        root.addWidget(self.edit_search)
-
-        self.list_widget = QListWidget(self)
-        self.list_widget.setAlternatingRowColors(False)
-        self.list_widget.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        root.addWidget(self.list_widget, 1)
-
-        self.lbl_count = QLabel("", self)
-        self.lbl_count.setObjectName("hintLabel")
-        root.addWidget(self.lbl_count)
-
-        btn_row = QHBoxLayout()
-        btn_row.addStretch(1)
-        self.btn_cancel = QPushButton("取消", self)
-        self.btn_cancel.setObjectName("ghostButton")
-        self.btn_cancel.setFixedHeight(30)
-        self.btn_ok = QPushButton(action_text, self)
-        self.btn_ok.setObjectName("inlineActionBtn")
-        self.btn_ok.setFixedHeight(30)
-        self.btn_ok.setDefault(True)
-        btn_row.addWidget(self.btn_cancel)
-        btn_row.addWidget(self.btn_ok)
-        root.addLayout(btn_row)
-
-        self.edit_search.textChanged.connect(self._rebuild_list)
-        self.list_widget.itemDoubleClicked.connect(lambda _it: self._accept_current())
-        self.list_widget.currentRowChanged.connect(self._sync_ok_state)
-        self.btn_cancel.clicked.connect(self.reject)
-        self.btn_ok.clicked.connect(self._accept_current)
-
-        self._rebuild_list("")
-
-    def _describe_preset(self, preset) -> tuple[str, str]:
-        cache_key = str(getattr(preset, "path", preset.name))
-        if cache_key in self._meta_cache:
-            return preset.display, self._meta_cache[cache_key]
-        dbc_cnt = len(getattr(preset, "dbc_by_channel", {}) or {})
-        sel = getattr(preset, "selected", {}) or {}
-        sig_cnt = sum(
-            len(sigs)
-            for msgs in sel.values()
-            if isinstance(msgs, dict)
-            for sigs in msgs.values()
-            if isinstance(sigs, list)
-        )
-        export = getattr(preset, "export", {}) or {}
-        fmt = str(export.get("export_format") or "csv").upper()
-        hz = export.get("resample_hz")
-        hz_txt = f" · {hz:g}Hz" if isinstance(hz, (int, float)) and hz > 0 else ""
-        parts = [f"DBC {dbc_cnt}", f"信号 {sig_cnt}"]
-        if callable(self._preview_reader):
-            try:
-                pv = self._preview_reader(preset.path) or {}
-            except Exception:  # noqa: BLE001
-                pv = {}
-            tabs = pv.get("tabs") if isinstance(pv.get("tabs"), list) else []
-            if len(tabs) > 1:
-                parts.append(f"标签页 {len(tabs)}")
-            refs = pv.get("reference_lines") if isinstance(pv.get("reference_lines"), list) else []
-            if refs:
-                parts.append(f"参考线 {len(refs)}")
-            calcs = pv.get("computed_signals") if isinstance(pv.get("computed_signals"), list) else []
-            if calcs:
-                parts.append(f"计算 {len(calcs)}")
-        parts.append(f"{fmt}{hz_txt}")
-        detail = " · ".join(parts)
-        self._meta_cache[cache_key] = detail
-        return preset.display, detail
-
-    def _rebuild_list(self, query: str) -> None:
-        needle = str(query or "").strip().lower()
-        self.list_widget.clear()
-        self._filtered = []
-        for preset in self._presets:
-            title_txt, detail_txt = self._describe_preset(preset)
-            dbc_names = " ".join(
-                os.path.basename(str(p)) for p in (getattr(preset, "dbc_by_channel", {}) or {}).values()
-            ).lower()
-            hay = f"{preset.name} {title_txt} {detail_txt} {dbc_names}".lower()
-            if needle and needle not in hay:
-                continue
-            self._filtered.append(preset)
-            item = QListWidgetItem(f"{title_txt}\n{detail_txt}")
-            item.setData(Qt.ItemDataRole.UserRole, preset)
-            item.setSizeHint(QSize(0, 46))
-            self.list_widget.addItem(item)
-        if self.list_widget.count() > 0:
-            self.list_widget.setCurrentRow(0)
-        self.lbl_count.setText(f"共 {len(self._filtered)} / {len(self._presets)} 个配置")
-        self._sync_ok_state()
-
-    def _sync_ok_state(self, *_args) -> None:
-        self.btn_ok.setEnabled(self.list_widget.currentRow() >= 0)
-
-    def _accept_current(self) -> None:
-        row = self.list_widget.currentRow()
-        if 0 <= row < len(self._filtered):
-            self._selected_preset = self._filtered[row]
-            self.accept()
-
-    def selected_preset(self):
-        return self._selected_preset
-
-    @classmethod
-    def pick(
-        cls,
-        parent: QWidget | None,
-        presets: list,
-        *,
-        title: str = "选择配置",
-        action_text: str = "确定",
-        preview_reader=None,
-    ):
-        dlg = cls(
-            presets,
-            title=title,
-            action_text=action_text,
-            preview_reader=preview_reader,
-            parent=parent,
-        )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            return dlg.selected_preset()
-        return None
 
 
-class ShortcutsDialog(QDialog):
-    """快捷键与操作速查面板。"""
-
-    _SECTIONS: list[tuple[str, list[tuple[str, str]]]] = [
-        (
-            "文件与工作区",
-            [
-                ("F5", "解析信号（扫描 BLF + 解析 DBC）"),
-                ("Ctrl + F", "聚焦信号搜索框"),
-                ("Ctrl + B", "折叠 / 展开左侧边栏"),
-                ("Ctrl + 1 / Alt + 1", "切换到「波形预览」工作区"),
-                ("Ctrl + 2 / Alt + 2", "切换到「数据转换」工作区"),
-                ("Ctrl + Enter", "预览模式下刷新波形；转换模式下开始转换"),
-                ("拖入 .blf/.asc/.dat/.dbc/.json", "快速添加日志、绑定 DBC 或导入配置"),
-                ("F1 / Ctrl + /", "打开本快捷键速查"),
-            ],
-        ),
-        (
-            "多标签页视图",
-            [
-                ("Ctrl + T", "新建信号标签页"),
-                ("Ctrl + W", "关闭当前标签页（保留至少 1 个）"),
-                ("Ctrl + Tab / Ctrl + Shift + Tab", "切换到下 / 上一个标签页"),
-                ("双击标签标题", "重命名标签页"),
-                ("拖拽标签", "调整标签页顺序"),
-            ],
-        ),
-        (
-            "波形画布与已选信号",
-            [
-                ("鼠标滚轮", "以指针为中心水平缩放时间轴"),
-                ("左键框选", "放大到选中时间区间"),
-                ("右键 / 中键拖动", "水平平移波形"),
-                ("Shift + 滚轮", "垂直缩放当前通道 Y 轴"),
-                ("双击波形画布", "复位时间轴与 Y 轴范围"),
-                ("双击已选信号", "独奏该曲线 / 再次双击还原"),
-                ("右键已选信号", "自定义单位与小数位 / 编辑计算信号 / 移出"),
-                ("Delete / Backspace", "移出已选列表中的高亮信号（支持撤销）"),
-            ],
-        ),
-    ]
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("快捷键与操作速查")
-        self.resize(560, 480)
-        self.setMinimumSize(460, 360)
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 14)
-        root.setSpacing(10)
-
-        hdr = QLabel("快捷键与常用交互速查", self)
-        hdr.setObjectName("settingsDrawerTitle")
-        root.addWidget(hdr)
-
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        body = QWidget(scroll)
-        bl = QVBoxLayout(body)
-        bl.setContentsMargins(0, 0, 6, 0)
-        bl.setSpacing(12)
-
-        for section_title, rows in self._SECTIONS:
-            sec_lbl = QLabel(section_title, body)
-            sec_lbl.setObjectName("settingsSectionLabel")
-            bl.addWidget(sec_lbl)
-            grid = QGridLayout()
-            grid.setContentsMargins(0, 0, 0, 0)
-            grid.setHorizontalSpacing(14)
-            grid.setVerticalSpacing(6)
-            for idx, (keys, desc) in enumerate(rows):
-                k_lbl = QLabel(keys, body)
-                k_lbl.setObjectName("presetPill")
-                k_lbl.setStyleSheet("padding: 2px 8px; border-radius: 4px; font-family: monospace;")
-                d_lbl = QLabel(desc, body)
-                d_lbl.setWordWrap(True)
-                grid.addWidget(k_lbl, idx, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-                grid.addWidget(d_lbl, idx, 1)
-            grid.setColumnStretch(1, 1)
-            bl.addLayout(grid)
-
-        bl.addStretch(1)
-        scroll.setWidget(body)
-        root.addWidget(scroll, 1)
-
-        footer = QHBoxLayout()
-        footer.addStretch(1)
-        btn_close = QPushButton("关闭", self)
-        btn_close.setObjectName("inlineActionBtn")
-        btn_close.setFixedHeight(30)
-        btn_close.setDefault(True)
-        btn_close.clicked.connect(self.accept)
-        footer.addWidget(btn_close)
-        root.addLayout(footer)
 
 
 class MainWindow(QMainWindow):
@@ -1973,6 +595,7 @@ class MainWindow(QMainWindow):
         #: 树重建时并集参与，只增不减；`_seed_channels()` 之后预置 Ch1~Ch8。
         self.channel_slots: set[int] = set()
         self._pending_restore: dict | None = None
+        self._pending_scan_restore: dict | None = None
         self.last_restore: dict = {}
         #: Step 7c：进度区状态机 + 最后一次转换结果（供无人值守自检读取）。
         self._pv: dict = self._new_progress_state()
@@ -2005,7 +628,8 @@ class MainWindow(QMainWindow):
         #: v3 工作区 / 动效 / 双向同步状态。
         self._workspace_mode: str = theme_tokens.load_last_workspace()
         self._preview_sidebar_open: bool = True
-        self._sidebar_pinned: bool = True
+        self._sidebar_pinned: bool = bool(self._ui_prefs.get("sidebar_pinned", True))
+        self._settings_drawer_pinned: bool = bool(self._ui_prefs.get("settings_drawer_pinned", False))
         self._preview_sidebar_width: int = self._PREVIEW_SIDEBAR_WIDTH
         self._plot_maximized: bool = False
         self._pre_max_state: tuple[bool, bool, str | None] = (True, True, None)
@@ -2027,6 +651,11 @@ class MainWindow(QMainWindow):
         self._sidebar_anim: QPropertyAnimation | None = None
         self._filter_sync_guard: bool = False
         self._time_fmt_guard: bool = False
+        self._slice_time_mode: str = "relative"
+        self._slice_origin_epoch: float | None = None
+        self._slice_duration_s: float = 0.0
+        self._slice_sync_guard: bool = False
+        self._scan_time_bounds: dict | None = None
         self._settings_sync_guard: bool = False
         self._switching_workspace: bool = False
 
@@ -2423,6 +1052,7 @@ class MainWindow(QMainWindow):
         self.preview_sidebar.setObjectName("previewSidebar")
         self.preview_sidebar.setMinimumWidth(220)
         self.preview_sidebar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+        self.preview_sidebar.installEventFilter(self)
         side_outer = QVBoxLayout(self.preview_sidebar)
         side_outer.setContentsMargins(0, 0, 0, 0)
         side_outer.setSpacing(0)
@@ -2469,8 +1099,8 @@ class MainWindow(QMainWindow):
         self.btn_blf_accordion_add.setIcon(ui_icons.icon("folder-plus", size=13))
         self.btn_blf_accordion_add.setIconSize(QSize(13, 13))
         self.btn_blf_accordion_add.setFixedHeight(24)
-        self.btn_blf_accordion_add.setMinimumWidth(62)
-        self.btn_blf_accordion_add.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.btn_blf_accordion_add.setMinimumWidth(0)
+        self.btn_blf_accordion_add.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self.btn_blf_accordion_add.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_blf_accordion_add.setToolTip("选择多个 .blf 文件加入队列（Ctrl+O），或直接拖入窗口")
         bh_row.addWidget(self.btn_blf_accordion_add, 0)
@@ -2605,7 +1235,8 @@ class MainWindow(QMainWindow):
         self.preview_btn_add_dbc.setIcon(ui_icons.icon("file-dbc", size=14))
         self.preview_btn_add_dbc.setIconSize(QSize(14, 14))
         self.preview_btn_add_dbc.setFixedHeight(24)
-        self.preview_btn_add_dbc.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.preview_btn_add_dbc.setMinimumWidth(0)
+        self.preview_btn_add_dbc.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self.preview_btn_add_dbc.setCursor(Qt.CursorShape.PointingHandCursor)
         self.preview_btn_add_dbc.setToolTip("快速为当前选中通道（或首个未绑定通道）添加 DBC 文件")
         dh_row.addWidget(self.preview_btn_add_dbc, 0)
@@ -3112,7 +1743,7 @@ class MainWindow(QMainWindow):
         tune(self.combo_time_format, currentIndex=0, toolTip=TIME_FORMAT_TOOLTIP)
         v.addWidget(self.combo_time_format)
 
-        # 2.5) 时间范围截取（CANalyzer 风格：按相对秒截取任意片段，可一键填入波形视窗或 A/B 游标）
+        # 2.5) 时间范围截取（CANalyzer 风格：双滑块时间轴 + 相对时间 / 绝对时间双模式 + 波形视窗/AB游标一键填入）
         v.addWidget(_sec("时间范围"))
         tr_box = QFrame(body)
         tr_box.setObjectName("convertStrategyBox")
@@ -3122,7 +1753,7 @@ class MainWindow(QMainWindow):
 
         self.chk_time_range = QCheckBox("按时间范围截取", tr_box)
         self.chk_time_range.setChecked(False)
-        self.chk_time_range.setToolTip("仅导出指定相对时间段内的数据（相对日志起点，单位秒）")
+        self.chk_time_range.setToolTip("支持拖拽时间轴或输入相对/绝对时间段，仅导出指定区间数据")
         tr_v.addWidget(self.chk_time_range)
 
         self._time_range_group = QWidget(tr_box)
@@ -3131,25 +1762,72 @@ class MainWindow(QMainWindow):
         trg_v.setContentsMargins(0, 4, 0, 0)
         trg_v.setSpacing(6)
 
-        rng_grid = QGridLayout()
+        # 模式切换：相对时间 / 绝对时间
+        slice_mode_row = QHBoxLayout()
+        slice_mode_row.setContentsMargins(0, 0, 0, 0)
+        slice_mode_row.setSpacing(6)
+        self.btn_slice_rel = QPushButton("相对时间", self._time_range_group)
+        self.btn_slice_rel.setObjectName("settingsSegBtn")
+        self.btn_slice_rel.setCheckable(True)
+        self.btn_slice_rel.setChecked(True)
+        self.btn_slice_rel.setFixedHeight(26)
+        self.btn_slice_rel.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_slice_abs = QPushButton("绝对时间", self._time_range_group)
+        self.btn_slice_abs.setObjectName("settingsSegBtn")
+        self.btn_slice_abs.setCheckable(True)
+        self.btn_slice_abs.setChecked(False)
+        self.btn_slice_abs.setFixedHeight(26)
+        self.btn_slice_abs.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_slice_abs.setToolTip("按 BLF/MDF 录制墙钟绝对时刻截取数据")
+        slice_mode_row.addWidget(self.btn_slice_rel, 1)
+        slice_mode_row.addWidget(self.btn_slice_abs, 1)
+        trg_v.addLayout(slice_mode_row)
+
+        # CANalyzer 风格可视化双滑块时间轴
+        self.slice_timeline = ui_kit.TimelineRangeSlider(self._time_range_group)
+        trg_v.addWidget(self.slice_timeline)
+
+        # 相对时间输入行
+        self._slice_rel_box = QWidget(self._time_range_group)
+        rng_grid = QGridLayout(self._slice_rel_box)
         rng_grid.setContentsMargins(0, 0, 0, 0)
         rng_grid.setHorizontalSpacing(8)
         rng_grid.setVerticalSpacing(4)
         rng_grid.addWidget(_flbl("起始 (s)"), 0, 0)
         rng_grid.addWidget(_flbl("结束 (s)"), 0, 1)
 
-        self.spin_time_start = QDoubleSpinBox(self._time_range_group)
+        self.spin_time_start = QDoubleSpinBox(self._slice_rel_box)
         tune(self.spin_time_start, range=(0.0, 9_999_999.0), value=0.0, decimals=3,
              singleStep=1.0, suffix=" s",
              toolTip="截取起点（相对日志起点 0.000 s）")
         rng_grid.addWidget(self.spin_time_start, 1, 0)
 
-        self.spin_time_end = QDoubleSpinBox(self._time_range_group)
+        self.spin_time_end = QDoubleSpinBox(self._slice_rel_box)
         tune(self.spin_time_end, range=(0.0, 9_999_999.0), value=0.0, decimals=3,
              singleStep=1.0, suffix=" s", specialValueText="末尾",
              toolTip="截取终点（0 表示导出至日志末尾）")
         rng_grid.addWidget(self.spin_time_end, 1, 1)
-        trg_v.addLayout(rng_grid)
+        trg_v.addWidget(self._slice_rel_box)
+
+        # 绝对时间输入行（与 BLF/MDF 墙钟对齐，精确到毫秒）
+        self._slice_abs_box = QWidget(self._time_range_group)
+        abs_v = QVBoxLayout(self._slice_abs_box)
+        abs_v.setContentsMargins(0, 0, 0, 0)
+        abs_v.setSpacing(4)
+        abs_v.addWidget(_flbl("起始绝对时间"))
+        self.dt_time_start = QDateTimeEdit(self._slice_abs_box)
+        self.dt_time_start.setDisplayFormat("yyyy-MM-dd HH:mm:ss.zzz")
+        self.dt_time_start.setTimeZone(QTimeZone.utc())
+        self.dt_time_start.setDateTime(QDateTime.fromMSecsSinceEpoch(0, QTimeZone.utc()))
+        abs_v.addWidget(self.dt_time_start)
+        abs_v.addWidget(_flbl("结束绝对时间"))
+        self.dt_time_end = QDateTimeEdit(self._slice_abs_box)
+        self.dt_time_end.setDisplayFormat("yyyy-MM-dd HH:mm:ss.zzz")
+        self.dt_time_end.setTimeZone(QTimeZone.utc())
+        self.dt_time_end.setDateTime(QDateTime.fromMSecsSinceEpoch(0, QTimeZone.utc()))
+        abs_v.addWidget(self.dt_time_end)
+        self._slice_abs_box.setVisible(False)
+        trg_v.addWidget(self._slice_abs_box)
 
         quick_row = QHBoxLayout()
         quick_row.setContentsMargins(0, 2, 0, 0)
@@ -3223,6 +1901,36 @@ class MainWindow(QMainWindow):
         sb_v.addWidget(self._resample_group)
         v.addWidget(strat_box)
 
+        # 3.5) 导出增强：DBC 状态枚举文本列 + 衍生公式计算信号导出
+        v.addWidget(_sec("解码与衍生指标"))
+        enh_box = QFrame(body)
+        enh_box.setObjectName("convertStrategyBox")
+        enh_v = QVBoxLayout(enh_box)
+        enh_v.setContentsMargins(12, 10, 12, 12)
+        enh_v.setSpacing(8)
+
+        self.chk_decode_enum_text = QCheckBox("附加枚举状态文本列 (_text)", enh_box)
+        self.chk_decode_enum_text.setChecked(False)
+        self.chk_decode_enum_text.setToolTip("为带有 DBC VAL_ 状态定义的信号额外导出紧邻的 _text 文本说明列")
+        enh_v.addWidget(self.chk_decode_enum_text)
+
+        comp_row = QHBoxLayout()
+        comp_row.setContentsMargins(0, 0, 0, 0)
+        comp_row.setSpacing(6)
+        self.chk_export_computed = QCheckBox("导出公式计算信号 (ƒ)", enh_box)
+        self.chk_export_computed.setChecked(True)
+        self.chk_export_computed.setToolTip("把已定义的衍生指标公式（功率 / 压差 / 累计 Wh 等）一并算入导出的 CSV / Parquet / Excel")
+        comp_row.addWidget(self.chk_export_computed, 1)
+        self.btn_export_open_formula = QToolButton(enh_box)
+        self.btn_export_open_formula.setObjectName("paramsPill")
+        self.btn_export_open_formula.setText("ƒ 编辑公式")
+        self.btn_export_open_formula.setFixedHeight(24)
+        self.btn_export_open_formula.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_export_open_formula.setToolTip("新建或管理衍生计算公式（支持通配符聚合与 BMS 能量积分预设）")
+        comp_row.addWidget(self.btn_export_open_formula, 0)
+        enh_v.addLayout(comp_row)
+        v.addWidget(enh_box)
+
         # 4) 导出预估摘要卡片
         est_card = QFrame(body)
         est_card.setObjectName("exportEstimateCard")
@@ -3247,8 +1955,9 @@ class MainWindow(QMainWindow):
         self._settings_scrim = _ClickScrim(self)
         self._settings_scrim.clicked.connect(self._close_settings_drawer)
 
-        self.settings_drawer = ui_kit.SlideDrawer(target_width=340, parent=self)
+        self.settings_drawer = ui_kit.SlideDrawer(target_width=392, parent=self, pinnable=True)
         self.settings_drawer.setObjectName("globalSettingsDrawer")
+        self.settings_drawer.set_pinned(self._settings_drawer_pinned, emit=False)
         self.settings_drawer.installEventFilter(self)
 
         scroll = QScrollArea(self.settings_drawer)
@@ -3451,6 +2160,7 @@ class MainWindow(QMainWindow):
         )
         self.lbl_about_meta.setObjectName("hintLabel")
         self.lbl_about_meta.setWordWrap(True)
+        self.lbl_about_meta.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.lbl_about_meta.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         v.addWidget(self.lbl_about_meta)
 
@@ -3595,10 +2305,11 @@ class MainWindow(QMainWindow):
     def _on_settings_theme_clicked(self, mode: str) -> None:
         if self._settings_sync_guard:
             return
+        if theme_tokens.get_mode() == mode:
+            return
         btn = self.btn_settings_dark if mode == theme_tokens.DARK_MODE else self.btn_settings_light
         origin = btn.mapTo(self, btn.rect().center())
-        self.set_theme_mode(mode, persist=True, animate=True, origin=origin)
-        self._sync_settings_drawer_fields()
+        self.set_theme_mode(mode, persist=True, animate=False, origin=origin)
 
     def _on_reduce_motion_toggled(self, checked: bool) -> None:
         if self._settings_sync_guard:
@@ -3768,10 +2479,23 @@ class MainWindow(QMainWindow):
             self.settings_drawer.close_drawer(animate=True)
 
     def _on_settings_drawer_visibility_changed(self, visible: bool) -> None:
-        self._settings_scrim.setVisible(bool(visible))
+        self._settings_scrim.setVisible(bool(visible and not self._settings_drawer_pinned))
         if visible:
             self._sync_settings_drawer_fields()
             self._reposition_settings_drawer()
+
+    def _on_settings_drawer_pinned_changed(self, pinned: bool) -> None:
+        self._settings_drawer_pinned = bool(pinned)
+        theme_tokens.save_ui_prefs({"settings_drawer_pinned": self._settings_drawer_pinned})
+        is_open = bool(hasattr(self, "settings_drawer") and self.settings_drawer.is_open())
+        self._settings_scrim.setVisible(bool(is_open and not self._settings_drawer_pinned))
+        self._reposition_settings_drawer()
+        self._notify(
+            i18n.tr("全局设置栏已固定（可继续操作主界面）")
+            if self._settings_drawer_pinned
+            else i18n.tr("全局设置栏已取消固定（点击外部自动关闭）"),
+            level="info", toast=False,
+        )
 
     # ----------------------------------------------------------- 模式切换 ----
     def _on_magic_finished(self) -> None:
@@ -3912,13 +2636,76 @@ class MainWindow(QMainWindow):
 
     def _on_pin_sidebar_toggled(self, pinned: bool) -> None:
         self._sidebar_pinned = bool(pinned)
+        theme_tokens.save_ui_prefs({"sidebar_pinned": self._sidebar_pinned})
         if hasattr(self, "btn_pin_sidebar"):
+            pal = theme_tokens.current()
             self.btn_pin_sidebar.setIcon(
-                ui_icons.icon("pin-filled" if self._sidebar_pinned else "pin", size=14)
+                ui_icons.icon(
+                    "pin-filled" if self._sidebar_pinned else "pin",
+                    size=14,
+                    color=pal.accent_soft_text if self._sidebar_pinned else None,
+                )
             )
             self.btn_pin_sidebar.setToolTip(
-                "已固定侧栏（点击取消固定）" if self._sidebar_pinned else "固定侧栏"
+                i18n.tr("已固定侧栏（点击取消固定）")
+                if self._sidebar_pinned
+                else i18n.tr("未固定侧栏（点击固定；取消固定后点击画布自动收起）")
             )
+        if not self._sidebar_pinned:
+            # 取消固定后：若当前已有波形数据则立即自动折叠释放画布；无数据时在点击画布或开始预览时自动收起
+            if (
+                self._workspace_mode == "preview"
+                and self._preview_sidebar_open
+                and hasattr(self, "preview_workspace")
+                and self.preview_workspace.has_data()
+            ):
+                self._set_preview_sidebar_open(False, animate=True)
+            self._notify(i18n.tr("左侧栏已取消固定：点击曲线区域将自动收起"), level="info", toast=False)
+        else:
+            self._notify(i18n.tr("左侧栏已固定"), level="info", toast=False)
+
+    def _update_sidebar_compact_headers(self, width: int | None = None) -> None:
+        """左侧栏变窄时自动精简「+ 添加」「+ 添加 DBC」文案，防止按钮/气泡被裁切。"""
+        if not hasattr(self, "preview_sidebar"):
+            return
+        w = int(width if width is not None else self.preview_sidebar.width())
+        if w <= 0:
+            w = int(self._preview_sidebar_width)
+        is_en = i18n.current_language() == "en"
+        tight_cut = 300 if is_en else 278
+        mid_cut = 338 if is_en else 312
+        def _set_compact_prop(btn: QPushButton, is_compact: bool) -> None:
+            want = "true" if is_compact else "false"
+            if btn.property("compact") != want:
+                btn.setProperty("compact", want)
+                btn.style().unpolish(btn)
+                btn.style().polish(btn)
+
+        if hasattr(self, "btn_blf_accordion_add"):
+            if w < tight_cut:
+                self.btn_blf_accordion_add.setText("")
+                self.btn_blf_accordion_add.setFixedWidth(26)
+                _set_compact_prop(self.btn_blf_accordion_add, True)
+            else:
+                self.btn_blf_accordion_add.setMinimumWidth(0)
+                self.btn_blf_accordion_add.setMaximumWidth(16777215)
+                self.btn_blf_accordion_add.setText(i18n.tr("+ 添加"))
+                _set_compact_prop(self.btn_blf_accordion_add, False)
+        if hasattr(self, "preview_btn_add_dbc"):
+            if w < tight_cut:
+                self.preview_btn_add_dbc.setText("")
+                self.preview_btn_add_dbc.setFixedWidth(26)
+                _set_compact_prop(self.preview_btn_add_dbc, True)
+            elif w < mid_cut:
+                self.preview_btn_add_dbc.setMinimumWidth(0)
+                self.preview_btn_add_dbc.setMaximumWidth(16777215)
+                self.preview_btn_add_dbc.setText("+ DBC")
+                _set_compact_prop(self.preview_btn_add_dbc, False)
+            else:
+                self.preview_btn_add_dbc.setMinimumWidth(0)
+                self.preview_btn_add_dbc.setMaximumWidth(16777215)
+                self.preview_btn_add_dbc.setText(i18n.tr("+ 添加 DBC"))
+                _set_compact_prop(self.preview_btn_add_dbc, False)
 
     def _on_format_tile_clicked(self, index: int) -> None:
         if 0 <= index < len(FORMAT_CHOICES):
@@ -4190,49 +2977,62 @@ class MainWindow(QMainWindow):
 
     def set_theme_mode(self, mode: str, *, persist: bool = True,
                        animate: bool = False, origin: QPoint | None = None) -> None:
-        """实时切换深色 / 浅色双主题，可选圆形扩散遮罩并同步刷新全部图标与嵌入波形工作区。"""
+        """实时切换深色 / 浅色双主题（批量冻结重绘 + 缓存 QSS/字体/图标，消除切换卡顿）。"""
         if self._theme_wipe_overlay is not None:
             self._theme_wipe_overlay.cancel()
             self._theme_wipe_overlay = None
 
-        dur = theme_tokens.effective_duration(theme_tokens.MOTION.slow_ms) if animate else 0
-        old_pm = None
-        if dur > 0 and self.isVisible() and not self.quiet_dialogs:
-            old_pm = ui_kit.ThemeWipeOverlay.capture(self)
-
         app = QApplication.instance()
-        if isinstance(app, QApplication):
-            load_theme(app, mode)
-        else:
-            theme_tokens.set_mode(mode)
-        if persist:
-            theme_tokens.save_mode(theme_tokens.get_mode())
-        self._refresh_theme_visuals()
-        if hasattr(self, "preview_workspace"):
-            self.preview_workspace.apply_theme()
-        if hasattr(self, "mode_switch"):
-            self.mode_switch.apply_theme()
-        if hasattr(self, "btn_convert"):
-            self.btn_convert.apply_theme()
-        if hasattr(self, "convert_drawer"):
-            self.convert_drawer.apply_theme()
-        if hasattr(self, "settings_drawer"):
-            self.settings_drawer.apply_theme()
-        if hasattr(self, "toast"):
-            self.toast.apply_theme()
-        if hasattr(self, "_settings_scrim") and self._settings_scrim.isVisible():
-            self._settings_scrim.update()
-        if hasattr(self, "btn_settings_light"):
-            self._sync_settings_drawer_fields()
-
-        if old_pm is not None and not old_pm.isNull():
-            origin_pt = (origin if origin is not None else
-                         self.btn_theme.mapTo(self, self.btn_theme.rect().center()))
-            wipe = ui_kit.ThemeWipeOverlay(
-                self, old_pixmap=old_pm, origin=origin_pt,
-                duration_ms=dur, on_finished=self._on_theme_wipe_finished)
-            self._theme_wipe_overlay = wipe
-            wipe.start()
+        # 冻结整个窗口重绘，把全局 QSS + 子组件样式 + 图标更新合批为单次布局重绘，避免级联卡顿
+        was_updates = self.updatesEnabled()
+        self.setUpdatesEnabled(False)
+        try:
+            if isinstance(app, QApplication):
+                load_theme(app, mode)
+            else:
+                theme_tokens.set_mode(mode)
+            if persist:
+                theme_tokens.save_mode(theme_tokens.get_mode())
+            self._refresh_theme_visuals()
+            if hasattr(self, "preview_workspace"):
+                self.preview_workspace.apply_theme()
+            if hasattr(self, "mode_switch"):
+                self.mode_switch.apply_theme()
+            if hasattr(self, "btn_convert"):
+                self.btn_convert.apply_theme()
+            if hasattr(self, "convert_drawer") and self.convert_drawer.isVisible():
+                self.convert_drawer.apply_theme()
+            if hasattr(self, "slice_timeline"):
+                self.slice_timeline.apply_theme()
+            if hasattr(self, "settings_drawer"):
+                self.settings_drawer.apply_theme()
+            if hasattr(self, "toast"):
+                self.toast.apply_theme()
+            if hasattr(self, "_settings_scrim") and self._settings_scrim.isVisible():
+                self._settings_scrim.update()
+            # 仅同步亮/暗按钮选中态，不在此处触发同步磁盘 os.walk 缓存目录扫描
+            if hasattr(self, "btn_settings_light") and hasattr(self, "btn_settings_dark"):
+                self._settings_sync_guard = True
+                try:
+                    is_dark = theme_tokens.get_mode() == theme_tokens.DARK_MODE
+                    self.btn_settings_light.setChecked(not is_dark)
+                    self.btn_settings_dark.setChecked(is_dark)
+                finally:
+                    self._settings_sync_guard = False
+        finally:
+            self.setUpdatesEnabled(was_updates)
+            if was_updates:
+                self.update()
+        # 延迟刷新当前隐藏的转换参数抽屉，不阻塞本次切主题首帧（绑定 self，销毁自动取消）
+        if hasattr(self, "convert_drawer") and not self.convert_drawer.isVisible():
+            def _apply_convert_drawer_theme() -> None:
+                if self._closing:
+                    return
+                try:
+                    self.convert_drawer.apply_theme()
+                except RuntimeError:
+                    pass
+            QTimer.singleShot(60, self, _apply_convert_drawer_theme)
 
     def _refresh_theme_visuals(self) -> None:
         """主题切换后重绘全窗口所有矢量图标、应用浅/深色窗口图标与按状态着色的树项。"""
@@ -4297,7 +3097,6 @@ class MainWindow(QMainWindow):
         self.preview_btn_tree_more.setIcon(ui_icons.icon("more", size=15))
         self._act_check_visible.setIcon(ui_icons.icon("file-dbc", size=13))
         self._act_uncheck_all.setIcon(ui_icons.icon("remove", size=13))
-        self.selected_panel.apply_theme()
         self._search_action.setIcon(ui_icons.icon("search", size=14, color=pal.icon_search))
         self._preview_search_action.setIcon(ui_icons.icon("search", size=13, color=pal.icon_search))
         self.btn_settings_logs.setIcon(ui_icons.icon("terminal", size=13))
@@ -4493,15 +3292,40 @@ class MainWindow(QMainWindow):
         self.combo_format.currentIndexChanged.connect(lambda _i: self._on_export_option_changed())
         self.combo_time_format.currentIndexChanged.connect(self._on_combo_time_format_changed)
         self.chk_time_range.toggled.connect(self._on_time_range_changed)
-        self.spin_time_start.valueChanged.connect(lambda _v: self._on_time_range_changed())
-        self.spin_time_end.valueChanged.connect(lambda _v: self._on_time_range_changed())
+        self.btn_slice_rel.clicked.connect(lambda: self._set_slice_time_mode("relative"))
+        self.btn_slice_abs.clicked.connect(lambda: self._set_slice_time_mode("absolute"))
+        self.slice_timeline.range_changed.connect(self._on_timeline_slider_changed)
+        self.spin_time_start.valueChanged.connect(lambda _v: self._on_rel_spin_changed())
+        self.spin_time_end.valueChanged.connect(lambda _v: self._on_rel_spin_changed())
+        self.dt_time_start.dateTimeChanged.connect(lambda _dt: self._on_abs_dt_changed())
+        self.dt_time_end.dateTimeChanged.connect(lambda _dt: self._on_abs_dt_changed())
         self.btn_range_from_view.clicked.connect(self._fill_time_range_from_view)
         self.btn_range_from_ab.clicked.connect(self._fill_time_range_from_ab)
+        self.chk_decode_enum_text.toggled.connect(lambda _c: self._on_export_option_changed())
+        self.chk_export_computed.toggled.connect(lambda _c: self._on_export_option_changed())
+        self.btn_export_open_formula.clicked.connect(
+            lambda: self.preview_workspace._open_computed_dialog()
+            if hasattr(self, "preview_workspace") else None
+        )
 
         # 全局设置抽屉
         self.settings_drawer.visibility_changed.connect(self._on_settings_drawer_visibility_changed)
+        if hasattr(self.settings_drawer, "pinned_changed"):
+            self.settings_drawer.pinned_changed.connect(self._on_settings_drawer_pinned_changed)
         if hasattr(self.settings_drawer, "width_changed"):
             self.settings_drawer.width_changed.connect(self._reposition_settings_drawer)
+        # 左侧栏取消固定时，点击画布/工作区自动折叠左侧栏
+        if hasattr(self, "preview_workspace"):
+            for target in (
+                getattr(self.preview_workspace, "canvas", None),
+                getattr(self.preview_workspace, "xy_canvas", None),
+                getattr(self.preview_workspace, "empty_state", None),
+            ):
+                if target is not None:
+                    target.installEventFilter(self)
+            scroll = getattr(self.preview_workspace, "scroll", None)
+            if scroll is not None and scroll.viewport() is not None:
+                scroll.viewport().installEventFilter(self)
         self.btn_settings_light.clicked.connect(
             lambda: self._on_settings_theme_clicked(theme_tokens.LIGHT_MODE))
         self.btn_settings_dark.clicked.connect(
@@ -4805,9 +3629,146 @@ class MainWindow(QMainWindow):
         if hasattr(self, "preview_workspace"):
             self.preview_workspace.apply_language()
         self._sync_export_estimate()
+        self._update_sidebar_compact_headers()
         if hasattr(self, "mode_switch"):
             self.mode_switch.updateGeometry()
             self.mode_switch.update()
+
+    def _set_slice_time_mode(self, mode: str) -> None:
+        target = "absolute" if str(mode).lower() == "absolute" else "relative"
+        if target == "absolute" and self._slice_origin_epoch is None:
+            self._refresh_slice_timeline_bounds()
+        if target == "absolute" and self._slice_origin_epoch is None:
+            self._notify("当前日志文件缺少有效墙钟时间头，无法切换绝对时间切片", level="warning", toast=True)
+            target = "relative"
+        self._slice_time_mode = target
+        is_abs = (target == "absolute")
+        if hasattr(self, "btn_slice_rel"):
+            self.btn_slice_rel.setChecked(not is_abs)
+        if hasattr(self, "btn_slice_abs"):
+            self.btn_slice_abs.setChecked(is_abs)
+        if hasattr(self, "_slice_rel_box"):
+            self._slice_rel_box.setVisible(not is_abs)
+        if hasattr(self, "_slice_abs_box"):
+            self._slice_abs_box.setVisible(is_abs)
+        if hasattr(self, "slice_timeline"):
+            self.slice_timeline.set_absolute_mode(is_abs)
+        self._sync_abs_editors_from_rel()
+        self._on_time_range_changed()
+
+    def _refresh_slice_timeline_bounds(self) -> None:
+        """从预览会话、扫描结果或 O(1) 文件头汇聚总时长与墙钟起点，喂给切片时间轴。"""
+        origin: float | None = None
+        dur: float = 0.0
+        # 1) 优先取已打开预览会话的精确边界
+        ws = getattr(self, "preview_workspace", None)
+        if ws is not None and ws.has_data():
+            raw_min = getattr(ws.canvas, "_raw_min", None)
+            raw_max = getattr(ws.canvas, "_raw_max", None)
+            if isinstance(raw_min, (int, float)) and isinstance(raw_max, (int, float)) and raw_max > raw_min:
+                dur = float(raw_max - raw_min)
+                if raw_min > 946_684_800.0:
+                    origin = float(raw_min)
+        # 2) 次优先取 scan() 回传的精确帧级 time_bounds
+        tb = self._scan_time_bounds or {}
+        if dur <= 1e-6 and isinstance(tb.get("duration_s"), (int, float)) and tb["duration_s"] > 0:
+            dur = float(tb["duration_s"])
+        if origin is None and tb.get("has_wall_clock"):
+            t0 = tb.get("t_min") if isinstance(tb.get("t_min"), (int, float)) and tb["t_min"] > 946_684_800.0 else tb.get("start_epoch")
+            if isinstance(t0, (int, float)) and t0 > 946_684_800.0:
+                origin = float(t0)
+        # 3) 兜底 O(1) 读取 BLF 头起止墙钟（拖入文件瞬间即可使用时间轴）
+        if (origin is None or dur <= 1e-6) and self.entries:
+            starts: list[float] = []
+            stops: list[float] = []
+            for entry in self.entries:
+                t0, t1 = _read_log_time_bounds(entry.path)
+                if t0 is not None:
+                    starts.append(t0)
+                if t1 is not None:
+                    stops.append(t1)
+            if starts:
+                min_s = min(starts)
+                if origin is None:
+                    origin = min_s
+                if dur <= 1e-6 and stops:
+                    max_e = max(stops)
+                    if max_e > min_s:
+                        dur = max_e - min_s
+        self._slice_origin_epoch = origin
+        self._slice_duration_s = dur
+        if hasattr(self, "slice_timeline"):
+            self.slice_timeline.set_bounds(dur, origin_epoch=origin)
+            t_start, t_end = self._export_time_range()
+            self.slice_timeline.set_range(
+                t_start or 0.0,
+                t_end if t_end is not None else dur,
+                emit=False,
+            )
+        if hasattr(self, "btn_slice_abs"):
+            self.btn_slice_abs.setEnabled(origin is not None or self._slice_time_mode == "absolute")
+        self._sync_abs_editors_from_rel()
+
+    def _sync_abs_editors_from_rel(self) -> None:
+        if self._slice_sync_guard or self._slice_origin_epoch is None:
+            return
+        if not hasattr(self, "dt_time_start") or not hasattr(self, "dt_time_end"):
+            return
+        self._slice_sync_guard = True
+        try:
+            origin = self._slice_origin_epoch
+            rel_s = float(self.spin_time_start.value())
+            rel_e_raw = float(self.spin_time_end.value())
+            rel_e = rel_e_raw if rel_e_raw > 0.0 else max(rel_s, self._slice_duration_s)
+            dt_s = QDateTime.fromMSecsSinceEpoch(int(round((origin + rel_s) * 1000.0)), QTimeZone.utc())
+            dt_e = QDateTime.fromMSecsSinceEpoch(int(round((origin + rel_e) * 1000.0)), QTimeZone.utc())
+            self.dt_time_start.setDateTime(dt_s)
+            self.dt_time_end.setDateTime(dt_e)
+        finally:
+            self._slice_sync_guard = False
+
+    def _on_timeline_slider_changed(self, rel_start: float, rel_end: float) -> None:
+        if self._slice_sync_guard:
+            return
+        self._slice_sync_guard = True
+        try:
+            self.spin_time_start.setValue(max(0.0, float(rel_start)))
+            # 拖到最右端时存精确值或 0（末尾）
+            if self._slice_duration_s > 1e-6 and abs(rel_end - self._slice_duration_s) <= 0.002:
+                self.spin_time_end.setValue(round(self._slice_duration_s, 3))
+            else:
+                self.spin_time_end.setValue(max(0.0, float(rel_end)))
+        finally:
+            self._slice_sync_guard = False
+        self._sync_abs_editors_from_rel()
+        self._on_time_range_changed()
+
+    def _on_rel_spin_changed(self) -> None:
+        if self._slice_sync_guard:
+            return
+        if hasattr(self, "slice_timeline"):
+            s = float(self.spin_time_start.value())
+            e = float(self.spin_time_end.value())
+            self.slice_timeline.set_range(s, e if e > 0.0 else self._slice_duration_s, emit=False)
+        self._sync_abs_editors_from_rel()
+        self._on_time_range_changed()
+
+    def _on_abs_dt_changed(self) -> None:
+        if self._slice_sync_guard or self._slice_origin_epoch is None:
+            return
+        abs_s = self.dt_time_start.dateTime().toMSecsSinceEpoch() / 1000.0
+        abs_e = self.dt_time_end.dateTime().toMSecsSinceEpoch() / 1000.0
+        rel_s = max(0.0, round(abs_s - self._slice_origin_epoch, 3))
+        rel_e = max(0.0, round(abs_e - self._slice_origin_epoch, 3))
+        self._slice_sync_guard = True
+        try:
+            self.spin_time_start.setValue(rel_s)
+            self.spin_time_end.setValue(rel_e)
+        finally:
+            self._slice_sync_guard = False
+        if hasattr(self, "slice_timeline"):
+            self.slice_timeline.set_range(rel_s, rel_e, emit=False)
+        self._on_time_range_changed()
 
     def _export_time_range(self) -> tuple[float | None, float | None]:
         """返回导出截取时间段 ``(time_start_s, time_end_s)``（相对日志起点秒数；未勾选返回 ``(None, None)``）。"""
@@ -4819,22 +3780,47 @@ class MainWindow(QMainWindow):
         t_end = end_raw if end_raw > 0.0 else None
         return t_start, t_end
 
+    def _export_abs_time_range(self) -> tuple[float | None, float | None]:
+        """当处于绝对时间切片模式时返回 ``(time_start_abs_s, time_end_abs_s)``（Unix epoch 秒）。"""
+        if (
+            not hasattr(self, "chk_time_range")
+            or not self.chk_time_range.isChecked()
+            or self._slice_time_mode != "absolute"
+            or self._slice_origin_epoch is None
+            or not hasattr(self, "dt_time_start")
+        ):
+            return None, None
+        s_abs = self.dt_time_start.dateTime().toMSecsSinceEpoch() / 1000.0
+        e_abs = self.dt_time_end.dateTime().toMSecsSinceEpoch() / 1000.0
+        return s_abs, e_abs
+
     def _on_time_range_changed(self, _checked: bool = False) -> None:
         if not hasattr(self, "chk_time_range"):
             return
         enabled = bool(self.chk_time_range.isChecked())
         self._time_range_group.setVisible(enabled)
         if enabled:
-            t_start, t_end = self._export_time_range()
-            if t_end is not None and t_start is not None and t_end <= t_start:
-                hint_zh = "结束时间须大于起始时间（或设为 0 表示到末尾）"
-            elif t_end is not None and t_start is not None:
-                hint_zh = f"截取区间：{t_start:.3f} s → {t_end:.3f} s（时长 {t_end - t_start:.3f} s）"
-            elif t_start and t_start > 0.0:
-                hint_zh = f"从 {t_start:.3f} s 导出至日志末尾"
+            if self._slice_time_mode == "absolute" and self._slice_origin_epoch is not None:
+                s_abs, e_abs = self._export_abs_time_range()
+                if s_abs is not None and e_abs is not None:
+                    if e_abs <= s_abs:
+                        hint_zh = "结束绝对时间须晚于起始绝对时间"
+                    else:
+                        s_str = datetime.fromtimestamp(s_abs, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                        e_str = datetime.fromtimestamp(e_abs, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                        hint_zh = f"绝对时间区间：{s_str} → {e_str}（时长 {e_abs - s_abs:.3f} s）"
+                    i18n.set_text(self.lbl_time_range_hint, hint_zh)
             else:
-                hint_zh = "请输入起止相对秒数，或一键取自波形视图"
-            i18n.set_text(self.lbl_time_range_hint, hint_zh)
+                t_start, t_end = self._export_time_range()
+                if t_end is not None and t_start is not None and t_end <= t_start:
+                    hint_zh = "结束时间须大于起始时间（或设为 0 表示到末尾）"
+                elif t_end is not None and t_start is not None:
+                    hint_zh = f"截取区间：{t_start:.3f} s → {t_end:.3f} s（时长 {t_end - t_start:.3f} s）"
+                elif t_start and t_start > 0.0:
+                    hint_zh = f"从 {t_start:.3f} s 导出至日志末尾"
+                else:
+                    hint_zh = "可拖拽上方时间轴、输入起止时间，或一键取自波形视图"
+                i18n.set_text(self.lbl_time_range_hint, hint_zh)
         self._on_export_option_changed()
 
     def _canvas_t_to_relative_s(self, val: float) -> float:
@@ -4857,9 +3843,10 @@ class MainWindow(QMainWindow):
             self._notify("当前波形视窗跨度过小，无法填入", level="warning", toast=True, duration_ms=2600)
             return
         self.chk_time_range.setChecked(True)
+        self._refresh_slice_timeline_bounds()
         self.spin_time_start.setValue(s0)
         self.spin_time_end.setValue(s1)
-        self._on_time_range_changed()
+        self._on_rel_spin_changed()
 
     def _fill_time_range_from_ab(self) -> None:
         canvas = self.preview_workspace.canvas
@@ -4874,9 +3861,10 @@ class MainWindow(QMainWindow):
             self._notify("A/B 游标时间重合，请拉开游标间距", level="warning", toast=True, duration_ms=2600)
             return
         self.chk_time_range.setChecked(True)
+        self._refresh_slice_timeline_bounds()
         self.spin_time_start.setValue(s0)
         self.spin_time_end.setValue(s1)
-        self._on_time_range_changed()
+        self._on_rel_spin_changed()
 
     def _on_export_option_changed(self) -> None:
         if hasattr(self, "btn_convert") and self.btn_convert.state() == "done":
@@ -4910,8 +3898,25 @@ class MainWindow(QMainWindow):
         self._sync_convert_params_summary()
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802 - Qt 命名
-        if watched is getattr(self, "settings_drawer", None) and event.type() == QEvent.Type.Resize:
+        etype = event.type()
+        if watched is getattr(self, "settings_drawer", None) and etype == QEvent.Type.Resize:
             self._reposition_settings_drawer()
+        elif watched is getattr(self, "preview_sidebar", None) and etype == QEvent.Type.Resize:
+            self._update_sidebar_compact_headers(self.preview_sidebar.width())
+        elif (
+            etype == QEvent.Type.MouseButtonPress
+            and not self._sidebar_pinned
+            and self._preview_sidebar_open
+            and self._workspace_mode == "preview"
+            and hasattr(self, "preview_workspace")
+            and watched in (
+                getattr(self.preview_workspace, "canvas", None),
+                getattr(self.preview_workspace, "xy_canvas", None),
+                getattr(self.preview_workspace, "empty_state", None),
+                getattr(self.preview_workspace.scroll, "viewport", lambda: None)(),
+            )
+        ):
+            self._set_preview_sidebar_open(False, animate=True)
         return super().eventFilter(watched, event)
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
@@ -4972,6 +3977,7 @@ class MainWindow(QMainWindow):
             self._notify(f"已加入 {added} 个 BLF（共 {len(self.entries)} 个，已按时间排序），点击顶部 ▶ 开始解析")
             self._notify_preview_inputs_changed()
         self._sync_file_panel_meta()
+        self._refresh_slice_timeline_bounds()
         self._refresh_action_state()
         return added
 
@@ -5675,7 +4681,11 @@ class MainWindow(QMainWindow):
         self.dbc_label.style().polish(self.dbc_label)
         if hasattr(self, "lbl_dbc_side_badge"):
             cnt = len(self.dbc_by_channel)
-            self.lbl_dbc_side_badge.setText(str(cnt))
+            self.lbl_dbc_side_badge.setText(f"{cnt} DBC" if cnt else "0")
+            self.lbl_dbc_side_badge.setToolTip(
+                f"已绑定 {cnt} 个 DBC 通道文件（信号勾选数见下方「已选」筛选按钮）"
+                if cnt else "尚未绑定 DBC 文件"
+            )
             self.lbl_dbc_side_badge.setObjectName("panelBadge" if cnt else "panelSubtleBadge")
             self.lbl_dbc_side_badge.style().unpolish(self.lbl_dbc_side_badge)
             self.lbl_dbc_side_badge.style().polish(self.lbl_dbc_side_badge)
@@ -5694,6 +4704,9 @@ class MainWindow(QMainWindow):
             "ffill_max_gap_ms": self._fill_gap_ms(),
             "time_start_s": t_start,
             "time_end_s": t_end,
+            "slice_time_mode": self._slice_time_mode,
+            "decode_enum_text": bool(getattr(self, "chk_decode_enum_text", None) and self.chk_decode_enum_text.isChecked()),
+            "export_computed": bool(getattr(self, "chk_export_computed", None) and self.chk_export_computed.isChecked()),
         }
 
     def _fill_gap_ms(self) -> float | None:
@@ -5734,7 +4747,13 @@ class MainWindow(QMainWindow):
             self.chk_time_range.setChecked(active)
             self.spin_time_start.setValue(float(ts) if has_ts else 0.0)
             self.spin_time_end.setValue(float(te) if has_te else 0.0)
-            self._on_time_range_changed()
+            if export.get("slice_time_mode") in ("relative", "absolute"):
+                self._set_slice_time_mode(str(export["slice_time_mode"]))
+            self._on_rel_spin_changed()
+        if hasattr(self, "chk_decode_enum_text"):
+            self.chk_decode_enum_text.setChecked(bool(export.get("decode_enum_text", False)))
+        if hasattr(self, "chk_export_computed"):
+            self.chk_export_computed.setChecked(bool(export.get("export_computed", True)))
         self._sync_fill_hint()
         self._sync_convert_params_summary()
 
@@ -6600,6 +5619,12 @@ class MainWindow(QMainWindow):
                             restored += 1
         finally:
             self._checks_guard = False
+        # 显式重建已勾选缓存，杜绝恢复阶段 _checked_keys_cache 与树节点漂移
+        if self._sig_item_by_key:
+            self._checked_keys_cache = {
+                k for k, item in self._sig_item_by_key.items()
+                if self._is_checkable(item) and item.checkState() == Qt.CheckState.Checked
+            }
         self._cascade_checks()
         self._refresh_dbc_label()
         self._sync_select_all_checkbox()
@@ -6607,6 +5632,85 @@ class MainWindow(QMainWindow):
         self._refresh_frequent_suggestions()
         self.last_restore = {"restored": restored, "missed": missed}
         return restored, missed
+
+    def _resolve_pending_restore_selection(
+        self, pending: dict
+    ) -> tuple[dict, list[str], dict[str, bool], dict]:
+        """综合活动标签页快照、顶层 selected 与 preview.visible，推导恢复目标勾选与顺序。"""
+        prev_cfg = pending.get("preview")
+        prev_cfg = dict(prev_cfg) if isinstance(prev_cfg, dict) else {}
+        active_tab = self.active_view_tab() if self._view_tabs else None
+        active_ps = dict(active_tab.plot_settings) if (active_tab and active_tab.plot_settings) else {}
+        effective_ps = active_ps or prev_cfg
+
+        saved_order: list[str] = []
+        if active_tab is not None and active_tab.selected_keys:
+            saved_order = list(dict.fromkeys(str(k) for k in active_tab.selected_keys if k))
+        if not saved_order:
+            raw_order = effective_ps.get("selected_order") or effective_ps.get("order") or prev_cfg.get("selected_order") or prev_cfg.get("order")
+            if isinstance(raw_order, list):
+                saved_order = list(dict.fromkeys(str(k) for k in raw_order if k))
+        if not saved_order:
+            raw_vis = effective_ps.get("visible") or prev_cfg.get("visible")
+            if isinstance(raw_vis, list):
+                saved_order = list(dict.fromkeys(str(k) for k in raw_vis if k))
+
+        saved_pre_vis: dict[str, bool] = {}
+        if active_tab is not None and active_tab.pre_load_visible:
+            saved_pre_vis = {str(k): bool(v) for k, v in active_tab.pre_load_visible.items()}
+        elif isinstance(prev_cfg.get("pre_load_visible"), dict):
+            saved_pre_vis = {str(k): bool(v) for k, v in prev_cfg["pre_load_visible"].items()}
+        elif isinstance(effective_ps.get("visible"), list) and saved_order:
+            vis_set = {str(k) for k in effective_ps["visible"] if k}
+            saved_pre_vis = {k: (k in vis_set) for k in saved_order}
+
+        # 优先使用活动标签页的信号集；若为空再回退顶层 selected，最后回退 saved_order
+        target_sel: dict = {}
+        if active_tab is not None and active_tab.selected_keys:
+            target_sel = view_tabs.selection_dict_from_keys(active_tab.selected_keys)
+        if not target_sel and isinstance(pending.get("selected"), dict) and pending.get("selected"):
+            target_sel = dict(pending["selected"])
+        if not target_sel and saved_order:
+            target_sel = view_tabs.selection_dict_from_keys(saved_order)
+        return target_sel, saved_order, saved_pre_vis, effective_ps
+
+    def _apply_pending_restore(self, pending: dict, *, from_scan: bool = False) -> None:
+        """在 DBC 或 BLF/MDF 解析完成后统一执行工作区/预设勾选与视图配置恢复。"""
+        target_sel, saved_order, saved_pre_vis, effective_ps = (
+            self._resolve_pending_restore_selection(pending)
+        )
+        if saved_order:
+            self._selected_order = list(saved_order)
+        if saved_pre_vis:
+            self._pre_load_visible = dict(saved_pre_vis)
+        restored, missed = self._restore_selection(target_sel)
+        if effective_ps and hasattr(self, "preview_workspace"):
+            self.preview_workspace.apply_plot_settings(effective_ps)
+        # 若 DBC 先完成而 BLF/MDF 扫描仍在进行且有未匹配信号（如 MDF ch9999），挂起待扫描结束二次补全
+        if not from_scan and missed > 0 and (self._is_blf_scanning() or (self.entries and not self._blf_scan_channels)):
+            self._pending_scan_restore = {
+                "selected": target_sel,
+                "order": list(saved_order),
+                "pre_vis": dict(saved_pre_vis),
+                "preview": effective_ps,
+            }
+        else:
+            self._pending_scan_restore = None
+        if pending.get("is_workspace_restore"):
+            self._notify(
+                f"已恢复上次工作区：文件 {len(self.entries)} 个 · DBC {len(self.dbc_by_channel)} 个 · 已选 {restored} 个信号",
+                level="info", toast=True)
+        else:
+            message = (f"配置「{pending.get('name', '')}」已加载："
+                       f"DBC {len(self.dbc_by_channel)} 个"
+                       f"（缺失 {len(self.missing_dbc_channels)} 个）、恢复信号 {restored} 个")
+            if missed:
+                message += f"（{missed} 个未匹配）"
+            if pending.get("skipped"):
+                message += f"；已跳过 {pending['skipped']} 个无法解析的配置"
+            if pending.get("warnings"):
+                message += f"；参数已修正：{'；'.join(pending['warnings'])}"
+            self._notify(message, level="success", toast=True)
 
     # ------------------------------------------------------------- 扫描 ----
     def _spawn(self, worker: Worker, on_progress, on_ok, on_failed, on_done) -> None:
@@ -6868,32 +5972,7 @@ class MainWindow(QMainWindow):
         self._check_snapshot = None
         pending, self._pending_restore = self._pending_restore, None
         if pending is not None:
-            prev_cfg = pending.get("preview")
-            if isinstance(prev_cfg, dict) and prev_cfg:
-                saved_order = prev_cfg.get("selected_order") or prev_cfg.get("order")
-                if isinstance(saved_order, list):
-                    self._selected_order = list(dict.fromkeys(str(k) for k in saved_order if k))
-                saved_pre_vis = prev_cfg.get("pre_load_visible")
-                if isinstance(saved_pre_vis, dict):
-                    self._pre_load_visible = {str(k): bool(v) for k, v in saved_pre_vis.items()}
-            restored, missed = self._restore_selection(pending.get("selected") or {})
-            if isinstance(prev_cfg, dict) and prev_cfg and hasattr(self, "preview_workspace"):
-                self.preview_workspace.apply_plot_settings(prev_cfg)
-            if pending.get("is_workspace_restore"):
-                self._notify(
-                    f"已恢复上次工作区：文件 {len(self.entries)} 个 · DBC {len(self.dbc_by_channel)} 个 · 已选 {restored} 个信号",
-                    level="info", toast=True)
-            else:
-                message = (f"配置「{pending.get('name', '')}」已加载："
-                           f"DBC {len(self.dbc_by_channel)} 个"
-                           f"（缺失 {len(self.missing_dbc_channels)} 个）、恢复信号 {restored} 个")
-                if missed:
-                    message += f"（{missed} 个未匹配）"
-                if pending.get("skipped"):
-                    message += f"；已跳过 {pending['skipped']} 个无法解析的配置"
-                if pending.get("warnings"):
-                    message += f"；参数已修正：{'；'.join(pending['warnings'])}"
-                self._notify(message, level="success", toast=True)
+            self._apply_pending_restore(pending, from_scan=False)
         else:
             count_ch = len(channels_in)
             err_ch = sum(1 for v in channels_in.values() if v.get("dbc_error"))
@@ -6975,10 +6054,26 @@ class MainWindow(QMainWindow):
         for ch_key, ch_info in (report.get("channels") or {}).items():
             if str(ch_key).isdigit():
                 self._blf_scan_channels[int(ch_key)] = dict(ch_info)
+        if isinstance(report.get("time_bounds"), dict):
+            self._scan_time_bounds = dict(report["time_bounds"])
+        self._refresh_slice_timeline_bounds()
         self._check_snapshot = self._capture_checks()
         self._rebuild_channel_summary()
         self._populate_signal_tree()
         self._check_snapshot = None
+        # 纯 MDF / 无 DBC 恢复场景，或 DBC 先完成时未匹配的扫描通道：在此补全恢复勾选
+        if self._pending_restore is not None and not self.dbc_by_channel and not self._is_dbc_parsing():
+            pending, self._pending_restore = self._pending_restore, None
+            self._apply_pending_restore(pending, from_scan=True)
+        elif self._pending_scan_restore is not None:
+            scan_restore, self._pending_scan_restore = self._pending_scan_restore, None
+            if scan_restore.get("order"):
+                self._selected_order = list(scan_restore["order"])
+            if scan_restore.get("pre_vis"):
+                self._pre_load_visible = dict(scan_restore["pre_vis"])
+            self._restore_selection(scan_restore.get("selected") or {})
+            if scan_restore.get("preview") and hasattr(self, "preview_workspace"):
+                self.preview_workspace.apply_plot_settings(scan_restore["preview"])
         # Step 13 A4：解析终态必须明确停在 100%，不能被 `_on_scan_thread_done` 复位。
         self._progress_timer.stop()
         pv = self._pv
@@ -7128,14 +6223,26 @@ class MainWindow(QMainWindow):
         for sig in msg.get("signals") or []:
             sig_name = str(sig.get("name", "?"))
             unit = (sig.get("unit") or "").strip()
+            enum_values = sig.get("enum_values") if isinstance(sig.get("enum_values"), dict) else None
             sig_label = f"{sig_name}  [{unit}]" if unit else sig_name
-            sig_match = f"{sig_name} {unit}".strip()
+            enum_search = " ".join(str(v) for v in enum_values.values()) if enum_values else ""
+            sig_match = f"{sig_name} {unit} {enum_search}".strip()
+            tip_lines = [
+                f"信号：{sig_name}",
+                f"位长：{sig.get('bit_len', '?')} bit",
+                f"字节序：{sig.get('byte_order', '?')}",
+                f"符号：{'有符号' if sig.get('is_signed') else '无符号'}",
+                f"factor：{sig.get('factor', 1)}  offset：{sig.get('offset', 0)}",
+            ]
+            if enum_values:
+                sorted_ev = sorted(enum_values.items(), key=lambda kv: int(kv[0]) if str(kv[0]).lstrip("-").isdigit() else 0)
+                preview_ev = [f"  {k}: {v}" for k, v in sorted_ev[:12]]
+                if len(sorted_ev) > 12:
+                    preview_ev.append(f"  … 共 {len(sorted_ev)} 项状态定义")
+                tip_lines.append("枚举状态 (VAL_)：\n" + "\n".join(preview_ev))
             sig_item = self._make_node(
                 sig_label, NODE_SIGNAL, sig_match,
-                f"信号：{sig_name}\n位长：{sig.get('bit_len', '?')} bit\n"
-                f"字节序：{sig.get('byte_order', '?')}\n"
-                f"符号：{'有符号' if sig.get('is_signed') else '无符号'}\n"
-                f"factor：{sig.get('factor', 1)}  offset：{sig.get('offset', 0)}",
+                "\n".join(tip_lines),
                 channel=channel, message=name, signal=sig_name)
             sig_item.setData(None, PLOT_COLOR_ROLE)
             sig_item.setData(None, PLOT_VIS_ROLE)
@@ -7676,6 +6783,26 @@ class MainWindow(QMainWindow):
         entries = self._all_checked_signal_entries()
         ws = getattr(self, "preview_workspace", None)
         has_data = bool(ws is not None and ws.has_data())
+        if has_data:
+            existing_keys = {e["key"] for e in entries}
+            vis_now = ws.visible_keys()
+            meta_map = getattr(ws.canvas, "_signal_meta", {}) or {}
+            # 仅兜底「画布上当前可见、但尚未出现在已勾选列表里」的曲线（避免把用户刚取消勾选并隐藏的信号重新拉回已选栏）
+            for k in ws.canvas.keys():
+                if k in existing_keys or k not in vis_now:
+                    continue
+                meta = meta_map.get(k) or {}
+                parts = str(k).split("/", 2)
+                ch_fallback = int(parts[0][2:]) if (len(parts) >= 1 and parts[0].startswith("ch") and parts[0][2:].isdigit()) else 0
+                entries.append({
+                    "key": k,
+                    "channel": int(meta.get("channel") or ch_fallback),
+                    "message": str(meta.get("message") or (parts[1] if len(parts) >= 2 else "")),
+                    "signal": str(meta.get("signal") or (parts[2] if len(parts) >= 3 else k)),
+                    "unit": str(meta.get("unit") or ""),
+                    "computed": bool(meta.get("computed") or str(k).startswith("calc/")),
+                })
+                existing_keys.add(k)
         vis_keys = ws.visible_keys() if has_data else set()
         color_map = ws.colors_by_key() if has_data else self._pre_load_color_map()
         ls_map = ws.line_styles_by_key() if has_data else {}
@@ -8589,15 +7716,42 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "缺少输入或信号",
                                     "请先添加 .blf 文件，并在右侧勾选要导出的报文/信号。")
             return
-        time_start_s, time_end_s = self._export_time_range()
-        if (time_start_s is not None and time_end_s is not None
-                and time_end_s <= time_start_s):
-            if not self.quiet_dialogs:
-                QMessageBox.warning(
-                    self, "时间范围无效",
-                    f"截取结束时间（{time_end_s:.3f} s）必须大于起始时间（{time_start_s:.3f} s）。"
-                )
-            return
+        time_start_abs_s, time_end_abs_s = self._export_abs_time_range()
+        if time_start_abs_s is not None and time_end_abs_s is not None:
+            if time_end_abs_s <= time_start_abs_s:
+                if not self.quiet_dialogs:
+                    QMessageBox.warning(
+                        self, "时间范围无效",
+                        "截取结束绝对时间必须晚于起始绝对时间。"
+                    )
+                return
+            time_start_s, time_end_s = None, None
+        else:
+            time_start_s, time_end_s = self._export_time_range()
+            if (time_start_s is not None and time_end_s is not None
+                    and time_end_s <= time_start_s):
+                if not self.quiet_dialogs:
+                    QMessageBox.warning(
+                        self, "时间范围无效",
+                        f"截取结束时间（{time_end_s:.3f} s）必须大于起始时间（{time_start_s:.3f} s）。"
+                    )
+                return
+        computed_payloads: list[str] = []
+        if (
+            hasattr(self, "chk_export_computed")
+            and self.chk_export_computed.isChecked()
+            and hasattr(self, "preview_workspace")
+            and hasattr(self.preview_workspace, "computed_specs")
+        ):
+            catalog_keys = self._catalog_signal_keys()
+            for spec in self.preview_workspace.computed_specs():
+                try:
+                    spec_json, _refs, _missing = computed_expr.build_rust_spec_json(
+                        spec, catalog_keys=catalog_keys
+                    )
+                    computed_payloads.append(spec_json)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("导出时跳过无效计算信号 %s：%s", spec.name, exc)
         if out_dir is None:
             default_out = self._pref_dir("last_out_dir", str(Path(self.entries[0].path).parent))
             out_dir = QFileDialog.getExistingDirectory(self, "选择输出目录", default_out)
@@ -8621,9 +7775,13 @@ class MainWindow(QMainWindow):
             # Step 14：填充方式与最大保持时长（0 → None）；不再写兼容字段 `ffill`。
             "fill_policy": self._fill_policy(),
             "ffill_max_gap_ms": self._fill_gap_ms(),
-            # v1.0：可选时间范围截取（相对日志起点秒数，None 表示不限）。
+            # v1.0 / v1.1：可选时间范围截取（相对秒或绝对 Unix 秒，None 表示不限）。
             "time_start_s": time_start_s,
             "time_end_s": time_end_s,
+            "time_start_abs_s": time_start_abs_s,
+            "time_end_abs_s": time_end_abs_s,
+            "decode_enum_text": bool(getattr(self, "chk_decode_enum_text", None) and self.chk_decode_enum_text.isChecked()),
+            "computed_signals": computed_payloads or None,
             # Step 22：日志路径交给 Rust 侧写 phase 2 预检与 panic（窗口化 exe 必看）。
             "log_path": str(log_path()),
         }
@@ -9208,14 +8366,32 @@ class MainWindow(QMainWindow):
             and int(last_cfg.get("cache_budget_mb") or 0) == int(cur_cfg.get("cache_budget_mb") or 0)
         )
         if same_source:
-            active_keys = self._active_tab_keys_for_open or selected_keys
+            active_keys = (
+                list(self._active_tab_keys_for_open)
+                if self._active_tab_keys_for_open
+                else (list(self._selected_order) or self._selection_keys(current) or selected_keys)
+            )
             active_set = set(active_keys)
             ordered_selected = [k for k in self._selected_order if k in active_set]
             for k in active_keys:
                 if k not in ordered_selected:
                     ordered_selected.append(k)
+            refresh_pref_vis = self._plot_preferred_visible
+            if refresh_pref_vis is None:
+                old_canvas_keys = set(ws.canvas.keys())
+                old_vis_keys = set(ws.visible_keys())
+                # 保留已有曲线的显隐状态；仅对本次新增勾选的信号遵循预加载可见性（避免刷新时把隐藏曲线全部强行翻开）
+                computed_vis: list[str] = []
+                for k in ordered_selected:
+                    if k in old_canvas_keys:
+                        if k in old_vis_keys:
+                            computed_vis.append(k)
+                    elif self._pre_load_visible.get(k, True):
+                        computed_vis.append(k)
+                if computed_vis or old_vis_keys:
+                    refresh_pref_vis = computed_vis
             if ws.sync_selected_keys_incremental(
-                effective_sel, ordered_selected, preferred_visible=self._plot_preferred_visible
+                effective_sel, ordered_selected, preferred_visible=refresh_pref_vis
             ):
                 self._last_preview_config = cur_cfg
                 self._plot_preferred_visible = None
@@ -9688,6 +8864,13 @@ class MainWindow(QMainWindow):
             return
         self._last_preview_config = config
         self._preview_view_settings = self.preview_workspace.plot_settings()
+        # 画布与信号树对账：若画布已绘制普通曲线而树勾选为空（如恢复竞态或空选兜底），同步回信号树与 _selected_order
+        canvas_plain_keys = [k for k in self.preview_workspace.canvas.keys() if not str(k).startswith("calc/")]
+        if canvas_plain_keys and self._sig_item_by_key and not (self._checked_keys_cache or set()):
+            matchable = [k for k in canvas_plain_keys if k in self._sig_item_by_key]
+            if matchable:
+                self._selected_order = list(dict.fromkeys([*matchable, *self._selected_order]))
+                self._apply_keys_to_signal_tree(matchable)
         if self._workspace_mode != "preview":
             self.switch_workspace("preview", animate=True)
         if not self._sidebar_pinned and self._preview_sidebar_open:
@@ -9707,6 +8890,7 @@ class MainWindow(QMainWindow):
                                  f"首屏可见 {self.preview_workspace.canvas.visible_count()} 条")
             self._notify(f"预览就绪：{count} 个信号（{hit}）")
         self._sync_selected_panel()
+        self._refresh_slice_timeline_bounds()
 
     def _open_static_preview(self, report: dict) -> None:
         """F1「不建缓存继续（较慢）」：一次性 ``series_for_plot`` 的降级预览。"""
@@ -10031,105 +9215,25 @@ class MainWindow(QMainWindow):
 
 # --------------------------------------------------------------- 应用装配 ----
 #: UI 字体候选：Windows 命中 YaHei UI，macOS 落到 PingFang SC（与 theme.qss 一致）。
-UI_FONT_FAMILIES = ("Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Segoe UI")
 #: 等宽字体候选（进度区右侧百分比/耗时）：Windows 命中 Consolas，macOS 落到 Menlo。
-MONO_FONT_FAMILIES = ("Consolas", "Cascadia Mono", "Menlo", "Monaco", "Courier New")
 #: theme.qss 里的全局字体声明（加载时会被替换成本机可用的族，见 load_theme）。
-THEME_FONT_DECL = ('font-family: "Microsoft YaHei UI", "Microsoft YaHei", '
-                   '"PingFang SC", "Segoe UI", sans-serif;')
 #: theme.qss 里进度区的等宽字体声明（加载时同样替换成本机可用的族）。
-THEME_MONO_DECL = ('font-family: "Consolas", "Cascadia Mono", "Menlo", "Courier New", '
-                   'monospace;')
 
 
-def _resolve_font_family() -> str | None:
-    """返回本机真实存在的第一个 UI 字体族（都没有则 None）。"""
-    available = set(QFontDatabase.families())
-    return next((family for family in UI_FONT_FAMILIES if family in available), None)
 
 
-def _resolve_mono_family() -> str | None:
-    """返回本机真实存在的第一个等宽字体族（都没有则 None）。"""
-    available = set(QFontDatabase.families())
-    return next((family for family in MONO_FONT_FAMILIES if family in available), None)
 
 
-def _runtime_font_decl() -> str | None:
-    """只保留本机真实存在的字体族，避免 Qt 打印 ``missing font family`` 警告。"""
-    available = set(QFontDatabase.families())
-    families = [f'"{family}"' for family in UI_FONT_FAMILIES if family in available]
-    if not families:  # 一个都没有：保持 theme.qss 原样，交给 Qt 自行替换
-        return None
-    return "font-family: " + ", ".join(families) + ";"
 
 
-def _runtime_mono_decl() -> str | None:
-    """进度区等宽字体的本机可用族声明（避免 ``missing font family`` 警告）。"""
-    available = set(QFontDatabase.families())
-    families = [f'"{family}"' for family in MONO_FONT_FAMILIES if family in available]
-    if not families:
-        return None
-    return "font-family: " + ", ".join(families) + ", monospace;"
 
 
-def _ui_font() -> QFont:
-    """挑一个本机真实存在的 UI 字体，避免 ``missing font family`` 警告。"""
-    family = _resolve_font_family()
-    if family:
-        return QFont(family, 9)
-    font = QFont()
-    font.setPointSize(9)
-    return font
 
 
-def _mono_font() -> QFont:
-    """进度区右侧百分比/耗时的等宽字体（本机不存在候选时退回系统固定字体）。"""
-    family = _resolve_mono_family()
-    font = QFont(family, 9) if family else QFontDatabase.systemFont(
-        QFontDatabase.SystemFont.FixedFont)
-    font.setPointSize(9)
-    font.setStyleHint(QFont.StyleHint.Monospace)
-    return font
 
 
-def _resolve_ui_assets_dir(mode: str | None = None) -> Path | None:
-    """定位 ``gui/assets/ui/<mode>/``（供 QSS ``url(assets/ui/...)`` 加载对应主题的 @2x 指示器）。"""
-    active = (mode or theme_tokens.get_mode()).strip().lower()
-    for root in _resource_roots():
-        for candidate in (root / "gui" / "assets" / "ui" / active,
-                          root / "assets" / "ui" / active):
-            if candidate.is_dir():
-                return candidate
-    for fallback in (Path(__file__).resolve().parent / "assets" / "ui",
-                     Path(tempfile.gettempdir()) / "fast_blf_ui_assets"):
-        try:
-            return ui_icons.ensure_ui_indicator_assets(fallback, mode=active)
-        except OSError:
-            continue
-    return None
 
 
-def load_theme(app: QApplication, mode: str | None = None) -> None:
-    """加载指定模式（dark / light）的 QSS 主题；先读文件再提交令牌，文件缺失不影响启动。"""
-    requested = (mode or theme_tokens.get_mode()).strip().lower()
-    if requested not in theme_tokens.VALID_MODES:
-        requested = theme_tokens.DEFAULT_MODE
-    theme_path = resolve_theme_path(requested)
-    try:
-        stylesheet = theme_path.read_text(encoding="utf-8")
-    except OSError as exc:
-        logger.warning("[GUI] 未能加载主题 %s：%s", theme_path, exc)
-        return
-    active = theme_tokens.set_mode(requested).mode
-    stylesheet = stylesheet.replace(THEME_FONT_DECL,
-                                    _runtime_font_decl() or THEME_FONT_DECL)
-    stylesheet = stylesheet.replace(THEME_MONO_DECL,
-                                    _runtime_mono_decl() or THEME_MONO_DECL)
-    ui_assets = _resolve_ui_assets_dir(active)
-    if ui_assets is not None:
-        assets_posix = ui_assets.resolve().as_posix()
-        stylesheet = stylesheet.replace("url(assets/ui/", f"url({assets_posix}/")
-    app.setStyleSheet(stylesheet)
 
 
 def build_main_window() -> MainWindow:
@@ -10139,1366 +9243,50 @@ def build_main_window() -> MainWindow:
     return window
 
 
-def run_selftest_deep() -> int:
-    """``--selftest-deep``：程序化跑通 Step 6a 主流程（BLF + DBC → 四级信号树）。
-
-    * 成功：打印一行 ``DEEP_OK channels=.. dbc_nodes=.. messages=..`` 摘要（便于 grep），返回 0；
-    * 任何断言失败：打印 ``DEEP_FAIL <原因>`` 并返回 2；
-    * 内核缺失：打印 ``DEEP_SKIP no_kernel`` 并返回 0（不算失败）。
-
-    必须在 :class:`QApplication` 已构造后调用（会构造真实的 ``MainWindow``）。
-    """
-    if core is None:
-        print("DEEP_SKIP no_kernel")
-        return 0
-    root = Path(__file__).resolve().parent.parent
-    blf_path = root / "fixtures" / "multi_channel.blf"
-    dbc_path = root / "fixtures" / "demo.dbc"
-    missing = [str(p) for p in (blf_path, dbc_path) if not p.is_file()]
-    if missing:
-        # 打包后 fixtures/ 不随包发布，这时应优雅跳过而不是报失败（与 no_kernel 同一约定）。
-        print(f"DEEP_SKIP no_fixture {' '.join(missing)}")
-        return 0
-    window: MainWindow | None = None
-    try:
-        window = MainWindow()
-        dbc_map = {1: str(dbc_path), 2: str(dbc_path)}
-        window.dbc_by_channel = dict(dbc_map)
-        report = core.scan([str(blf_path)], dict(dbc_map))
-        window.channel_summary = report.get("channels") or {}
-        window._populate_signal_tree()
-
-        channels = window.signal_model.rowCount()
-        # Step 13 B：通道集合并上常驻 channel_slots（Ch1~Ch8），故不再是 2 个通道。
-        if channels != len(CHANNEL_CHOICES):
-            print(f"DEEP_FAIL channels={channels} expected={len(CHANNEL_CHOICES)}")
-            return 2
-        dbc_nodes = sum(
-            1 for row in range(channels)
-            for idx in range(window.signal_model.item(row).rowCount())
-            if window.signal_model.item(row).child(idx).data(NODE_ROLE) == NODE_DBC)
-        if dbc_nodes != 2:
-            print(f"DEEP_FAIL dbc_nodes={dbc_nodes} expected=2")
-            return 2
-        messages = [str(msg.data(MSG_ROLE) or "") for row in range(channels)
-                    for msg in window._iter_messages(window.signal_model.item(row))]
-        if len(messages) < 3:
-            print(f"DEEP_FAIL messages={len(messages)} expected>=3")
-            return 2
-        absent = {"VehSpd", "BattTemp", "Insulation"} - set(messages)
-        if absent:
-            print(f"DEEP_FAIL missing_messages={','.join(sorted(absent))}")
-            return 2
-        collected = window._collect_dbc_by_channel()
-        if collected != dbc_map:
-            print(f"DEEP_FAIL dbc_readback={collected!r} expected={dbc_map!r}")
-            return 2
-
-        # Step 11：DBC 节点要能反映"该 DBC 被规范化过"。
-        def _dbc_node_texts(model) -> list[str]:
-            return [
-                str(model.item(row).child(idx).text())
-                for row in range(model.rowCount())
-                for idx in range(model.item(row).rowCount())
-                if model.item(row).child(idx).data(NODE_ROLE) == NODE_DBC
-            ]
-
-        # 1) 纯 ASCII 夹具 DBC 未被规范化 → 节点文本绝不能出现「已规范化」。
-        clean_texts = _dbc_node_texts(window.signal_model)
-        if any("已规范化" in text for text in clean_texts):
-            print(f"DEEP_FAIL clean_dbc_marked_normalized texts={clean_texts!r}")
-            return 2
-        # 2) 临时 GBK DBC（含中文 CM_ 注释）走一次扫描 → 节点文本必须出现「已规范化」。
-        gbk_dir = Path(tempfile.mkdtemp(prefix="fblf_deep_gbk_"))
-        gbk_dbc = gbk_dir / "gbk.dbc"
-        gbk_dbc.write_bytes(
-            b'VERSION ""\n\n'
-            b"BO_ 291 VehSpd: 8 Vector__XXX\n"
-            b' SG_ Spd : 0|16@1+ (0.01,0) [0|0] "km/h" Vector__XXX\n\n'
-            b'CM_ BO_ 291 "\xB3\xB5\xCB\xD9\xD0\xC5\xBA\xC5";\n'
-        )
-        gbk_report = core.scan([], {1: str(gbk_dbc)})
-        window.dbc_by_channel = {1: str(gbk_dbc)}
-        window.channel_summary = gbk_report.get("channels") or {}
-        window._populate_signal_tree()
-        gbk_texts = _dbc_node_texts(window.signal_model)
-        if not any("已规范化" in text for text in gbk_texts):
-            print(f"DEEP_FAIL gbk_dbc_not_marked texts={gbk_texts!r}")
-            return 2
-    except Exception as exc:  # noqa: BLE001 - 自检要把任何异常变成可 grep 的失败行
-        print(f"DEEP_FAIL {type(exc).__name__}: {exc}")
-        return 2
-    finally:
-        if window is not None:
-            _destroy_window(window)
-    print(f"DEEP_OK channels={channels} dbc_nodes={dbc_nodes} messages={len(messages)}")
-    return 0
 
 
-def _pump_scan(app: QApplication, window: MainWindow, timeout: float = 30.0) -> bool:
-    """无事件循环的自检里驱动 Qt 事件，直到 BLF 扫描与 DBC 解析线程均结束（成功 True / 超时 False）。"""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        app.processEvents()
-        if window.scan_worker is None and window.dbc_worker is None:
-            return True
-        time.sleep(0.005)
-    return False
 
 
-def _pump_convert(app: QApplication, window: MainWindow, timeout: float = 600.0) -> bool:
-    """无事件循环的自检里驱动 Qt 事件，直到转换线程结束（成功 True / 超时 False）。"""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        app.processEvents()
-        if window.convert_worker is None:
-            app.processEvents()
-            return True
-        time.sleep(0.002)
-    return False
 
 
-def run_selftest_parse() -> int:
-    """``--selftest-parse``：解析信号确定进度 + 通道粘性 / 手动添加的无人值守验证。
-
-    * 成功：打印 ``PARSE_OK values=[...] channels=N added_ch9=ok``，返回 0；
-    * 断言失败：打印 ``PARSE_FAIL <原因>``，返回 2；
-    * 内核 / 夹具缺失：打印 ``PARSE_SKIP ...``，返回 0（与 no_kernel 同一约定）。
-    """
-    if core is None:
-        print("PARSE_SKIP no_kernel")
-        return 0
-    root = Path(__file__).resolve().parent.parent
-    src = root / "fixtures" / "multi_channel.blf"
-    dbc = root / "fixtures" / "demo.dbc"
-    missing = [str(p) for p in (src, dbc) if not p.is_file()]
-    if missing:
-        print(f"PARSE_SKIP no_fixture {' '.join(missing)}")
-        return 0
-    app = QApplication.instance()
-    if app is None:
-        print("PARSE_FAIL no_qapplication")
-        return 2
-    window: MainWindow | None = None
-    try:
-        window = MainWindow()
-        window.quiet_dialogs = True  # 无人值守：任何模态弹窗都会挂死自检
-        temp_root = Path(tempfile.mkdtemp(prefix="fblf_parse_selftest_"))
-        blf_paths = []
-        for index in range(3):  # 复制 3 份：让文件级进度有 3 格
-            dst = temp_root / f"copy{index + 1}.blf"
-            shutil.copyfile(src, dst)
-            blf_paths.append(str(dst.resolve()))
-        window.clear_files()
-        window.add_blf_paths(blf_paths)
-        window.dbc_by_channel = {1: str(dbc.resolve()), 2: str(dbc.resolve())}
-        window._refresh_dbc_label()
-        # valueChanged 只在数值"变化"时触发；3 份小 BLF 的扫描可能在 200ms 心跳前
-        # 就从 0 直接跳到 100，故把起始值也纳入序列，保证 ≥2 个不同取值可被观测。
-        recorded: list[int] = [window.progress_bar.value()]
-        window.progress_bar.valueChanged.connect(lambda value: recorded.append(int(value)))
-        window.start_parse_signals()
-        if window.scan_worker is None:
-            print("PARSE_FAIL scan_not_started")
-            return 2
-        if not _pump_scan(app, window, timeout=60.0):
-            print("PARSE_FAIL timeout")
-            return 2
-        for previous, current in zip(recorded, recorded[1:]):
-            if current < previous:
-                print(f"PARSE_FAIL non_monotonic values={recorded}")
-                return 2
-        if not recorded or recorded[-1] != 100:
-            print(f"PARSE_FAIL not_100 values={recorded}")
-            return 2
-        unique = sorted(set(recorded))
-        if len(unique) < 2:
-            print(f"PARSE_FAIL too_few_values values={unique}")
-            return 2
-        channels = window.signal_model.rowCount()
-        if channels < len(CHANNEL_CHOICES):
-            print(f"PARSE_FAIL channels={channels} expected>={len(CHANNEL_CHOICES)}")
-            return 2
-        if window._channel_item(7) is None:
-            print("PARSE_FAIL channel_7_missing")
-            return 2
-        before = window.signal_model.rowCount()
-        if not window._add_channel(9):
-            print("PARSE_FAIL add_ch9_first_false")
-            return 2
-        after = window.signal_model.rowCount()
-        if after <= before:
-            print(f"PARSE_FAIL rowcount_not_grown before={before} after={after}")
-            return 2
-        if window._add_channel(9):
-            print("PARSE_FAIL add_ch9_second_true")
-            return 2
-    except Exception as exc:  # noqa: BLE001 - 自检要把任何异常变成可 grep 的失败行
-        print(f"PARSE_FAIL {type(exc).__name__}: {exc}")
-        return 2
-    finally:
-        if window is not None:
-            _destroy_window(window)
-    print(f"PARSE_OK values={unique} channels={channels} added_ch9=ok")
-    return 0
 
 
-def run_selftest_config() -> int:
-    """``--selftest-config``：配置预设的保存 / 加载 / 缺失路径无人值守 round-trip。
-
-    * 成功：打印 ``CONFIG_OK saved=.. channels=.. signals=.. export=../.. missing=..``，返回 0；
-    * 断言失败：打印 ``CONFIG_FAIL <原因>`` 并返回 2；
-    * 内核缺失：打印 ``CONFIG_SKIP no_kernel`` 并返回 0。
-    """
-    if core is None:
-        print("CONFIG_SKIP no_kernel")
-        return 0
-    root = Path(__file__).resolve().parent.parent
-    temp_root = Path(tempfile.mkdtemp(prefix="fblf_config_selftest_"))
-    # 自给自足：配置自检**不依赖 fixtures/**，这样打包后的 --selftest-config 也能真跑。
-    # 这里现写一个最小可用 DBC；不提供 BLF —— 内核自 Step 5 起支持"空 BLF 扫描"
-    # （只按 DBC 列出报文），因此勾选恢复链路照样被完整验证。
-    dbc_path = temp_root / "self_config.dbc"
-    dbc_path.write_text(
-        'VERSION ""\n\n\nNS_ :\n\nBS_:\n\nBU_: ECU\n\n'
-        "BO_ 256 SelfMsg: 8 ECU\n"
-        ' SG_ SelfVal : 0|8@1+ (1,0) [0|255] "" ECU\n',
-        encoding="utf-8",
-    )
-    dbc = str(dbc_path)
-    os.environ["FBLF_CONFIG_DIR"] = str(temp_root)  # 用临时目录当配置目录
-    app = QApplication.instance()
-    window: MainWindow | None = None
-    print("[config] 0/6 开始（自给自足夹具已写入临时目录）", flush=True)
-    try:
-        assert app is not None, "QApplication 未构造"
-        window = MainWindow()
-        print("[config] 1/6 MainWindow 构建完成", flush=True)
-        selected = {"1": {"SelfMsg": ["SelfVal"]}}
-        # B1/B4：6 个字段全部显式给值，保存后逐字段核对 JSON。
-        export = {
-            "split_by_message": False,
-            "resample_hz": 10.0,
-            "export_format": "parquet",
-            "time_format": "absolute",
-            "fill_policy": "linear",
-            "ffill_max_gap_ms": 50.0,
-            "time_start_s": 1.5,
-            "time_end_s": 8.5,
-        }
-        # 1) 构造配置并保存，逐字段核对 JSON。
-        saved = preset_store.save_preset("BMS项目A", {1: dbc, 2: dbc}, selected, export)
-        assert saved.is_file(), "保存后文件不存在"
-        print("[config] 2/6 预设已保存并落盘", flush=True)
-        raw = json.loads(saved.read_text(encoding="utf-8"))
-        assert raw.get("schema") == preset_store.SCHEMA == 2, \
-            f"schema={raw.get('schema')!r}"
-        assert raw.get("name") == "BMS项目A", f"name={raw.get('name')!r}"
-        assert raw.get("dbc_by_channel") == {"1": dbc, "2": dbc}, "dbc_by_channel 不一致"
-        assert raw.get("selected") == selected, f"selected={raw.get('selected')!r}"
-        assert raw.get("export") == export, f"export={raw.get('export')!r}"
-        assert set(raw.get("export") or {}) == set(preset_store.DEFAULT_EXPORT), \
-            f"export 字段不全：{sorted((raw.get('export') or {}))!r}"
-        # 2) 清空 UI 状态 → 走加载流程 → 断言 DBC / 勾选 / 6 个导出字段都被恢复。
-        window.dbc_by_channel.clear()
-        window._remove_dbc_nodes()
-        window.uncheck_all_items()
-        window.apply_export_policy(dict(preset_store.DEFAULT_EXPORT))
-        assert window.build_selection() == {}, "清空后仍有勾选残留"
-        window.apply_preset(preset_store.read_preset(saved))
-        assert _pump_scan(app, window), "加载配置后的自动解析超时"
-        assert window.dbc_by_channel == {1: dbc, 2: dbc}, f"DBC 映射={window.dbc_by_channel!r}"
-        assert not window.missing_dbc_channels, f"误报缺失={window.missing_dbc_channels}"
-        assert window.current_export_policy() == export, \
-            f"导出策略={window.current_export_policy()!r}"
-        # B3：加载后 6 个控件逐个同步（不是只回读 policy）。
-        assert window.chk_split.isChecked() is False, "拆表复选框未同步"
-        assert RESAMPLE_CHOICES[window.combo_resample.currentIndex()][1] == 10.0, \
-            "重采样控件未同步"
-        assert FORMAT_CHOICES[window.combo_format.currentIndex()][1] == "parquet", \
-            "导出格式控件未同步"
-        assert window._current_time_format() == "absolute", "时间格式控件未同步"
-        assert window._fill_policy() == "linear", "填充方式控件未同步"
-        assert window._fill_gap_ms() == 50.0, "最大保持时长控件未同步"
-        assert window.last_restore.get("restored") == 1, f"恢复信号={window.last_restore!r}"
-        assert window.last_restore.get("missed") == 0, f"未匹配={window.last_restore!r}"
-        assert window.build_selection() == selected, f"恢复后勾选={window.build_selection()!r}"
-        print("[config] 3/6 加载预设 + 自动解析 + 勾选/6 字段恢复完成", flush=True)
-        # 3) UI 侧保存路径同样可往返（复用已恢复的勾选）。
-        ui_saved = window.save_preset("UI往返")
-        ui_raw = json.loads(ui_saved.read_text(encoding="utf-8"))
-        assert ui_raw.get("selected") == selected, f"UI 保存 selected={ui_raw.get('selected')!r}"
-        assert ui_raw.get("dbc_by_channel") == {"1": dbc, "2": dbc}, "UI 保存 DBC 不一致"
-        assert ui_raw.get("export") == export, f"UI 保存 export={ui_raw.get('export')!r}"
-        print("[config] 4/6 UI 侧保存往返完成", flush=True)
-        channels = len(window.dbc_by_channel)
-        signals = int(window.last_restore["restored"])
-        policy = window.current_export_policy()
-        # 3b) B2：非法值回落默认 + warnings；B4：schema 1 旧配置补默认值。
-        legacy = {
-            "schema": 1,
-            "name": "旧版配置",
-            "saved_at": "2026-01-01T00:00:00+08:00",
-            "dbc_by_channel": {"1": dbc},
-            "selected": selected,
-            "export": {"split_by_message": True, "resample_hz": None,
-                       "export_format": "csv"},
-        }
-        legacy_path = temp_root / "legacy_schema1.json"
-        legacy_path.write_text(json.dumps(legacy, ensure_ascii=False, indent=2) + "\n",
-                               encoding="utf-8")
-        legacy_preset = preset_store.read_preset(legacy_path)
-        expected_legacy = dict(preset_store.DEFAULT_EXPORT)
-        expected_legacy.update({"split_by_message": True, "resample_hz": None,
-                                "export_format": "csv"})
-        assert legacy_preset.export == expected_legacy, \
-            f"schema1 补齐结果={legacy_preset.export!r}"
-        assert legacy_preset.export["time_format"] == "relative_s", "schema1 未补 time_format"
-        assert legacy_preset.export["fill_policy"] == "hold", "schema1 未补 fill_policy"
-        assert legacy_preset.export["ffill_max_gap_ms"] is None, \
-            "schema1 未补 ffill_max_gap_ms"
-        assert legacy_preset.warnings == [], f"schema1 误报 warnings={legacy_preset.warnings!r}"
-        window.apply_export_policy(legacy_preset.export)
-        assert window.current_export_policy() == expected_legacy, \
-            f"schema1 控件同步={window.current_export_policy()!r}"
-        bad_path = temp_root / "bad_export.json"
-        bad_export = {"split_by_message": True, "resample_hz": -1,
-                      "export_format": "bogus", "time_format": "bogus",
-                      "fill_policy": "bogus", "ffill_max_gap_ms": 0}
-        bad_path.write_text(json.dumps({"schema": 2, "name": "bad", "export": bad_export},
-                                       ensure_ascii=False, indent=2) + "\n",
-                            encoding="utf-8")
-        bad_preset = preset_store.read_preset(bad_path)
-        assert bad_preset.export["resample_hz"] is None, "非法重采样未回落"
-        assert bad_preset.export["export_format"] == "csv", "非法导出格式未回落"
-        assert bad_preset.export["time_format"] == "relative_s", "非法时间格式未回落"
-        assert bad_preset.export["fill_policy"] == "hold", "非法填充方式未回落"
-        assert bad_preset.export["ffill_max_gap_ms"] is None, "非法保持时长未回落"
-        assert len(bad_preset.warnings) == 5, f"warnings={bad_preset.warnings!r}"
-        # 3c) C1：settings.json 与预设分离，预设扫描不得把它当坏配置。
-        settings_saved = preset_store.save_settings(
-            {"cache_budget_mb": 512, "cache_dir": str(temp_root / "cache")})
-        assert settings_saved.name == preset_store.SETTINGS_FILENAME, "设置文件名错误"
-        settings_raw = json.loads(settings_saved.read_text(encoding="utf-8"))
-        assert settings_raw == {"cache_budget_mb": 512,
-                                "cache_dir": str(temp_root / "cache"),
-                                "language": "auto"}, \
-            f"settings={settings_raw!r}"
-        assert preset_store.read_settings() == settings_raw, "设置读取不一致"
-        presets_now, _skipped_now = preset_store.scan_presets()
-        assert all(item.name != preset_store.SETTINGS_FILENAME for item in presets_now), \
-            "settings.json 被误当预设"
-        print("[config] 4b/6 schema1 兼容 / 非法回落 / settings.json 完成", flush=True)
-        # 4) 缺失 DBC：一个路径指向不存在的文件，加载不得抛异常且通道进"缺失"集合。
-        missing_dbc = str(temp_root / "does_not_exist.dbc")
-        missing_saved = preset_store.save_preset(
-            "缺失项目", {1: dbc, 2: missing_dbc}, {},
-            {"split_by_message": True, "resample_hz": None, "export_format": "csv"})
-        window.apply_preset(preset_store.read_preset(missing_saved))
-        assert _pump_scan(app, window), "缺失 DBC 配置的自动解析超时"
-        assert 2 in window.missing_dbc_channels, f"缺失集合={window.missing_dbc_channels}"
-        assert window.dbc_by_channel.get(1) == dbc, "正常通道的 DBC 被误改"
-        print("[config] 5/6 缺失 DBC 场景完成", flush=True)
-        missing_count = len(window.missing_dbc_channels)
-    except Exception as exc:  # noqa: BLE001 - 自检要把任何异常变成可 grep 的失败行
-        print(f"CONFIG_FAIL {type(exc).__name__}: {exc}")
-        return 2
-    finally:
-        if window is not None:
-            _destroy_window(window)
-    hz = policy["resample_hz"]
-    print("[config] 6/6 全部断言通过", flush=True)
-    print(f"CONFIG_OK saved={saved.name} channels={channels} signals={signals} "
-          f"export={policy['export_format']}/{hz} missing={missing_count}")
-    return 0
 
 
 # --------------------------------------------- --selftest-fill（Step 14） ----
-def _read_fill_csv(report: dict) -> dict[str, list[float | None]]:
-    """把 `convert` 报告里的第一张 CSV 表读成 ``{列名: [值或 None]}``。"""
-    path = str(report["tables"][0]["path"])
-    with open(path, encoding="utf-8", newline="") as handle:
-        reader = csv.reader(handle)
-        header = next(reader)
-        rows = list(reader)
-    data: dict[str, list[float | None]] = {name: [] for name in header}
-    for row in rows:
-        for name, cell in zip(header, row):
-            data[name].append(float(cell) if cell != "" else None)
-    return data
 
 
-def _linear_expected(times: list[float], values: list[float],
-                     grid: list[float]) -> list[float]:
-    """复刻 Rust `resample_linear` 的语义（命中 / 两点插值 / 首末 clamp）。"""
-    out: list[float] = []
-    for point in grid:
-        idx = bisect.bisect_right(times, point)  # 时间 <= point 的样本数
-        if idx == 0:
-            out.append(values[0])
-        elif idx >= len(times):
-            out.append(values[-1])
-        else:
-            t_left, v_left = times[idx - 1], values[idx - 1]
-            t_right, v_right = times[idx], values[idx]
-            span = t_right - t_left
-            if abs(span) <= 1e-15:
-                out.append(v_left)
-            else:
-                out.append(v_left + (v_right - v_left) * (point - t_left) / span)
-    return out
 
 
-def run_selftest_fill() -> int:
-    """``--selftest-fill``：填充策略（hold / linear / max_gap / none）端到端验证。
-
-    * 成功：打印 ``FILL_OK hold_distinct=.. linear_distinct=.. gapped_nulls=.. none_nulls=..``；
-    * 断言失败：打印 ``FILL_FAIL <原因>`` 并返回 2；
-    * 内核缺失 / 夹具缺失：分别打印 ``FILL_SKIP no_kernel`` / ``FILL_SKIP no_fixture ..`` 并返回 0。
-
-    说明：任务书写的 ``timefmt.blf`` 是 10ms 单报文、而 ``demo.dbc`` 里没有 `TimeMsg`，
-    两者无法解出任何信号；这里改用同一套合成夹具里**真正多周期**的
-    ``fixtures/multi_channel.blf`` + ``fixtures/demo.dbc``（Ch1 `VehSpd`/`BattTemp`、
-    Ch2 `Insulation`），并把网格设成 10Hz，才能让 1Hz 的 `Res` 暴露出
-    “超过最大保持时长”的空值（这正是用户场景）。
-    """
-    if core is None:
-        print("FILL_SKIP no_kernel")
-        return 0
-    root = Path(__file__).resolve().parent.parent
-    blf_path = (root / "fixtures" / "multi_channel.blf").resolve()
-    dbc_path = (root / "fixtures" / "demo.dbc").resolve()
-    absent = [str(p) for p in (blf_path, dbc_path) if not p.is_file()]
-    if absent:
-        print(f"FILL_SKIP no_fixture {' '.join(absent)}")
-        return 0
-
-    temp_root = Path(tempfile.mkdtemp(prefix="fblf_fill_selftest_"))
-    dbc_map = {1: str(dbc_path), 2: str(dbc_path)}
-
-    def run(label: str, resample_hz, fill_policy: str,
-            gap_ms: float | None = None,
-            time_format: str = "relative_s") -> dict[str, list[float | None]]:
-        out_dir = temp_root / label
-        config = {
-            "blf_paths": [str(blf_path)],
-            "dbc_by_channel": dbc_map,
-            "selected": {},
-            "split_by_message": False,
-            "resample_hz": resample_hz,
-            "export_format": "csv",
-            "out_dir": str(out_dir),
-            "temp_dir": str(out_dir / ".tmp"),
-            "excel_row_limit": 1_000_000,
-            "memory_budget_mb": 512,
-            "time_format": time_format,
-            "fill_policy": fill_policy,
-        }
-        if gap_ms is not None:
-            config["ffill_max_gap_ms"] = float(gap_ms)
-        report = core.convert(config)
-        if not report or not report.get("ok"):
-            raise AssertionError(f"{label} 转换未成功：{report!r}")
-        return _read_fill_csv(report)
-
-    try:
-        # 原始采样来源：用 `unix_s` 保留 epoch 级完整 f64 精度，便于复刻 Rust 内部
-        # 「先减 global_min 再做线性插值」的时间轴（避免 CSV 相对时间取整带来的 1e-7 噪声）。
-        raw = run("raw_none", None, "none", time_format="unix_s")
-        hold = run("grid_hold", 10.0, "hold")
-        linear = run("grid_linear", 10.0, "linear")
-        gapped = run("grid_hold_gap", 10.0, "hold", gap_ms=50.0)
-
-        signals = [name for name in raw if name != "timestamp"]
-        if not signals:
-            raise AssertionError("原始宽表没有任何信号列")
-        if len(raw["timestamp"]) <= len(hold["timestamp"]):
-            raise AssertionError("原始时序行数应多于 10Hz 网格行数")
-        global_min = float(raw["timestamp"][0])  # 宽表按时间升序，首行即全局最小
-        internal_times = [t - global_min for t in raw["timestamp"]]
-
-        # 1) hold：所有非空取值必须来自该信号的真实采样值集合。
-        for name in signals:
-            original = {value for value in raw[name] if value is not None}
-            if not original:
-                continue
-            for value in hold[name]:
-                if value is not None and value not in original:
-                    raise AssertionError(
-                        f"hold 在 {name} 造出原始采样集合之外的值：{value}")
-
-        # 2) linear：网格点数量与 hold 相同，且取值与线性插值期望一致（1e-9）。
-        if len(linear["timestamp"]) != len(hold["timestamp"]):
-            raise AssertionError("linear 与 hold 的网格点数量不一致")
-        step = 1.0 / 10.0
-        grid = [i * step for i in range(len(linear["timestamp"]))]
-        for name in signals:
-            pairs = [(t, v) for t, v in zip(internal_times, raw[name]) if v is not None]
-            if not pairs:
-                continue
-            times = [t for t, _v in pairs]
-            values = [v for _t, v in pairs]
-            expected = _linear_expected(times, values, grid)
-            for idx, (actual, want) in enumerate(zip(linear[name], expected)):
-                if actual is None:
-                    raise AssertionError(f"linear 的 {name} 第 {idx} 行不应为空")
-                if abs(actual - want) > 1e-9:
-                    raise AssertionError(
-                        f"linear 的 {name} 第 {idx} 行={actual}，期望 {want}")
-
-        # 3) hold + gap=50ms：1Hz 的 Res 必须出现超限空值。
-        gapped_nulls = sum(1 for row in gapped["Res"] if row is None)
-        if gapped_nulls <= 0:
-            raise AssertionError("hold + ffill_max_gap_ms=50 未出现任何超限空值")
-
-        # 4) none（原时序宽表）：仍有空值。
-        none_nulls = sum(1 for row in raw["Res"] if row is None)
-        if none_nulls <= 0:
-            raise AssertionError("原时序宽表 none 模式不应完全无空值")
-
-        hold_distinct = len({v for name in signals for v in hold[name] if v is not None})
-        linear_distinct = len({v for name in signals for v in linear[name] if v is not None})
-    except Exception as exc:  # noqa: BLE001 - 自检要把异常变成可 grep 的失败行
-        print(f"FILL_FAIL {type(exc).__name__}: {exc}")
-        return 2
-    finally:
-        shutil.rmtree(temp_root, ignore_errors=True)
-
-    print(f"FILL_OK hold_distinct={hold_distinct} linear_distinct={linear_distinct} "
-          f"gapped_nulls={gapped_nulls} none_nulls={none_nulls}")
-    return 0
 
 
 # ------------------------------------------- --selftest-progress（Step 7c） ----
-def _setup_scan_tree(window: MainWindow, blf_path: str, dbc_map: dict) -> None:
-    """把一份 BLF + 通道 DBC 灌进真实 UI、扫描并勾选全部信号。"""
-    window.clear_files()
-    window.dbc_by_channel.clear()
-    window._remove_dbc_nodes()
-    window.add_blf_paths([blf_path])
-    window.dbc_by_channel = {int(ch): str(p) for ch, p in dbc_map.items()}
-    window._refresh_dbc_label()
-    report = core.scan([blf_path], dict(window.dbc_by_channel))
-    window.channel_summary = report.get("channels") or {}
-    window._populate_signal_tree()
-    window.check_visible_items()  # 保证"选中全部信号"
 
 
-def _csv_first_cells(report: dict) -> list[tuple[str, str]]:
-    """返回每张输出 CSV/表的 ``(路径, 首列首个数据值)``。"""
-    cells: list[tuple[str, str]] = []
-    for table in report.get("tables") or []:
-        path = str(table.get("path") or "")
-        if not path.lower().endswith(".csv"):
-            continue
-        try:
-            with open(path, encoding="utf-8") as handle:
-                handle.readline()  # 表头
-                row = handle.readline()
-        except OSError:
-            continue
-        cells.append((path, row.split(",", 1)[0].strip()))
-    return cells
 
 
-def _run_gui_convert(app: QApplication, window: MainWindow, out_dir: str,
-                     time_format: str, recorder: list) -> tuple[dict | None, str | None]:
-    """把时间格式写进下拉 → 真跑一次 GUI 转换，返回 ``(report, error)``。"""
-    index = next((i for i, (_label, value) in enumerate(TIME_FORMAT_CHOICES)
-                  if value == time_format), 0)
-    window.combo_time_format.setCurrentIndex(index)
-    window.progress_hook = lambda payload: recorder.append(payload)
-    window.start_convert(out_dir)
-    if not _pump_convert(app, window):
-        raise AssertionError(f"转换超时（time_format={time_format}）")
-    return window.last_report, window.last_error
 
 
-def run_selftest_progress() -> int:
-    """``--selftest-progress``：进度回调 + 时间格式的无人值守端到端验证。
-
-    * 成功：打印 ``PROGRESS_OK phase1=.. phase2=.. frames_max=.. timefmt_relative=ok
-      timefmt_absolute=ok bench=..``，返回 0；
-    * 断言失败：打印 ``PROGRESS_FAIL <原因>`` 并返回 2；
-    * 内核缺失：打印 ``PROGRESS_SKIP no_kernel`` 并返回 0。
-
-    ``absolute`` 需要 BLF 文件头带有效墙钟时间：``fixtures/multi_channel.blf`` 的头
-    没有，因此先断言它触发 ``BAD_TIME_HEADER`` 红字，再用专为该口径准备的
-    ``fixtures/timefmt.blf`` 验证绝对时间输出格式。``bench_large.blf`` 的宽表模式会
-    命中内核里与本次任务无关的 Polars 列名 panic，故 bench 用默认的拆表模式跑。
-    """
-    if core is None:
-        print("PROGRESS_SKIP no_kernel")
-        return 0
-    root = Path(__file__).resolve().parent.parent
-    blf_path = (root / "fixtures" / "multi_channel.blf").resolve()
-    dbc_path = (root / "fixtures" / "demo.dbc").resolve()
-    absent = [str(p) for p in (blf_path, dbc_path) if not p.is_file()]
-    if absent:
-        # 打包后 fixtures/ 不随包发布，这时应优雅跳过而不是报失败（与 no_kernel 同一约定）。
-        print(f"PROGRESS_SKIP no_fixture {' '.join(absent)}")
-        return 0
-    app = QApplication.instance()
-    assert app is not None, "QApplication 未构造"
-    window: MainWindow | None = None
-    frames_max = 0
-
-    def _frames_peak(events: list) -> int:
-        return max((int(e.get("frames_done", 0) or 0) for e in events), default=0)
-
-    try:
-        window = MainWindow()
-        window.quiet_dialogs = True  # 无人值守：任何模态弹窗都会挂死自检
-        dbc_map = {1: str(dbc_path), 2: str(dbc_path)}
-        _setup_scan_tree(window, str(blf_path), dbc_map)
-
-        # 1) relative_s：phase 计数 + frames_done 单调不减 + 首列首行 = 0。
-        relative_dir = tempfile.mkdtemp(prefix="fblf_progress_relative_")
-        events: list = []
-        report, error = _run_gui_convert(app, window, relative_dir, "relative_s", events)
-        if error is not None:
-            raise AssertionError(f"relative_s 转换失败：{error}")
-        if not report or not report.get("ok"):
-            raise AssertionError("relative_s 未返回 ok=True 的报告")
-        phase1 = [e for e in events if int(e.get("phase", 0) or 0) == 1]
-        phase2 = [e for e in events if int(e.get("phase", 0) or 0) == 2]
-        if len(phase1) < 2:
-            raise AssertionError(f"phase1 回调={len(phase1)} < 2")
-        if len(phase2) < 1:
-            raise AssertionError(f"phase2 回调={len(phase2)} < 1")
-        frames_seq = [int(e.get("frames_done", 0) or 0) for e in phase1]
-        for previous, current in zip(frames_seq, frames_seq[1:]):
-            if current < previous:
-                raise AssertionError(f"frames_done 非单调：{frames_seq}")
-        cells = _csv_first_cells(report)
-        if not cells:
-            raise AssertionError("relative_s 没有 CSV 输出")
-        numeric = [float(value) for _path, value in cells]
-        if min(numeric) != 0.0:
-            raise AssertionError(f"relative_s 首列最小值={min(numeric)}（应为 0）")
-        frames_max = max(frames_max, _frames_peak(events))
-        relative_ok = True
-
-        # 2) absolute：multi_channel 头缺墙钟 → BAD_TIME_HEADER 红字（不弹窗）；
-        #    再用带有效头的 timefmt.blf 断言绝对时间输出格式。
-        absolute_dir = tempfile.mkdtemp(prefix="fblf_progress_absolute_")
-        events_abs: list = []
-        _report, error = _run_gui_convert(app, window, absolute_dir, "absolute", events_abs)
-        if error is not None:
-            if "BAD_TIME_HEADER" not in error:
-                raise AssertionError(f"absolute 意外错误：{error}")
-            if window.lbl_progress_status.property("state") != "error":
-                raise AssertionError("BAD_TIME_HEADER 未让进度区进入 error 红字态")
-            if "时间" not in window.lbl_progress_status.text():
-                raise AssertionError("BAD_TIME_HEADER 未提示改用其它时间格式")
-            timefmt_blf = (root / "fixtures" / "timefmt.blf").resolve()
-            timefmt_dbc = (root / "fixtures" / "timefmt.dbc").resolve()
-            if not (timefmt_blf.is_file() and timefmt_dbc.is_file()):
-                raise AssertionError("缺少 fixtures/timefmt.blf 或 timefmt.dbc")
-            _setup_scan_tree(window, str(timefmt_blf), {1: str(timefmt_dbc)})
-            absolute_dir = tempfile.mkdtemp(prefix="fblf_progress_absolute_tf_")
-            report, error = _run_gui_convert(app, window, absolute_dir, "absolute", events_abs)
-        if error is not None:
-            raise AssertionError(f"absolute 转换失败：{error}")
-        if not report or not report.get("ok"):
-            raise AssertionError("absolute 未返回 ok=True 的报告")
-        cells = _csv_first_cells(report)
-        if not cells:
-            raise AssertionError("absolute 没有 CSV 输出")
-        for path, value in cells:
-            if not ABSOLUTE_TIME_RE.match(value):
-                raise AssertionError(f"absolute 首列首行不符：{value}（{os.path.basename(path)}）")
-        frames_max = max(frames_max, _frames_peak(events_abs))
-        absolute_ok = True
-
-        # 3) bench_large：单文件 relative_s，解码期间应持续报进度（phase1 ≥ 5）。
-        bench_path = (root / "fixtures" / "bench_large.blf").resolve()
-        bench_dbc = (root / "fixtures" / "bench.dbc").resolve()
-        if bench_path.is_file() and bench_dbc.is_file():
-            _setup_scan_tree(window, str(bench_path), {1: str(bench_dbc), 2: str(bench_dbc),
-                                                       3: str(bench_dbc)})
-            bench_dir = tempfile.mkdtemp(prefix="fblf_progress_bench_")
-            bench_events: list = []
-            bench_count = 0
-            report, error = _run_gui_convert(app, window, bench_dir, "relative_s", bench_events)
-            if error is not None:
-                raise AssertionError(f"bench 转换失败：{error}")
-            if not report or not report.get("ok"):
-                raise AssertionError("bench 未返回 ok=True 的报告")
-            bench_count = sum(1 for e in bench_events if int(e.get("phase", 0) or 0) == 1)
-            bench_frames_max = _frames_peak(bench_events)
-            if bench_count < 5:
-                raise AssertionError(f"bench phase1 回调={bench_count} < 5")
-            frames_max = max(frames_max, bench_frames_max)
-            print(f"BENCH_PROGRESS phase1={bench_count} frames_max={bench_frames_max}")
-        else:
-            bench_count = 0
-            print("SKIP bench")
-    except Exception as exc:  # noqa: BLE001 - 自检要把任何异常变成可 grep 的失败行
-        print(f"PROGRESS_FAIL {type(exc).__name__}: {exc}")
-        return 2
-    finally:
-        if window is not None:
-            _destroy_window(window)
-    bench_text = str(bench_count) if bench_count else "SKIP"
-    print(f"PROGRESS_OK phase1={len(phase1)} phase2={len(phase2)} frames_max={frames_max} "
-          f"timefmt_relative={'ok' if relative_ok else 'fail'} "
-          f"timefmt_absolute={'ok' if absolute_ok else 'fail'} bench={bench_text}")
-    return 0
 
 
-def run_selftest_progress_monotonic() -> int:
-    """``--selftest-progress-monotonic``：真实转换的进度条单调性验收（Step 19 A2）。
-
-    对 ``multi_channel.blf`` + ``demo.dbc`` 真跑 CSV / Parquet 两次转换，在
-    ``progress_hook`` 里记录每次回调后的 ``progress_bar.value()``，断言：
-
-    * 整条进度序列单调不减（phase 1 → phase 2 切换处也不回退）；
-    * 终值 100 且 100 只在序列末尾出现一次；
-    * phase 2 的起点不低于 phase 1 的峰值（加权映射：70% 交界）。
-
-    成功打印 ``MONO_OK phase1_max=.. phase2_start=.. final=100 seq_len=..``，返回 0。
-    """
-    if core is None:
-        print("MONO_SKIP no_kernel")
-        return 0
-    root = Path(__file__).resolve().parent.parent
-    blf_path = (root / "fixtures" / "multi_channel.blf").resolve()
-    dbc_path = (root / "fixtures" / "demo.dbc").resolve()
-    absent = [str(p) for p in (blf_path, dbc_path) if not p.is_file()]
-    if absent:
-        print(f"MONO_SKIP no_fixture {' '.join(absent)}")
-        return 0
-    app = QApplication.instance()
-    if app is None:
-        print("MONO_FAIL no_qapplication")
-        return 2
-    window: MainWindow | None = None
-    temp_dirs: list[Path] = []
-    phase1_max = 0
-    phase2_start = 100
-    seq_len = 0
-
-    def _run(export_format: str) -> tuple[list[tuple[int, int]], dict | None, str | None]:
-        out_dir = Path(tempfile.mkdtemp(prefix=f"fblf_mono_{export_format}_"))
-        temp_dirs.append(out_dir)
-        index = next((i for i, (_label, value) in enumerate(FORMAT_CHOICES)
-                      if value == export_format), 0)
-        window.combo_format.setCurrentIndex(index)
-        sequence: list[tuple[int, int]] = []  # (进度条值, payload.phase)
-
-        def hook(payload: dict) -> None:
-            sequence.append((int(window.progress_bar.value()),
-                             int(payload.get("phase", 1) or 1)))
-
-        window.progress_hook = hook
-        try:
-            window.start_convert(str(out_dir))
-            if not _pump_convert(app, window):
-                raise AssertionError(f"{export_format} 转换超时")
-        finally:
-            window.progress_hook = None
-        # 成功终态由 _finish_progress_ok 写入 100；补记最后一格（不属于 progress_cb）。
-        sequence.append((int(window.progress_bar.value()), 2))
-        return sequence, window.last_report, window.last_error
-
-    try:
-        window = MainWindow()
-        window.quiet_dialogs = True
-        _setup_scan_tree(window, str(blf_path), {1: str(dbc_path), 2: str(dbc_path)})
-        for export_format in ("csv", "parquet"):
-            sequence, report, error = _run(export_format)
-            if error is not None:
-                raise AssertionError(f"{export_format} 转换失败：{error}")
-            if not report or not report.get("ok"):
-                raise AssertionError(f"{export_format} 未返回 ok=True 的报告")
-            values = [value for value, _phase in sequence]
-            for previous, current in zip(values, values[1:]):
-                if current < previous:
-                    raise AssertionError(
-                        f"{export_format} 进度回退：{values}")
-            if not values or values[-1] != 100:
-                raise AssertionError(f"{export_format} 终值不是 100：{values}")
-            if values.count(100) != 1 or values.index(100) != len(values) - 1:
-                raise AssertionError(f"{export_format} 100 出现在结束前：{values}")
-            run_phase1 = [value for value, phase in sequence if phase == 1]
-            run_phase2 = [value for value, phase in sequence if phase == 2]
-            if not run_phase1:
-                raise AssertionError(f"{export_format} 没收到 phase 1 回调")
-            if not run_phase2:
-                raise AssertionError(f"{export_format} 没收到 phase 2 回调")
-            run_phase1_max = max(run_phase1)
-            run_phase2_start = run_phase2[0]
-            if run_phase2_start < run_phase1_max:
-                raise AssertionError(
-                    f"{export_format} phase 切换回退：phase1_max={run_phase1_max} "
-                    f"phase2_start={run_phase2_start} seq={values}")
-            phase1_max = max(phase1_max, run_phase1_max)
-            phase2_start = min(phase2_start, run_phase2_start)
-            seq_len += len(values)
-            print(f"MONO_RUN export={export_format} phase1_max={run_phase1_max} "
-                  f"phase2_start={run_phase2_start} final={values[-1]} "
-                  f"seq_len={len(values)}", flush=True)
-    except Exception as exc:  # noqa: BLE001 - 自检要把任何异常变成可 grep 的失败行
-        print(f"MONO_FAIL {type(exc).__name__}: {exc}")
-        return 2
-    finally:
-        if window is not None:
-            _destroy_window(window)
-        for path in temp_dirs:
-            shutil.rmtree(path, ignore_errors=True)
-    print(f"MONO_OK phase1_max={phase1_max} phase2_start={phase2_start} "
-          f"final=100 seq_len={seq_len}")
-    return 0
 
 
-def _write_bulk_dbc(path: Path, message_specs: list[tuple[int, str]],
-                    per_message: int) -> int:
-    """生成一个含 ``len(message_specs) * per_message`` 个 1-bit 信号的临时 DBC。
-
-    ``multi_channel.blf`` 只有 3 个报文 ID；把 96 个信号平铺到 3 个报文上即可
-    验证三态复选框的 96/96 口径，不需要新夹具。
-    """
-    lines = ['VERSION ""', "", "NS_ :", "", "BS_:", "", "BU_: ECU", ""]
-    count = 0
-    for message_id, message_name in message_specs:
-        lines.append(f"BO_ {message_id} {message_name}: 8 ECU")
-        prefix = "".join(ch for ch in message_name if ch.isalnum()) or "S"
-        for index in range(per_message):
-            start_bit = (index * 2) % 64
-            lines.append(f' SG_ {prefix}_{index} : {start_bit}|1@1+ (1,0) [0|1] "" ECU')
-            count += 1
-        lines.append("")
-    path.write_text("\n".join(lines), encoding="utf-8")
-    return count
 
 
-def _percentile(values: list[float], fraction: float) -> float:
-    if not values:
-        return 0.0
-    ordered = sorted(values)
-    index = int(round((len(ordered) - 1) * fraction))
-    return float(ordered[max(0, min(len(ordered) - 1, index))])
 
 
-def _render_canvas_ms(canvas, width: int | None = None, height: int | None = None,
-                      *, region: bool = False) -> float:
-    """离屏渲染画布一帧，返回毫秒（自检用；不修改任何控件状态）。
-
-    ``region=True`` 时只渲染左上角 ``width×height`` 区域，等价于滚动视口里
-    实际会重绘的那一块（车道多行时用它证明绘制量与总行数无关）。
-    """
-    from PySide6.QtCore import QPoint, QRect
-    from PySide6.QtGui import QColor, QImage, QPainter
-
-    w = int(width or max(1, canvas.width()))
-    h = int(height or max(1, canvas.height()))
-    image = QImage(w, h, QImage.Format.Format_ARGB32)
-    image.fill(QColor(theme_tokens.current().plot_bg))
-    started = time.perf_counter()
-    painter = QPainter(image)
-    if region:
-        canvas.render(painter, QPoint(0, 0), QRect(0, 0, w, h))
-    else:
-        canvas.render(painter, QPoint(0, 0))
-    painter.end()
-    return (time.perf_counter() - started) * 1000.0
 
 
-def _destroy_widget(widget) -> None:
-    """显式销毁独立 QWidget（预览窗 / 错误横幅窗），避免关闭顺序导致段错误。"""
-    if widget is None:
-        return
-    try:
-        widget.close()
-        widget.deleteLater()
-        app = QApplication.instance()
-        if app is not None:
-            for _ in range(2):
-                app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-                app.processEvents()
-    except RuntimeError:
-        pass
 
 
-def run_selftest_plot() -> int:
-    """``--selftest-plot``：Step 18 预览重写的无人值守验收。
-
-    断言（全部真跑，失败打印 ``PLOT_FAIL`` 并返回 2）：
-
-    * ``multi_channel.blf`` + ``demo.dbc`` 开的 PlotSession 能构造预览窗口（offscreen）；
-    * 三种显示模式各切一次 + 时间口径 4 种各切一次，``view()`` 调用次数不增加；
-    * 三态复选框：96/96 → Checked；0/96 → Unchecked；1/96 → PartiallyChecked；
-    * 每信号可见点数 ≤ 2 × 画布宽度；
-    * 离屏渲染一帧 ≤ 30 ms（打印实测）；
-    * ``CACHE_BUDGET_EXCEEDED`` 错误窗有内联横幅 + 三个动作按钮（无模态弹窗）。
-    """
-    if core is None:
-        print("PLOT_SKIP no_kernel")
-        return 0
-    root = Path(__file__).resolve().parent.parent
-    blf_path = (root / "fixtures" / "multi_channel.blf").resolve()
-    dbc_path = (root / "fixtures" / "demo.dbc").resolve()
-    absent = [str(p) for p in (blf_path, dbc_path) if not p.is_file()]
-    if absent:
-        print(f"PLOT_SKIP no_fixture {' '.join(absent)}")
-        return 0
-    app = QApplication.instance()
-    if app is None:
-        print("PLOT_FAIL no_qapplication")
-        return 2
-
-    temp_root = Path(tempfile.mkdtemp(prefix="fblf_plot_selftest_"))
-    os.environ["FBLF_CONFIG_DIR"] = str(temp_root / "configs")
-    session = bulk_session = None
-    preview = bulk_preview = error_window = None
-    try:
-        config = {
-            "blf_paths": [str(blf_path)],
-            "dbc_by_channel": {1: str(dbc_path), 2: str(dbc_path)},
-            "selected": {"1": {"VehSpd": ["Spd", "SpdValid"],
-                               "BattTemp": ["Temp1", "Temp2"]},
-                         "2": {"Insulation": ["Res"]}},
-            "time_format": "relative_s",
-            "temp_dir": str(temp_root),
-            "cache_dir": str(temp_root / "cache"),
-            "cache_budget_mb": 200,
-        }
-        # 0) A4：打开会话必须在 Worker 线程里带确定进度（progress_cb）。
-        progress_config = dict(config)
-        progress_config["cache_dir"] = str(temp_root / "progress_cache")
-        progress_config["selected"] = {"1": {"VehSpd": ["Spd"]}}
-        progress_events: list[dict] = []
-        progress_result: dict = {}
-        progress_worker = Worker("session", config=progress_config,
-                                 initial_keys=["ch1/VehSpd/Spd"])
-        progress_worker.progress.connect(lambda p: progress_events.append(dict(p)))
-        progress_worker.finished_ok.connect(lambda r: progress_result.update(r))
-        progress_worker.failed.connect(lambda m: progress_result.update({"failed": m}))
-        progress_worker.start()
-        deadline = time.time() + 20
-        while time.time() < deadline and not progress_result:
-            app.processEvents()
-            time.sleep(0.01)
-        if not progress_worker.wait(5000):
-            raise AssertionError("会话进度 Worker 未在 5s 内结束")
-        progress_worker.deleteLater()
-        if progress_result.get("failed"):
-            raise AssertionError(f"会话进度自检失败：{progress_result['failed']}")
-        if progress_result.get("session") is not None:
-            progress_result["session"].close()
-        if not progress_events:
-            raise AssertionError("open_plot_session 没有发出 progress_cb")
-        if not all(int(item.get("done") or 0) <= int(item.get("total") or 0)
-                   for item in progress_events):
-            raise AssertionError(f"进度非确定：{progress_events!r}")
-        if int(progress_events[-1].get("done") or 0) != int(
-                progress_events[-1].get("total") or 0):
-            raise AssertionError(f"进度未停在 100%：{progress_events[-1]!r}")
-        progress_frames = max(int(item.get("frames_done") or 0)
-                              for item in progress_events)
-
-        session = core.open_plot_session(config)
-        info = session.info()
-        # 只看本次 selected 里已缓存的 5 条真实信号（ch1 四条 + ch2 Insulation）。
-        keys = [str(item.get("key")) for item in (info.get("signals") or [])
-                if item.get("cached")]
-        if len(keys) < 3:
-            raise AssertionError(f"夹具信号不足：{keys}")
-        keys = keys[:5]
-        session.add_signals(keys)
-        stats = session.stats(keys)
-
-        preview = PreviewWindow(
-            session, info=info, stats=stats, config=config, initial_keys=keys,
-            time_format="relative_s", time_format_choices=TIME_FORMAT_CHOICES,
-            cache_budget_mb=200)
-        preview.resize(1200, 700)
-        preview.show()
-        app.processEvents()
-        # 让「窗口变化 → 实际宽度精化」那一拍落地，再开始统计 view() 次数。
-        time.sleep(0.08)
-        app.processEvents()
-        if preview.canvas.visible_count() > 3:
-            raise AssertionError(f"首屏可见 {preview.canvas.visible_count()} 条 > 3")
-
-        # 1) 三种模式 + 4 种时间口径：不得取数。
-        calls_before = preview.canvas.view_call_count
-        for mode in ("multi_axis", "single_axis", "lanes"):
-            preview.apply_mode(mode)
-            app.processEvents()
-        for fmt in ("relative_ms", "absolute", "unix_s", "relative_s"):
-            preview.apply_time_format(fmt)
-            app.processEvents()
-        calls_after = preview.canvas.view_call_count
-        if calls_after != calls_before:
-            raise AssertionError(
-                f"切模式/口径触发了 view()：{calls_before} → {calls_after}")
-
-        # 1b) 十字线移动只重绘，不得取数（A2）。
-        from PySide6.QtCore import QPointF
-
-        preview.canvas._hover_t = preview.canvas._view[0] + 0.01  # noqa: SLF001
-        preview.canvas._hover_pos = QPointF(200, 200)  # noqa: SLF001
-        preview.canvas.update()
-        app.processEvents()
-        if preview.canvas.view_call_count != calls_after:
-            raise AssertionError("十字线移动触发了 view()")
-
-        # 2) 三态：全选 / 全不选 / 只勾 1 条（96/96 用临时 96 信号 DBC 验证）。
-        preview.select_all()
-        app.processEvents()
-        if preview.canvas.visible_count() != len(keys):
-            raise AssertionError("全选后可见数不匹配")
-        preview.select_none()
-        app.processEvents()
-        if preview.panel.check_state() != Qt.CheckState.Unchecked:
-            raise AssertionError("全不选后复选框不是 Unchecked")
-
-        # 3) 可见点数 ≤ 2 × width_px 每信号。
-        preview.select_all()
-        app.processEvents()
-        width = max(1, preview.canvas.width())
-        for key, points in preview.visible_points().items():
-            if points > 2 * width:
-                raise AssertionError(f"{key} 可见点数 {points} > 2×{width}")
-        max_points = max(preview.visible_points().values() or [0])
-
-        # 4) 离屏渲染一帧 ≤ 30 ms。
-        render_ms = _render_canvas_ms(preview.canvas)
-        if render_ms > 30.0:
-            raise AssertionError(f"离屏渲染 {render_ms:.2f} ms > 30 ms")
-
-        # 5) 96/96：临时 DBC 把 96 个信号平铺到夹具的 3 个报文 ID 上。
-        bulk_dbc = temp_root / "bulk96.dbc"
-        bulk_count = _write_bulk_dbc(
-            bulk_dbc, [(291, "BulkA"), (418, "BulkB"), (512, "BulkC")], 32)
-        bulk_config = {
-            "blf_paths": [str(blf_path)],
-            "dbc_by_channel": {1: str(bulk_dbc), 2: str(bulk_dbc)},
-            "selected": {
-                "1": {"BulkA": [f"BulkA_{i}" for i in range(32)],
-                      "BulkB": [f"BulkB_{i}" for i in range(32)]},
-                "2": {"BulkC": [f"BulkC_{i}" for i in range(32)]},
-            },
-            "time_format": "relative_s",
-            "temp_dir": str(temp_root / "bulk_temp"),
-            "cache_dir": str(temp_root / "bulk_cache"),
-            "cache_budget_mb": 200,
-        }
-        bulk_session = core.open_plot_session(bulk_config)
-        bulk_info = bulk_session.info()
-        wanted_bulk: set[str] = set()
-        for channel, messages in bulk_config["selected"].items():
-            for message, signals in messages.items():
-                for signal in signals:
-                    wanted_bulk.add(f"ch{channel}/{message}/{signal}")
-        bulk_keys = [str(item.get("key")) for item in (bulk_info.get("signals") or [])
-                     if str(item.get("key")) in wanted_bulk]
-        if len(bulk_keys) != bulk_count:
-            raise AssertionError(f"临时 DBC 选中信号数 {len(bulk_keys)} != {bulk_count}")
-        bulk_session.add_signals(bulk_keys)
-        bulk_stats = bulk_session.stats(bulk_keys)
-        bulk_preview = PreviewWindow(
-            bulk_session, info=bulk_info, stats=bulk_stats, config=bulk_config,
-            initial_keys=bulk_keys, time_format="relative_s",
-            time_format_choices=TIME_FORMAT_CHOICES, cache_budget_mb=200)
-        bulk_preview.resize(1000, 600)
-        bulk_preview.show()
-        app.processEvents()
-        bulk_preview.select_all()
-        app.processEvents()
-        if bulk_preview.panel.checked_count() != 96:
-            raise AssertionError(f"全选 {bulk_preview.panel.checked_count()}/96")
-        if bulk_preview.panel.check_state() != Qt.CheckState.Checked:
-            raise AssertionError("全选后复选框不是 Checked")
-        if "96/96" not in bulk_preview.panel.chk_all.text():
-            raise AssertionError(f"全选文案={bulk_preview.panel.chk_all.text()!r}")
-        tri_text = bulk_preview.panel.chk_all.text()
-        bulk_preview.select_none()
-        app.processEvents()
-        if bulk_preview.panel.check_state() != Qt.CheckState.Unchecked:
-            raise AssertionError("96 全不选后复选框不是 Unchecked")
-        bulk_preview.set_signal_visible(bulk_keys[0], True)
-        app.processEvents()
-        if bulk_preview.panel.check_state() != Qt.CheckState.PartiallyChecked:
-            raise AssertionError("只勾 1 条后复选框不是 PartiallyChecked")
-        # 96 条全选后只重绘视口（~13 行）也应该 ≤30ms，绘制量与总行数无关。
-        bulk_preview.select_all()
-        app.processEvents()
-        viewport = bulk_preview.scroll.viewport().size()
-        render96_ms = _render_canvas_ms(
-            bulk_preview.canvas, viewport.width(), viewport.height(), region=True)
-        if render96_ms > 30.0:
-            raise AssertionError(f"96 车道视口渲染 {render96_ms:.2f} ms > 30 ms")
-
-        # 6) F1：缓存超额内联横幅 + 三个动作按钮（绝不是 QMessageBox）。
-        error_window = PreviewWindow(
-            error_message="CACHE_BUDGET_EXCEEDED: 需要 900 MiB，上限 200 MiB；"
-                          "可选：①提高上限 ②减少所选报文 ③不建缓存继续",
-            error_code="CACHE_BUDGET_EXCEEDED", cache_budget_mb=200,
-            time_format="relative_s", time_format_choices=TIME_FORMAT_CHOICES)
-        error_window.resize(960, 320)
-        error_window.show()
-        app.processEvents()
-        if not error_window.banner.isVisible():
-            raise AssertionError("缓存超额时内联横幅未显示")
-        texts = (error_window.btn_raise.text(), error_window.btn_reduce.text(),
-                 error_window.btn_nocache.text())
-        if texts != ("提高上限并重试", "只预览更少报文", "不建缓存继续（较慢）"):
-            raise AssertionError(f"F1 动作按钮文案={texts!r}")
-
-        # 7) 口径切换的 p95（E2 ≤16ms；会话模式不取数）。
-        fmt_samples: list[float] = []
-        for index in range(20):
-            fmt = "relative_ms" if index % 2 == 0 else "relative_s"
-            started = time.perf_counter()
-            preview.apply_time_format(fmt)
-            fmt_samples.append((time.perf_counter() - started) * 1000.0)
-        fmt_p95 = _percentile(fmt_samples, 0.95)
-        if fmt_p95 > 16.0:
-            raise AssertionError(f"set_time_format p95={fmt_p95:.2f} ms > 16 ms")
-    except Exception as exc:  # noqa: BLE001 - 自检要把任何异常变成可 grep 的失败行
-        print(f"PLOT_FAIL {type(exc).__name__}: {exc}")
-        return 2
-    finally:
-        _destroy_widget(error_window)
-        _destroy_widget(bulk_preview)
-        _destroy_widget(preview)
-        if bulk_session is not None:
-            try:
-                bulk_session.close()
-            except Exception:  # noqa: BLE001
-                pass
-        if session is not None:
-            try:
-                session.close()
-            except Exception:  # noqa: BLE001
-                pass
-    print(f"PLOT_OK series={len(keys)} modes=3 time_formats=4 "
-          f"view_calls_mode_fmt=0 tri=96/96 ({tri_text}) "
-          f"progress_events={len(progress_events)} progress_frames={progress_frames} "
-          f"max_points_per_signal={max_points} width={width} "
-          f"render_ms={render_ms:.2f} render96_viewport_ms={render96_ms:.2f} "
-          f"fmt_switch_p95_ms={fmt_p95:.3f} f1_buttons=3")
-    return 0
 
 
-def run_selftest_plot_perf() -> int:
-    """``--selftest-plot-perf``：8 个 7MB 切片上的缩放/平移单帧与切口径实测。
-
-    * 单帧耗时 = 粗粒度 ``view(..., 400)`` + 一次离屏 paint（拖拽期间的真实路径）；
-    * 打印 p50/p95；``set_time_format`` 20 次的 p95；成功打印 ``PLOT_PERF`` 返回 0。
-    """
-    if core is None:
-        print("PLOT_PERF_SKIP no_kernel")
-        return 0
-    root = Path(__file__).resolve().parent.parent
-    source = (root / "fixtures" / "bench_large.blf").resolve()
-    dbc = (root / "fixtures" / "bench.dbc").resolve()
-    if not source.is_file() or not dbc.is_file():
-        print("PLOT_PERF_SKIP no_fixture")
-        return 0
-    app = QApplication.instance()
-    if app is None:
-        print("PLOT_PERF_FAIL no_qapplication")
-        return 2
-    temp_root = Path(tempfile.mkdtemp(prefix="fblf_plot_perf_"))
-    os.environ["FBLF_CONFIG_DIR"] = str(temp_root / "configs")
-    session = preview = None
-    try:
-        slices: list[str] = []
-        for index in range(8):
-            target = temp_root / f"slice_{index}.blf"
-            shutil.copyfile(source, target)
-            slices.append(str(target))
-        config = {
-            "blf_paths": slices,
-            "dbc_by_channel": {1: str(dbc), 2: str(dbc), 3: str(dbc)},
-            "selected": {},
-            "time_format": "relative_s",
-            "temp_dir": str(temp_root / "temp"),
-            "cache_dir": str(temp_root / "cache"),
-            "cache_budget_mb": 1024,
-        }
-        opened = time.perf_counter()
-        session = core.open_plot_session(config)
-        open_ms = (time.perf_counter() - opened) * 1000.0
-        info = session.info()
-        keys = [str(item.get("key")) for item in (info.get("signals") or [])
-                if item.get("cached")][:3]
-        if not keys:
-            raise AssertionError("性能夹具没有已缓存信号")
-        session.add_signals(keys)
-        stats = session.stats(keys)
-        preview = PreviewWindow(
-            session, info=info, stats=stats, config=config, initial_keys=keys,
-            time_format="relative_s", time_format_choices=TIME_FORMAT_CHOICES,
-            cache_budget_mb=1024)
-        preview.resize(1200, 700)
-        preview.show()
-        app.processEvents()
-        canvas = preview.canvas
-
-        frame_samples: list[float] = []
-        for index in range(50):
-            factor = 0.8 if index % 2 == 0 else 1.25
-            started = time.perf_counter()
-            canvas.zoom_at(factor, canvas.width() * 0.6, fetch=True, coarse=True)
-            _render_canvas_ms(canvas)
-            frame_samples.append((time.perf_counter() - started) * 1000.0)
-        for index in range(50):
-            delta = 12.0 if index % 2 == 0 else -12.0
-            started = time.perf_counter()
-            canvas.pan_pixels(delta, fetch=True, coarse=True)
-            _render_canvas_ms(canvas)
-            frame_samples.append((time.perf_counter() - started) * 1000.0)
-
-        fmt_samples: list[float] = []
-        for index in range(20):
-            fmt = "relative_ms" if index % 2 == 0 else "relative_s"
-            started = time.perf_counter()
-            preview.apply_time_format(fmt)
-            fmt_samples.append((time.perf_counter() - started) * 1000.0)
-        p50 = _percentile(frame_samples, 0.50)
-        p95 = _percentile(frame_samples, 0.95)
-        fmt_p95 = _percentile(fmt_samples, 0.95)
-        if fmt_p95 > 16.0:
-            raise AssertionError(f"set_time_format p95={fmt_p95:.2f} ms > 16 ms")
-
-        # 关掉首次会话再开一次：同 key 的缓存命中应远低于 300 ms（A4）。
-        _destroy_widget(preview)
-        preview = None
-        if session is not None:
-            session.close()
-            session = None
-        cache_started = time.perf_counter()
-        session = core.open_plot_session(config)
-        cache_open_ms = (time.perf_counter() - cache_started) * 1000.0
-        second_info = session.info()
-        cache_hit_second = bool(second_info.get("cache_hit"))
-        if not cache_hit_second:
-            raise AssertionError("第二次 open_plot_session 未命中磁盘缓存")
-        if cache_open_ms > 300.0:
-            raise AssertionError(f"缓存命中打开 {cache_open_ms:.1f} ms > 300 ms")
-    except Exception as exc:  # noqa: BLE001
-        print(f"PLOT_PERF_FAIL {type(exc).__name__}: {exc}")
-        return 2
-    finally:
-        _destroy_widget(preview)
-        if session is not None:
-            try:
-                session.close()
-            except Exception:  # noqa: BLE001
-                pass
-        shutil.rmtree(temp_root, ignore_errors=True)
-    print(f"PLOT_PERF slices=8 frame_n={len(frame_samples)} p50_ms={p50:.3f} "
-          f"p95_ms={p95:.3f} fmt_n={len(fmt_samples)} fmt_p95_ms={fmt_p95:.3f} "
-          f"signals={len(info.get('signals') or [])} cached_keys={len(keys)} "
-          f"open_ms={open_ms:.1f} cache_hit={bool(info.get('cache_hit'))} "
-          f"cache_open_ms={cache_open_ms:.1f} cache_hit_second={cache_hit_second}")
-    return 0
 
 
-def _destroy_window(window: QMainWindow) -> None:
-    """显式销毁主窗口。
-
-    PySide6 在解释器退出时可能以错误顺序释放 QObject（Windows 打包态表现为
-    ``0xC0000409`` / ``-1073740791``，macOS 下表现为 ``shared QObject`` 警告）。
-    在未进入 ``app.exec()``（loop level 0）的自检里，单纯 ``processEvents()``
-    不会派发 ``QEvent.Type.DeferredDelete``，因此必须显式调用
-    ``sendPostedEvents(None, DeferredDelete)`` 确保窗口与已结束的 worker 完整析构。
-    """
-    try:
-        window.close()
-        window.deleteLater()
-        app = QApplication.instance()
-        if app is not None:
-            for _ in range(2):
-                app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-                app.processEvents()
-    except RuntimeError:  # 底层 C++ 对象已被销毁
-        pass
 
 
-def run_dump_check_states(png_path: str | None = None) -> int:
-    """``--dump-check-states [png]``：离屏渲染三态复选框 + 行选中高亮的证据图。
-
-    生成一个独立 ``QTreeWidget``（6 行）：前 3 行分别演示未选 / 部分选 / 全选，
-    后 3 行在同样三种状态下**同时被选中**，用来证明新行高亮 ``#33475B`` 下勾选框
-    依然清晰可辨。宽度固定 420，高度按行数自适应；成功打印 ``DUMP_OK <路径>``
-    并返回 0，失败打印 ``DUMP_FAIL <原因>`` 并返回 2。
-    """
-    out = Path(png_path).expanduser() if png_path else DUMP_CHECK_STATES_DEFAULT
-    out = out.resolve()
-    app = QApplication.instance()
-    tree = QTreeWidget()
-    tree.setColumnCount(1)
-    tree.setHeaderHidden(True)
-    tree.setRootIsDecorated(False)
-    tree.setAlternatingRowColors(False)
-    tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-    tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-    tree.setItemDelegate(CheckStateDelegate(tree))
-    # offscreen 下光标默认压在首行，会画出 :hover 背景干扰判读；这里把 hover 钉回
-    # 普通行底色，只保留「未选 / 部分选 / 全选」与「行选中 #33475B」两种证据。
-    pal = theme_tokens.current()
-    tree.setStyleSheet(f"QTreeWidget::item:hover {{ background-color: {pal.surface}; }}")
-    specs = [
-        ("☐ 未选（空框 + 灰描边）", Qt.CheckState.Unchecked, False),
-        ("▣ 部分选（钢蓝框 + 8×2 横条）", Qt.CheckState.PartiallyChecked, False),
-        ("☑ 全选（实心钢蓝 + 白勾）", Qt.CheckState.Checked, False),
-        (f"☐ 未选 · 行选中（高亮 {pal.row_selected}）", Qt.CheckState.Unchecked, True),
-        ("▣ 部分选 · 行选中（仍可辨）", Qt.CheckState.PartiallyChecked, True),
-        ("☑ 全选 · 行选中（仍可辨）", Qt.CheckState.Checked, True),
-    ]
-    for text, state, selected in specs:
-        item = QTreeWidgetItem([text])
-        item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
-                      | Qt.ItemFlag.ItemIsUserCheckable)
-        item.setCheckState(0, state)
-        tree.addTopLevelItem(item)
-        item.setSelected(selected)
-    # 先定位当前项再选行：setCurrentItem 会清掉其它选中，顺序反了就只剩一行高亮。
-    tree.setCurrentItem(tree.topLevelItem(len(specs) - 1))
-    for row in range(tree.topLevelItemCount()):
-        tree.topLevelItem(row).setSelected(specs[row][2])
-    tree.setFixedWidth(DUMP_CHECK_WIDTH)
-    tree.show()
-    tree.setFocus()
-    if app is not None:
-        app.processEvents()
-    content = sum(tree.sizeHintForRow(row) for row in range(tree.topLevelItemCount()))
-    tree.resize(DUMP_CHECK_WIDTH, max(tree.frameWidth() * 2 + content, 60))
-    if app is not None:
-        app.processEvents()
-    pixmap = QPixmap(tree.size())
-    pixmap.fill(QColor(theme_tokens.current().canvas))
-    tree.render(pixmap)
-    try:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        if not pixmap.save(str(out), "PNG"):
-            raise OSError("QPixmap.save 返回 False")
-    except OSError as exc:
-        print(f"DUMP_FAIL {out}: {exc}")
-        tree.close()
-        return 2
-    tree.close()
-    print(f"DUMP_OK {out}")
-    print(f"DUMP_BYTES {out.stat().st_size}")
-    return 0
 
 
-def _dump_target(args: list[str]) -> str | None:
-    """解析 ``--dump-check-states`` 的可选 PNG 路径（支持空格与 ``=`` 两种写法）。"""
-    for pos, arg in enumerate(args):
-        if arg == "--dump-check-states":
-            nxt = args[pos + 1] if pos + 1 < len(args) else ""
-            return nxt if nxt and not nxt.startswith("-") else str(DUMP_CHECK_STATES_DEFAULT)
-        if arg.startswith("--dump-check-states="):
-            value = arg.split("=", 1)[1]
-            return value or str(DUMP_CHECK_STATES_DEFAULT)
-    return None
 
 
 def _configure_stdio_utf8() -> None:

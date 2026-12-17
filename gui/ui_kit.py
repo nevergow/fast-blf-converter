@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import math
+from datetime import datetime, timezone
 from typing import Callable
 
 from PySide6.QtCore import (
@@ -935,13 +936,22 @@ class SlideDrawer(QWidget):
     visibility_changed = Signal(bool)
     page_changed = Signal(str)
     width_changed = Signal(int)
+    pinned_changed = Signal(bool)
 
     _DEFAULT_PAGE = "__content__"
 
-    def __init__(self, target_width: int = 304, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        target_width: int = 304,
+        parent: QWidget | None = None,
+        *,
+        pinnable: bool = False,
+    ) -> None:
         super().__init__(parent)
         self._target_width: int = max(160, int(target_width))
         self._open: bool = False
+        self._pinnable: bool = bool(pinnable)
+        self._pinned: bool = False
         self._active_page: str | None = None
         self._pages: dict[str, tuple[str, QWidget]] = {}
 
@@ -967,6 +977,18 @@ class SlideDrawer(QWidget):
         self._title_label = QLabel("", self._header)
         self._title_label.setObjectName("SlideDrawerTitle")
         header_layout.addWidget(self._title_label, 1)
+
+        self._pin_btn = QToolButton(self._header)
+        self._pin_btn.setObjectName("SlideDrawerPinBtn")
+        self._pin_btn.setCheckable(True)
+        self._pin_btn.setChecked(self._pinned)
+        self._pin_btn.setFixedSize(26, 26)
+        self._pin_btn.setIconSize(QSize(14, 14))
+        self._pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pin_btn.setToolTip("固定右侧栏（固定后点击外部不自动关闭）")
+        self._pin_btn.toggled.connect(self._on_pin_toggled)
+        self._pin_btn.setVisible(self._pinnable)
+        header_layout.addWidget(self._pin_btn, 0)
 
         self._close_btn = QToolButton(self._header)
         self._close_btn.setObjectName("SlideDrawerCloseBtn")
@@ -1125,6 +1147,47 @@ class SlideDrawer(QWidget):
     def is_animating(self) -> bool:
         return self._anim.state() == QAbstractAnimation.State.Running
 
+    def set_pinnable(self, enabled: bool) -> None:
+        self._pinnable = bool(enabled)
+        self._pin_btn.setVisible(self._pinnable)
+
+    def is_pinned(self) -> bool:
+        return self._pinned
+
+    def set_pinned(self, pinned: bool, *, emit: bool = True) -> None:
+        target = bool(pinned)
+        if target == self._pinned and self._pin_btn.isChecked() == target:
+            return
+        self._pinned = target
+        self._pin_btn.blockSignals(True)
+        try:
+            self._pin_btn.setChecked(target)
+        finally:
+            self._pin_btn.blockSignals(False)
+        self._refresh_pin_visual()
+        if emit:
+            self.pinned_changed.emit(self._pinned)
+
+    def _refresh_pin_visual(self) -> None:
+        pal = theme_tokens.current()
+        self._pin_btn.setIcon(
+            app_icons.icon(
+                "pin-filled" if self._pinned else "pin",
+                size=14,
+                color=pal.accent_soft_text if self._pinned else None,
+            )
+        )
+        self._pin_btn.setToolTip(
+            "已固定右侧栏（点击取消固定）"
+            if self._pinned
+            else "固定右侧栏（固定后点击外部不自动关闭）"
+        )
+
+    def _on_pin_toggled(self, checked: bool) -> None:
+        self._pinned = bool(checked)
+        self._refresh_pin_visual()
+        self.pinned_changed.emit(self._pinned)
+
     def apply_theme(self) -> None:
         pal = theme_tokens.current()
         self._inner.setStyleSheet(
@@ -1142,6 +1205,18 @@ class SlideDrawer(QWidget):
             f"  font-weight: 600;"
             f"  background: transparent;"
             f"}}"
+            f"#SlideDrawerPinBtn {{"
+            f"  background: transparent;"
+            f"  border: 1px solid transparent;"
+            f"  border-radius: 5px;"
+            f"}}"
+            f"#SlideDrawerPinBtn:hover {{"
+            f"  background-color: {pal.hover};"
+            f"}}"
+            f"#SlideDrawerPinBtn:checked {{"
+            f"  background-color: {pal.accent_soft_bg};"
+            f"  border-color: {pal.accent_soft_border};"
+            f"}}"
             f"#SlideDrawerCloseBtn {{"
             f"  background: transparent;"
             f"  border: none;"
@@ -1154,6 +1229,7 @@ class SlideDrawer(QWidget):
             f"  background-color: {pal.surface};"
             f"}}"
         )
+        self._refresh_pin_visual()
         self._close_btn.setIcon(app_icons.icon("x", size=14))
         self.update()
 
@@ -1416,11 +1492,307 @@ class ToastBanner(QWidget):
         painter.end()
 
 
+# ---------------------------------------------------------------------------
+# 7. TimelineRangeSlider — CANalyzer 风格双滑块时间轴切片控件
+# ---------------------------------------------------------------------------
+class TimelineRangeSlider(QWidget):
+    """CANalyzer 风格双滑块时间轴：支持左/右端拖拽缩放区间、中段拖拽平移、双击重置全段。
+
+    坐标统一用相对起点的秒数 ``[0.0, duration_s]`` 表示，若已知录制墙钟起点 ``origin_epoch``
+    且 ``absolute_mode=True``，刻度与选区端点自动以 ``HH:MM:SS.mmm`` 绝对墙钟格式呈现。
+    """
+
+    range_changed = Signal(float, float)  # (rel_start_s, rel_end_s)
+
+    _PAD_X = 9.0
+    _HANDLE_W = 10.0
+    _TRACK_Y = 22.0
+    _TRACK_H = 14.0
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("timelineRangeSlider")
+        self.setFixedHeight(56)
+        self.setMinimumWidth(180)
+        self.setMouseTracking(True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        self._duration: float = 0.0
+        self._origin_epoch: float | None = None
+        self._absolute_mode: bool = False
+        self._sel_start: float = 0.0
+        self._sel_end: float = 0.0
+        self._drag_mode: str | None = None  # "left" | "right" | "move"
+        self._drag_anchor_x: float = 0.0
+        self._drag_init_range: tuple[float, float] = (0.0, 0.0)
+        self._hover_part: str | None = None
+
+    def duration(self) -> float:
+        return self._duration
+
+    def origin_epoch(self) -> float | None:
+        return self._origin_epoch
+
+    def has_bounds(self) -> bool:
+        return self._duration > 1e-6
+
+    def set_bounds(
+        self,
+        duration_s: float,
+        *,
+        origin_epoch: float | None = None,
+        reset_selection: bool = False,
+    ) -> None:
+        dur = max(0.0, float(duration_s)) if math.isfinite(duration_s) else 0.0
+        old_dur = self._duration
+        self._duration = dur
+        self._origin_epoch = (
+            float(origin_epoch)
+            if (origin_epoch is not None and math.isfinite(origin_epoch) and origin_epoch > 946_684_800.0)
+            else None
+        )
+        if dur <= 1e-6:
+            self._sel_start = 0.0
+            self._sel_end = 0.0
+        elif reset_selection or old_dur <= 1e-6 or self._sel_end <= 1e-6 or self._sel_end > dur:
+            self._sel_start = max(0.0, min(self._sel_start, dur))
+            self._sel_end = dur if (reset_selection or self._sel_end <= 1e-6) else min(self._sel_end, dur)
+            if self._sel_end <= self._sel_start:
+                self._sel_start, self._sel_end = 0.0, dur
+        self.update()
+
+    def set_range(self, rel_start: float, rel_end: float, *, emit: bool = False) -> None:
+        if self._duration <= 1e-6:
+            self._sel_start = max(0.0, float(rel_start))
+            self._sel_end = max(self._sel_start, float(rel_end))
+            self.update()
+            return
+        s = max(0.0, min(float(rel_start), self._duration))
+        e = self._duration if rel_end <= 0.0 else max(0.0, min(float(rel_end), self._duration))
+        if e < s:
+            s, e = e, s
+        self._sel_start = s
+        self._sel_end = e
+        self.update()
+        if emit:
+            self.range_changed.emit(round(self._sel_start, 3), round(self._sel_end, 3))
+
+    def set_absolute_mode(self, absolute: bool) -> None:
+        self._absolute_mode = bool(absolute)
+        self.update()
+
+    def apply_theme(self) -> None:
+        self.update()
+
+    def _track_rect(self) -> QRectF:
+        w = max(20.0, float(self.width()) - 2.0 * self._PAD_X)
+        return QRectF(self._PAD_X, self._TRACK_Y, w, self._TRACK_H)
+
+    def _t_to_x(self, t_s: float) -> float:
+        tr = self._track_rect()
+        if self._duration <= 1e-6:
+            return tr.left()
+        frac = max(0.0, min(1.0, t_s / self._duration))
+        return tr.left() + frac * tr.width()
+
+    def _x_to_t(self, x: float) -> float:
+        tr = self._track_rect()
+        if self._duration <= 1e-6 or tr.width() <= 1e-6:
+            return 0.0
+        frac = max(0.0, min(1.0, (x - tr.left()) / tr.width()))
+        return frac * self._duration
+
+    def _hit_part(self, pos: QPointF) -> str | None:
+        if self._duration <= 1e-6:
+            return None
+        tr = self._track_rect()
+        if pos.y() < tr.top() - 8.0 or pos.y() > tr.bottom() + 8.0:
+            return None
+        xl = self._t_to_x(self._sel_start)
+        xr = self._t_to_x(self._sel_end)
+        tol = 8.0
+        if abs(pos.x() - xl) <= tol and abs(pos.x() - xl) <= abs(pos.x() - xr):
+            return "left"
+        if abs(pos.x() - xr) <= tol:
+            return "right"
+        if xl < pos.x() < xr:
+            return "move"
+        return "jump"
+
+    def _fmt_tick(self, rel_s: float, *, compact: bool = False) -> str:
+        if self._absolute_mode and self._origin_epoch is not None:
+            dt = datetime.fromtimestamp(self._origin_epoch + rel_s, tz=timezone.utc)
+            if compact:
+                return dt.strftime("%H:%M:%S")
+            return dt.strftime("%H:%M:%S.%f")[:-3]
+        if rel_s >= 3600.0:
+            h = int(rel_s // 3600)
+            m = int((rel_s % 3600) // 60)
+            s = rel_s % 60.0
+            return f"{h}:{m:02d}:{s:04.1f}" if compact else f"{h}:{m:02d}:{s:06.3f}"
+        return f"{rel_s:.1f}s" if compact else f"{rel_s:.3f}s"
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() != Qt.MouseButton.LeftButton or self._duration <= 1e-6:
+            super().mousePressEvent(event)
+            return
+        pos = event.position()
+        part = self._hit_part(pos)
+        if part in ("left", "right", "move"):
+            self._drag_mode = part
+            self._drag_anchor_x = pos.x()
+            self._drag_init_range = (self._sel_start, self._sel_end)
+            if part == "move":
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        if part == "jump":
+            t = self._x_to_t(pos.x())
+            if abs(t - self._sel_start) <= abs(t - self._sel_end):
+                self._sel_start = min(t, max(0.0, self._sel_end - 0.001))
+                self._drag_mode = "left"
+            else:
+                self._sel_end = max(t, min(self._duration, self._sel_start + 0.001))
+                self._drag_mode = "right"
+            self._drag_anchor_x = pos.x()
+            self._drag_init_range = (self._sel_start, self._sel_end)
+            self.update()
+            self.range_changed.emit(round(self._sel_start, 3), round(self._sel_end, 3))
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        pos = event.position()
+        if self._drag_mode is not None and self._duration > 1e-6:
+            min_span = max(0.001, self._duration * 0.002)
+            t = self._x_to_t(pos.x())
+            if self._drag_mode == "left":
+                self._sel_start = max(0.0, min(t, self._sel_end - min_span))
+            elif self._drag_mode == "right":
+                self._sel_end = min(self._duration, max(t, self._sel_start + min_span))
+            elif self._drag_mode == "move":
+                tr = self._track_rect()
+                dt = ((pos.x() - self._drag_anchor_x) / max(1.0, tr.width())) * self._duration
+                s0, e0 = self._drag_init_range
+                span = e0 - s0
+                ns = max(0.0, min(s0 + dt, self._duration - span))
+                self._sel_start = ns
+                self._sel_end = ns + span
+            self.update()
+            self.range_changed.emit(round(self._sel_start, 3), round(self._sel_end, 3))
+            event.accept()
+            return
+        part = self._hit_part(pos)
+        if part != self._hover_part:
+            self._hover_part = part
+            if part in ("left", "right"):
+                self.setCursor(Qt.CursorShape.SizeHorCursor)
+            elif part == "move":
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+            else:
+                self.setCursor(Qt.CursorShape.PointingHandCursor if self._duration > 1e-6 else Qt.CursorShape.ArrowCursor)
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._drag_mode is not None:
+            self._drag_mode = None
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self.update()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._duration > 1e-6:
+            self._sel_start = 0.0
+            self._sel_end = self._duration
+            self.update()
+            self.range_changed.emit(0.0, round(self._duration, 3))
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
+        del event
+        pal = theme_tokens.current()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        tr = self._track_rect()
+
+        # 顶行：起止总范围刻度
+        font = QFont(self.font())
+        font.setPointSizeF(8.5)
+        painter.setFont(font)
+        painter.setPen(QColor(pal.text_muted))
+        if self._duration > 1e-6:
+            painter.drawText(QRectF(tr.left(), 1.0, tr.width() * 0.45, 16.0),
+                             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                             self._fmt_tick(0.0, compact=True))
+            painter.drawText(QRectF(tr.left() + tr.width() * 0.55, 1.0, tr.width() * 0.45, 16.0),
+                             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                             self._fmt_tick(self._duration, compact=True))
+            # 居中显示总时长或已选跨度
+            span = max(0.0, self._sel_end - self._sel_start)
+            painter.setPen(QColor(pal.accent_soft_text))
+            painter.drawText(QRectF(tr.left(), 1.0, tr.width(), 16.0),
+                             Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+                             f"Δ {span:.2f}s")
+        else:
+            painter.drawText(QRectF(tr.left(), 1.0, tr.width(), 16.0),
+                             Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+                             "添加并扫描日志文件后即可拖拽时间轴")
+
+        # 轨道底槽
+        painter.setPen(QPen(QColor(pal.border), 1.0))
+        painter.setBrush(QColor(pal.surface_header))
+        painter.drawRoundedRect(tr, 4.0, 4.0)
+
+        # 轨道内刻度短线（5 等分）
+        painter.setPen(QPen(QColor(pal.border_hover), 1.0))
+        for frac in (0.2, 0.4, 0.6, 0.8):
+            tx = tr.left() + tr.width() * frac
+            painter.drawLine(QPointF(tx, tr.top() + 3.0), QPointF(tx, tr.bottom() - 3.0))
+
+        if self._duration > 1e-6:
+            xl = self._t_to_x(self._sel_start)
+            xr = self._t_to_x(self._sel_end)
+            band = QRectF(xl, tr.top(), max(2.0, xr - xl), tr.height())
+            fill = QColor(pal.accent)
+            fill.setAlpha(68 if pal.mode == theme_tokens.DARK_MODE else 52)
+            painter.setPen(QPen(QColor(pal.accent), 1.2))
+            painter.setBrush(fill)
+            painter.drawRoundedRect(band, 3.0, 3.0)
+
+            # 左右双向把手（CANalyzer 风格卡尺游标）
+            for x_pos, active in (
+                (xl, self._drag_mode == "left" or self._hover_part == "left"),
+                (xr, self._drag_mode == "right" or self._hover_part == "right"),
+            ):
+                hw = 8.0 if active else 6.0
+                hr = QRectF(x_pos - hw / 2.0, tr.top() - 2.0, hw, tr.height() + 4.0)
+                painter.setPen(QPen(QColor(pal.surface), 1.0))
+                painter.setBrush(QColor(pal.accent_hover if active else pal.accent))
+                painter.drawRoundedRect(hr, 3.0, 3.0)
+
+            # 底行：选区精确起止读数
+            painter.setPen(QColor(pal.text_secondary))
+            bottom_rect = QRectF(tr.left(), tr.bottom() + 4.0, tr.width(), 16.0)
+            painter.drawText(
+                bottom_rect,
+                Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+                f"{self._fmt_tick(self._sel_start)}  →  {self._fmt_tick(self._sel_end)}",
+            )
+        painter.end()
+
+
 __all__ = [
     "MagicMoveOverlay",
     "ModeSwitch",
     "ProgressButton",
     "SlideDrawer",
     "ThemeWipeOverlay",
+    "TimelineRangeSlider",
     "ToastBanner",
 ]

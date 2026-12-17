@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import html as html_mod
 import json
@@ -21,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -29,9 +31,10 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, QUrl, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDialog,
     QHBoxLayout,
     QLabel,
@@ -47,8 +50,15 @@ GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest
 GITHUB_WEB_LATEST = f"https://github.com/{GITHUB_REPO}/releases/latest"
 GITHUB_WEB_EXPANDED_ASSETS = f"https://github.com/{GITHUB_REPO}/releases/expanded_assets/{{tag}}"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
+# 仅在 release 附带 SHA-256 校验值时参与加速回退，校验不通过自动回退直连 GitHub
+GITHUB_MIRROR_PREFIXES: tuple[str, ...] = (
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+)
 CHECK_INTERVAL_SECONDS = 86400.0
-USER_AGENT = "FastBLFConverter-Updater/1.0"
+USER_AGENT = "FastBLFConverter-Updater/1.1"
+_PARALLEL_WORKERS = 4
+_PARALLEL_MIN_BYTES = 2 * 1024 * 1024  # >= 2 MiB 且支持 Range 时启用 4 线程分片下载
 
 _HEX64_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
 _TAG_FROM_URL_RE = re.compile(r"/releases/tag/([^/?#]+)")
@@ -404,6 +414,11 @@ def apply_portable_dir_update(source_dir: Path, app_dir: Path) -> dict[str, int]
     return {"copied": copied, "skipped_configs": skipped_configs}
 
 
+def _ps_quote(value: str) -> str:
+    """PowerShell 单引号安全转义（单引号内仅需将 ' 替换为 ''，不受 $ / ! / 空格 / 中文影响）。"""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
 def prepare_windows_update_script(
     zip_path: Path,
     app_dir: Path,
@@ -412,57 +427,120 @@ def prepare_windows_update_script(
     pid: int | None = None,
     stage_parent: Path | None = None,
 ) -> tuple[Path, Path]:
-    """解压更新 zip 并生成 Windows 退出后执行的 ``.bat`` 自更新脚本。
+    """解压更新 zip 并生成 Windows 退出后执行的 PowerShell 自更新脚本（UTF-8 BOM）。
 
-    关键不变量：使用 ``robocopy /E /XD configs``，绝不覆盖或删除便携版 ``configs/`` 目录！
+    关键修复与不变量：
+    * 改用 PowerShell ``.ps1``（UTF-8 with BOM），彻底解决无控制台 ``cmd.exe`` 下 ``chcp 65001`` 失败导致中文用户名/路径变 GBK 乱码的问题；
+    * 使用 ``Get-Process`` + ``Start-Sleep`` 精准等待旧进程退出，解决 ``DETACHED_PROCESS`` 下 ``timeout /t 1`` 0ms 立即报错退出导致 DLL 锁定覆盖失败的问题；
+    * 使用 ``robocopy $src $dst /E /XD configs /R:8 /W:1``，严格保留便携版 ``configs/`` 目录并检查退出码（0..7 为成功）；
+    * 全程写日志 ``%TEMP%\\fblf_update_last.log``；失败时弹窗提示并打开日志与解压目录，绝不静默消失；成功后清理临时 zip 与暂存目录并拉起新版本。
     返回 ``(script_path, content_dir)``。
     """
     parent = Path(stage_parent) if stage_parent is not None else Path(tempfile.gettempdir())
     stage_root = parent / f"fblf_update_{int(time.time())}_{os.getpid()}"
     content_dir = safe_extract_zip(Path(zip_path), stage_root / "payload")
-    script_path = stage_root / "apply_update.bat"
+    script_path = stage_root / "apply_update.ps1"
     wait_pid = int(pid if pid is not None else os.getpid())
     src_win = str(content_dir.resolve())
     dst_win = str(Path(app_dir).resolve())
     exe_path = str((Path(app_dir).resolve() / exe_name))
+    zip_win = str(Path(zip_path).resolve())
+    stage_win = str(stage_root.resolve())
+    log_win = str((parent / "fblf_update_last.log").resolve())
+
     script = (
-        "@echo off\r\n"
-        "chcp 65001 >nul\r\n"
-        "setlocal enabledelayedexpansion\r\n"
-        f'set "SRC={src_win}"\r\n'
-        f'set "DST={dst_win}"\r\n'
-        f'set "EXE={exe_path}"\r\n'
-        f"set PID={wait_pid}\r\n"
-        "set /a TRIES=0\r\n"
-        ":wait_loop\r\n"
-        'tasklist /FI "PID eq %PID%" 2>nul | find /I "%PID%" >nul\r\n'
-        "if errorlevel 1 goto do_copy\r\n"
-        "set /a TRIES+=1\r\n"
-        "if %TRIES% GEQ 40 goto do_copy\r\n"
-        "timeout /t 1 /nobreak >nul\r\n"
-        "goto wait_loop\r\n"
-        ":do_copy\r\n"
-        "rem 复制新版程序文件，显式排除 configs 目录以完整保留用户预设与偏好\r\n"
-        'robocopy "%SRC%" "%DST%" /E /XD configs /R:3 /W:1 /NFL /NDL /NJH /NJS >nul\r\n'
-        'if exist "%EXE%" (\r\n'
-        '    start "" "%EXE%"\r\n'
-        ")\r\n"
-        f'rmdir /s /q "{stage_root.resolve()}" >nul 2>&1\r\n'
-        "endlocal\r\n"
+        "$ErrorActionPreference = 'Continue'\r\n"
+        f"$src = {_ps_quote(src_win)}\r\n"
+        f"$dst = {_ps_quote(dst_win)}\r\n"
+        f"$exe = {_ps_quote(exe_path)}\r\n"
+        f"$zipPath = {_ps_quote(zip_win)}\r\n"
+        f"$stageRoot = {_ps_quote(stage_win)}\r\n"
+        f"$logPath = {_ps_quote(log_win)}\r\n"
+        f"$waitPid = {wait_pid}\r\n"
+        "\r\n"
+        "function Write-Log([string]$msg) {\r\n"
+        "    $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')\r\n"
+        "    Add-Content -Path $logPath -Value \"[$ts] $msg\" -Encoding UTF8 -ErrorAction SilentlyContinue\r\n"
+        "}\r\n"
+        "\r\n"
+        "Set-Content -Path $logPath -Value \"=== Fast BLF Converter Updater ===\" -Encoding UTF8 -ErrorAction SilentlyContinue\r\n"
+        "Write-Log \"Start update: pid=$waitPid src=$src dst=$dst\"\r\n"
+        "\r\n"
+        "# 1. 等待旧主进程完全退出并释放 DLL 句柄（最多 35 秒）\r\n"
+        "for ($i = 0; $i -lt 70; $i++) {\r\n"
+        "    $proc = Get-Process -Id $waitPid -ErrorAction SilentlyContinue\r\n"
+        "    if (-not $proc) { break }\r\n"
+        "    Start-Sleep -Milliseconds 500\r\n"
+        "}\r\n"
+        "Start-Sleep -Milliseconds 600\r\n"
+        "\r\n"
+        "# 2. 复制新版程序文件，显式排除 configs 目录以完整保留用户预设与偏好\r\n"
+        "Write-Log 'Running robocopy /E /XD configs ...'\r\n"
+        "$rcOut = & robocopy $src $dst /E /XD configs /R:8 /W:1 /NFL /NDL /NJH /NJS 2>&1\r\n"
+        "$rc = $LASTEXITCODE\r\n"
+        "Write-Log \"robocopy exit code: $rc\"\r\n"
+        "if ($rc -ge 8) {\r\n"
+        "    Write-Log ($rcOut | Out-String)\r\n"
+        "    try {\r\n"
+        "        $wshell = New-Object -ComObject WScript.Shell\r\n"
+        "        $msg = \"自动更新替换程序文件失败（robocopy 退出码 $rc），可能是目录无写入权限或仍有程序占用。`n`n已为您打开新版解压目录与更新日志，可手动覆盖（注意保留 configs 文件夹）。\"\r\n"
+        "        $wshell.Popup($msg, 0, 'Fast BLF Converter 自动更新失败', 48) | Out-Null\r\n"
+        "    } catch {}\r\n"
+        "    Start-Process explorer.exe -ArgumentList $src -ErrorAction SilentlyContinue\r\n"
+        "    Start-Process notepad.exe -ArgumentList $logPath -ErrorAction SilentlyContinue\r\n"
+        "    exit 1\r\n"
+        "}\r\n"
+        "\r\n"
+        "# 3. 拉起新版本主程序\r\n"
+        "if (Test-Path -LiteralPath $exe) {\r\n"
+        "    Write-Log \"Launching updated app: $exe\"\r\n"
+        "    Start-Process -FilePath $exe -WorkingDirectory $dst\r\n"
+        "} else {\r\n"
+        "    Write-Log \"ERROR: exe not found after copy: $exe\"\r\n"
+        "}\r\n"
+        "\r\n"
+        "# 4. 清理下载的压缩包与临时解压目录\r\n"
+        "Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue\r\n"
+        "Start-Sleep -Milliseconds 400\r\n"
+        "$cleanupCmd = \"ping 127.0.0.1 -n 3 >nul & rmdir /s /q `\"$stageRoot`\"\"\r\n"
+        "Start-Process -FilePath cmd.exe -ArgumentList '/c', $cleanupCmd -WindowStyle Hidden -ErrorAction SilentlyContinue\r\n"
+        "Write-Log 'Update finished cleanly.'\r\n"
     )
-    script_path.write_text(script, encoding="utf-8")
+    script_path.write_text(script, encoding="utf-8-sig")
     return script_path, content_dir
 
 
+def _clean_updater_env() -> dict[str, str]:
+    """剥离 PyInstaller 注入的运行时环境变量，防止新拉起的冻结版 exe 误读旧 _MEIPASS。"""
+    return {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(("_PYI_", "_MEIPASS", "PYINSTALLER_"))
+    }
+
+
 def launch_windows_updater(script_path: Path) -> None:
-    """以脱离父进程的方式拉起 Windows 更新批处理脚本。"""
+    """以脱离父进程且无黑框的方式拉起 Windows 更新脚本（支持 .ps1 与 .bat）。"""
+    path = Path(script_path)
     flags = 0
-    for attr in ("CREATE_NEW_PROCESS_GROUP", "DETACHED_PROCESS", "CREATE_NO_WINDOW"):
+    # 严禁同时传 DETACHED_PROCESS 与 CREATE_NO_WINDOW（Win32 会忽略 CREATE_NO_WINDOW 且破坏控制台 API）
+    for attr in ("CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
         flags |= int(getattr(subprocess, attr, 0))
+    if path.suffix.lower() == ".ps1":
+        cmd = [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy", "Bypass",
+            "-WindowStyle", "Hidden",
+            "-File", str(path),
+        ]
+    else:
+        cmd = ["cmd.exe", "/c", str(path)]
     subprocess.Popen(
-        ["cmd.exe", "/c", str(script_path)],
+        cmd,
         creationflags=flags,
         close_fds=True,
+        env=_clean_updater_env(),
     )
 
 
@@ -506,22 +584,187 @@ class UpdateCheckWorker(QThread):
             self.up_to_date.emit(info.version)
 
 
-class UpdateDownloadWorker(QThread):
-    """后台流式下载安装包并校验 SHA-256（支持随时取消）。"""
+def build_download_candidates(asset_url: str, *, use_mirror: bool = False,
+                              has_sha256: bool = False) -> list[tuple[str, str]]:
+    """构造按优先级排序的 ``[(label, url), ...]`` 下载源列表。
 
-    progress = Signal(int, int)   # done_bytes, total_bytes
-    finished_ok = Signal(str)     # downloaded file path
+    仅在用户开启加速镜像且具备 SHA-256 校验（或环境变量显式配置自定义镜像）时优先尝试镜像，
+    任意镜像失败或校验不通过都会自动回退到 GitHub 直连源。
+    """
+    candidates: list[tuple[str, str]] = []
+    custom = os.environ.get("FBLF_UPDATE_MIRROR", "").strip()
+    if custom and asset_url.startswith("https://github.com/"):
+        prefix = custom if custom.endswith("/") else (custom + "/")
+        candidates.append(("自定义镜像", prefix + asset_url))
+    if use_mirror and has_sha256 and asset_url.startswith("https://github.com/"):
+        for idx, prefix in enumerate(GITHUB_MIRROR_PREFIXES, start=1):
+            candidates.append((f"加速镜像 {idx}", prefix + asset_url))
+    candidates.append(("GitHub 直连", asset_url))
+    return candidates
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            buf = fh.read(1024 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest().lower()
+
+
+class UpdateDownloadWorker(QThread):
+    """后台高速下载安装包（支持多镜像回退 + 4 线程 Range 分片 + 断点续传 + SHA-256 校验 + Windows 后台预解压）。"""
+
+    progress = Signal(int, int)          # done_bytes, total_bytes
+    stage_status = Signal(str)           # 状态文案（镜像切换 / 校验 / 解压）
+    finished_ok = Signal(str)            # downloaded file path (or staged script path when stage_windows=True)
     failed = Signal(str)
 
-    def __init__(self, info: ReleaseInfo, dest_dir: Path | None = None,
-                 parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        info: ReleaseInfo,
+        dest_dir: Path | None = None,
+        *,
+        use_mirror: bool = False,
+        stage_windows: bool = False,
+        app_dir: Path | None = None,
+        exe_name: str = "FastBLFConverter.exe",
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._info = info
         self._dest_dir = Path(dest_dir) if dest_dir is not None else Path(tempfile.gettempdir()) / "fblf_updates"
+        self._use_mirror = bool(use_mirror)
+        self._stage_windows = bool(stage_windows)
+        self._app_dir = app_dir
+        self._exe_name = exe_name
         self._cancelled = False
+        self._last_emit_ts = 0.0
 
     def cancel(self) -> None:
         self._cancelled = True
+
+    def _emit_progress(self, done: int, total: int, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if force or (now - self._last_emit_ts) >= 0.08:
+            self._last_emit_ts = now
+            self.progress.emit(done, total)
+
+    def _probe_range(self, url: str) -> tuple[int, bool]:
+        """探测目标 URL 的 Content-Length 与是否支持 HTTP Range 分片下载。"""
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": USER_AGENT, "Range": "bytes=0-0"},
+        )
+        with urllib.request.urlopen(req, timeout=12.0) as resp:
+            status = getattr(resp, "status", 200)
+            cr = resp.headers.get("Content-Range") or ""
+            m = re.search(r"/(\d+)\s*$", cr)
+            if status == 206 and m:
+                return int(m.group(1)), True
+            cl = int(resp.headers.get("Content-Length") or self._info.asset_size or 0)
+            accepts = "bytes" in (resp.headers.get("Accept-Ranges") or "").lower()
+            return cl, accepts
+
+    def _download_parallel(self, url: str, part_path: Path, total: int) -> None:
+        """4 线程 HTTP Range 分片并发下载，显著提升跨区高延迟链路吞吐。"""
+        # 预分配目标文件大小
+        with open(part_path, "wb") as fh:
+            fh.truncate(total)
+        workers = min(_PARALLEL_WORKERS, max(2, total // (1024 * 1024)))
+        chunk_span = (total + workers - 1) // workers
+        ranges = [
+            (i * chunk_span, min(total - 1, (i + 1) * chunk_span - 1))
+            for i in range(workers)
+            if i * chunk_span < total
+        ]
+        done_lock = threading.Lock()
+        done_bytes = [0]
+
+        def _fetch_slice(start: int, end: int) -> None:
+            pos = start
+            last_err: Exception | None = None
+            for _attempt in range(3):
+                if self._cancelled:
+                    raise RuntimeError("已取消下载")
+                req = urllib.request.Request(
+                    url,
+                    headers={"User-Agent": USER_AGENT, "Range": f"bytes={pos}-{end}"},
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=25.0) as resp:
+                        with open(part_path, "r+b") as fh:
+                            fh.seek(pos)
+                            while pos <= end:
+                                if self._cancelled:
+                                    raise RuntimeError("已取消下载")
+                                want = min(256 * 1024, end - pos + 1)
+                                data = resp.read(want)
+                                if not data:
+                                    break
+                                fh.write(data)
+                                pos += len(data)
+                                with done_lock:
+                                    done_bytes[0] += len(data)
+                                    self._emit_progress(done_bytes[0], total)
+                    if pos > end:
+                        return
+                    last_err = RuntimeError("分片提前结束")
+                except Exception as exc:  # noqa: BLE001
+                    last_err = exc
+                    if self._cancelled:
+                        raise
+                    time.sleep(0.4)
+            raise last_err or RuntimeError("分片下载失败")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+            futs = [pool.submit(_fetch_slice, s, e) for s, e in ranges]
+            for fut in concurrent.futures.as_completed(futs):
+                fut.result()
+        self._emit_progress(total, total, force=True)
+
+    def _download_stream(self, url: str, part_path: Path) -> None:
+        """单连接流式下载（支持自动断点续传重试 2 次）。"""
+        existing = part_path.stat().st_size if part_path.is_file() else 0
+        for attempt in range(3):
+            if self._cancelled:
+                raise RuntimeError("已取消下载")
+            headers = {"User-Agent": USER_AGENT}
+            if existing > 0:
+                headers["Range"] = f"bytes={existing}-"
+            req = urllib.request.Request(url, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=30.0) as resp:
+                    status = getattr(resp, "status", 200)
+                    if existing > 0 and status == 206:
+                        mode = "ab"
+                        cr = resp.headers.get("Content-Range") or ""
+                        m = re.search(r"/(\d+)\s*$", cr)
+                        total = int(m.group(1)) if m else (existing + int(resp.headers.get("Content-Length") or 0))
+                        done = existing
+                    else:
+                        mode = "wb"
+                        done = 0
+                        total = int(resp.headers.get("Content-Length") or self._info.asset_size or 0)
+                    with open(part_path, mode) as fh:
+                        while True:
+                            if self._cancelled:
+                                raise RuntimeError("已取消下载")
+                            chunk = resp.read(256 * 1024)
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+                            done += len(chunk)
+                            self._emit_progress(done, total)
+                    self._emit_progress(done, total, force=True)
+                    return
+            except Exception:
+                if self._cancelled or attempt >= 2:
+                    raise
+                existing = part_path.stat().st_size if part_path.is_file() else 0
+                time.sleep(0.5)
 
     def run(self) -> None:
         if not self._info.asset_url or not self._info.asset_name:
@@ -530,42 +773,81 @@ class UpdateDownloadWorker(QThread):
         self._dest_dir.mkdir(parents=True, exist_ok=True)
         out_path = self._dest_dir / self._info.asset_name
         part_path = out_path.with_name(out_path.name + ".part")
-        req = urllib.request.Request(
-            self._info.asset_url,
-            headers={"User-Agent": USER_AGENT},
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=30.0) as resp:
-                total = int(resp.headers.get("Content-Length") or self._info.asset_size or 0)
-                done = 0
-                h = hashlib.sha256()
-                with open(part_path, "wb") as fh:
-                    while True:
-                        if self._cancelled:
-                            raise RuntimeError("已取消下载")
-                        chunk = resp.read(256 * 1024)
-                        if not chunk:
-                            break
-                        fh.write(chunk)
-                        h.update(chunk)
-                        done += len(chunk)
-                        self.progress.emit(done, total)
-            if self._info.expected_sha256:
-                actual = h.hexdigest().lower()
-                if actual != self._info.expected_sha256.lower():
-                    raise RuntimeError(
-                        f"安装包 SHA-256 校验失败（期望 {self._info.expected_sha256[:12]}…，"
-                        f"实际 {actual[:12]}…），已中止安装。"
-                    )
-            os.replace(part_path, out_path)
-            self.finished_ok.emit(str(out_path))
-        except Exception as exc:  # noqa: BLE001
+
+        # 若临时目录里已有完整安装包且通过 SHA-256 校验，直接复用免重复下载
+        reuse_existing = False
+        if out_path.is_file() and self._info.expected_sha256:
             try:
-                if part_path.exists():
-                    part_path.unlink()
+                if _file_sha256(out_path) == self._info.expected_sha256.lower():
+                    reuse_existing = True
+                    sz = out_path.stat().st_size
+                    self._emit_progress(sz, sz, force=True)
             except OSError:
-                pass
-            self.failed.emit(str(exc))
+                reuse_existing = False
+
+        if not reuse_existing:
+            candidates = build_download_candidates(
+                self._info.asset_url,
+                use_mirror=self._use_mirror,
+                has_sha256=bool(self._info.expected_sha256),
+            )
+            last_err: Exception | None = None
+            downloaded = False
+            for label, url in candidates:
+                if self._cancelled:
+                    last_err = RuntimeError("已取消下载")
+                    break
+                try:
+                    self.stage_status.emit(f"正在连接 {label}…")
+                    total = 0
+                    supports_range = False
+                    try:
+                        total, supports_range = self._probe_range(url)
+                    except Exception:
+                        supports_range = False
+                    if supports_range and total >= _PARALLEL_MIN_BYTES:
+                        self.stage_status.emit(f"正在通过 {label} 多线程加速下载…")
+                        self._download_parallel(url, part_path, total)
+                    else:
+                        self.stage_status.emit(f"正在通过 {label} 下载…")
+                        self._download_stream(url, part_path)
+
+                    if self._info.expected_sha256:
+                        self.stage_status.emit("正在校验安装包完整性 (SHA-256)…")
+                        actual = _file_sha256(part_path)
+                        if actual != self._info.expected_sha256.lower():
+                            raise RuntimeError(
+                                f"安装包 SHA-256 校验失败（期望 {self._info.expected_sha256[:12]}…，"
+                                f"实际 {actual[:12]}…）"
+                            )
+                    os.replace(part_path, out_path)
+                    downloaded = True
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_err = exc
+                    try:
+                        if part_path.exists():
+                            part_path.unlink()
+                    except OSError:
+                        pass
+                    if self._cancelled:
+                        break
+            if not downloaded:
+                self.failed.emit(str(last_err or "下载失败"))
+                return
+
+        if self._stage_windows and self._app_dir is not None:
+            try:
+                self.stage_status.emit("校验通过，正在后台解压更新包并准备自动安装…")
+                script_path, _content = prepare_windows_update_script(
+                    out_path, self._app_dir, exe_name=self._exe_name, pid=os.getpid()
+                )
+                self.finished_ok.emit(str(script_path))
+                return
+            except Exception as exc:  # noqa: BLE001
+                self.failed.emit(f"解压或准备自动更新脚本失败：{exc}")
+                return
+        self.finished_ok.emit(str(out_path))
 
 
 # --------------------------------------------------------------- 更新对话框 --
@@ -620,6 +902,14 @@ class UpdateDialog(QDialog):
         self._lbl_status.setVisible(False)
         lay.addWidget(self._lbl_status)
 
+        self._chk_mirror = QCheckBox("优先使用下载加速镜像（下载后自动校验 SHA-256，失败自动回退 GitHub 直连）", self)
+        self._chk_mirror.setChecked(bool(info.expected_sha256))
+        self._chk_mirror.setVisible(bool(info.asset_url and info.expected_sha256))
+        lay.addWidget(self._chk_mirror)
+
+        self._dl_start_ts: float = 0.0
+        self._dl_stage_prefix: str = ""
+
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
 
@@ -673,47 +963,73 @@ class UpdateDialog(QDialog):
             return
         self._btn_update.setEnabled(False)
         self._btn_skip.setEnabled(False)
+        self._chk_mirror.setEnabled(False)
         self._btn_later.setText("取消下载")
         self._progress.setVisible(True)
+        self._progress.setRange(0, 100)
         self._progress.setValue(0)
         self._lbl_status.setVisible(True)
-        self._lbl_status.setText(f"正在下载 {self._info.asset_name}…")
-        self._dl_worker = UpdateDownloadWorker(self._info, parent=self)
+        self._lbl_status.setText(f"正在连接并下载 {self._info.asset_name}…")
+        self._dl_start_ts = time.monotonic()
+        self._dl_stage_prefix = f"正在下载 {self._info.asset_name}"
+        is_win_frozen = bool(sys.platform.startswith("win") and getattr(sys, "frozen", False))
+        app_dir = Path(sys.executable).resolve().parent if is_win_frozen else None
+        exe_name = Path(sys.executable).name if is_win_frozen else "FastBLFConverter.exe"
+        self._dl_worker = UpdateDownloadWorker(
+            self._info,
+            use_mirror=bool(self._chk_mirror.isVisible() and self._chk_mirror.isChecked()),
+            stage_windows=is_win_frozen,
+            app_dir=app_dir,
+            exe_name=exe_name,
+            parent=self,
+        )
         self._dl_worker.progress.connect(self._on_dl_progress)
+        self._dl_worker.stage_status.connect(self._on_dl_stage)
         self._dl_worker.finished_ok.connect(self._on_dl_ok)
         self._dl_worker.failed.connect(self._on_dl_failed)
         self._dl_worker.start()
 
+    def _on_dl_stage(self, msg: str) -> None:
+        self._dl_stage_prefix = msg
+        self._lbl_status.setText(msg)
+        if "解压" in msg or "校验" in msg:
+            self._progress.setRange(0, 0)
+
     def _on_dl_progress(self, done: int, total: int) -> None:
+        elapsed = max(0.05, time.monotonic() - self._dl_start_ts)
+        speed = done / elapsed
+        speed_str = f"{speed / 1048576:.2f} MB/s" if speed >= 1048576 else f"{speed / 1024:.0f} KB/s"
         if total > 0:
             pct = max(0, min(100, int(done * 100 / total)))
             self._progress.setRange(0, 100)
             self._progress.setValue(pct)
+            eta_s = int((total - done) / speed) if speed > 1.0 and total > done else 0
+            eta_str = f" · 剩余约 {eta_s}s" if eta_s > 0 else ""
             self._lbl_status.setText(
-                f"正在下载 {self._info.asset_name}… {done / 1048576:.1f} / {total / 1048576:.1f} MB ({pct}%)"
+                f"{self._dl_stage_prefix} {done / 1048576:.1f} / {total / 1048576:.1f} MB ({pct}%) · {speed_str}{eta_str}"
             )
         else:
             self._progress.setRange(0, 0)
-            self._lbl_status.setText(f"正在下载 {self._info.asset_name}… {done / 1048576:.1f} MB")
+            self._lbl_status.setText(
+                f"{self._dl_stage_prefix} {done / 1048576:.1f} MB · {speed_str}"
+            )
 
-    def _on_dl_ok(self, file_path: str) -> None:
-        path = Path(file_path)
+    def _on_dl_ok(self, result_path: str) -> None:
+        if self._dl_worker is not None and self._dl_worker.isRunning():
+            self._dl_worker.wait(3000)
+        path = Path(result_path)
         self._progress.setRange(0, 100)
         self._progress.setValue(100)
         if sys.platform.startswith("win") and getattr(sys, "frozen", False):
-            try:
-                app_dir = Path(sys.executable).resolve().parent
-                exe_name = Path(sys.executable).name
-                script_path, _content = prepare_windows_update_script(
-                    path, app_dir, exe_name=exe_name, pid=os.getpid()
-                )
-                self._lbl_status.setText("校验通过，即将退出并自动替换程序文件（已保留 configs 目录）…")
-                self.windows_update_ready.emit(str(script_path))
+            self._lbl_status.setText("校验并解压完成，正在退出旧版本并自动替换重启（已保留 configs 目录）…")
+            self._btn_later.setEnabled(False)
+            script_str = str(path)
+            # 延迟 180ms 让状态文案先完成绘制，再触发主窗口退出与更新脚本拉起
+            def _trigger() -> None:
+                self.windows_update_ready.emit(script_str)
                 self.accept()
-                return
-            except Exception as exc:  # noqa: BLE001
-                self._on_dl_failed(f"准备自动更新脚本失败：{exc}")
-                return
+            QTimer.singleShot(180, _trigger)
+            return
         if sys.platform == "darwin" and path.suffix.lower() == ".dmg":
             open_macos_dmg(path)
             self._lbl_status.setText("已打开安装包（.dmg），请将 FastBLFConverter 拖入「应用程序」完成更新。")
@@ -729,7 +1045,8 @@ class UpdateDialog(QDialog):
     def _on_dl_failed(self, err: str) -> None:
         self._progress.setVisible(False)
         self._lbl_status.setVisible(True)
-        self._lbl_status.setText(f"下载失败：{err}")
+        self._lbl_status.setText(f"更新失败：{err}")
         self._btn_update.setEnabled(True)
         self._btn_skip.setEnabled(True)
+        self._chk_mirror.setEnabled(True)
         self._btn_later.setText("关闭")
