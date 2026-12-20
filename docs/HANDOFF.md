@@ -9,12 +9,11 @@
 
 ## 1. 仓库、分支、worktree（关键！）
 - 主仓：`/Users/wuzeqin/Projects/fast_blf_converter`
-  - 分支 `main`，干净，`ahead 8`，**未 push**。
-  - 当前 HEAD `0c631d6` 为 docs 提交（`docs/ROADMAP.md` + `docs/HANDOFF.md`）。
-  - 最后已验收功能提交（全部代码/测试）：`533202f8a0cbfa35ea05b712b9fc783fc7dd8bb1`（`fix(plot): expose existing formula edit and delete actions`）。
+  - 分支 `main`，干净（未 push；ahead 数量以 `git status` 为准）。
+  - 当前 HEAD 为 docs 提交（`docs/ROADMAP.md` + `docs/HANDOFF.md`）；最后已验收功能提交（全部代码/测试）：`533202f8a0cbfa35ea05b712b9fc783fc7dd8bb1`（`fix(plot): expose existing formula edit and delete actions`）。
   - 原始基线：`c6fecba`。
 - 活动开发 worktree：`/Users/wuzeqin/.hermes/cache/scratch/blf-review.ytQB08/tree`
-  - detached HEAD = `0c631d63971401976fbb73c404e85e1d91bd17ff`（= `533202f` + docs）
+  - detached HEAD = 当前 main HEAD（`533202f` + docs 提交，具体以 `git rev-parse HEAD` 为准）
   - **有 5 个未提交文件（第二阶段基线工具，见第 4 节）**；不要直接丢。
   - 另一个旧 worktree `.../pi-readonly-tree` 停在 04124a5，可忽略/以后清。
 - worktree diff 已备份到：`/Users/wuzeqin/Projects/fast_blf_converter/.git/blf-perf-work-checkpoint.fAV8ob/`（tracked.patch + 4 个新文件 patch + 原文件副本，均已 `git apply --reverse --check`）。
