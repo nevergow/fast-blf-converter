@@ -32,6 +32,8 @@ use crate::frame_cache::{self, CacheMeta, CacheOptions, CachedMessageMeta};
 
 
 mod outlier;
+mod perf_timing;
+use perf_timing::{elapsed_ns, PerfTiming};
 use outlier::{compute_mad_bounds, filter_time_value_stream, OutlierFilter};
 mod time_axis;
 use time_axis::{axis_to_pylist, to_raw_seconds, AxisTick, TimeInfo};
@@ -495,6 +497,16 @@ impl SessionInner {
     /// 立即放锁；所有 `read_at` / 解码都在锁外进行。因此预取线程持锁时，
     /// `view()` 不会把锁竞争带回到持有 GIL 的 UI 线程上。
     fn compute_view(&self, t0: f64, t1: f64, width_px: usize) -> Result<ViewData, CoreError> {
+        self.compute_view_measured(t0, t1, width_px, None)
+    }
+
+    fn compute_view_measured(
+        &self,
+        t0: f64,
+        t1: f64,
+        width_px: usize,
+        mut timing: Option<&mut PerfTiming>,
+    ) -> Result<ViewData, CoreError> {
         // B2：金字塔被 LRU 淘汰后，在本次 view 前按需重建（只重建已缓存报文）。
         self.ensure_active_pyramids();
         let snapshot = self.view_snapshot();
@@ -519,6 +531,9 @@ impl SessionInner {
                 t_max_str: time_info.t_max_str,
                 t_axis: time_info.t_axis,
             });
+        }
+        if let Some(measurement) = timing.as_deref_mut() {
+            measurement.begin_query();
         }
         // 上限保护：GUI 实际只用 ≤2000，但接口允许调用方传更大值。
         let n_out = width_px.clamp(1, 100_000);
@@ -815,6 +830,9 @@ impl SessionInner {
         // A7：`truncated` **只**由“真缺数据”（金字塔未就绪 / 读盘或解码出错）置位；
         // 稀疏（桶为空但数据可信）不再算 truncated。
         let truncated = snapshot.pending > 0 || diag.errors > 0;
+        if let Some(measurement) = timing.as_deref_mut() {
+            measurement.finish_query();
+        }
         self.record_view_errors(&diag);
         self.touch_if_due();
         Ok(ViewData {
@@ -2304,8 +2322,16 @@ impl PlotSession {
         t1: f64,
         width_px: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let measure = perf_timing::enabled();
+        let mut timing = measure.then(|| PerfTiming::new(true));
         let inner = Arc::clone(&self.inner);
-        let view = py.detach(move || catch_session_panic("view", || inner.compute_view(t0, t1, width_px)))?;
+        let (view, timing) = py.detach(move || {
+            let view = catch_session_panic("view", || {
+                inner.compute_view_measured(t0, t1, width_px, timing.as_mut())
+            })?;
+            Ok::<_, PyErr>((view, timing))
+        })?;
+        let transfer_start = measure.then(std::time::Instant::now);
         let out = PyDict::new(py);
         out.set_item("t", PyList::new(py, view.t.iter().copied())?)?;
         let series = PyList::empty(py);
@@ -2331,6 +2357,13 @@ impl PlotSession {
         out.set_item("t_min_str", view.t_min_str.as_deref())?;
         out.set_item("t_max_str", view.t_max_str.as_deref())?;
         out.set_item("t_axis", axis_to_pylist(py, &view.t_axis)?)?;
+        let transfer_ns = transfer_start.map(elapsed_ns);
+        if let (Some(timing), Some(transfer_ns)) = (timing.as_ref(), transfer_ns) {
+            let perf = PyDict::new(py);
+            perf.set_item("rust_query", timing.rust_query_ns())?;
+            perf.set_item("pyo3_transfer", transfer_ns)?;
+            out.set_item("_perf_ns", perf)?;
+        }
         Ok(out)
     }
 
