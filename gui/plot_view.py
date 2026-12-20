@@ -8951,8 +8951,13 @@ class PreviewWorkspace(QWidget):
         raw_min = self.canvas._raw_min  # noqa: SLF001
         t_min_str = self.canvas._t_min_str  # noqa: SLF001
         headers = [_csv_timestamp_header(tf, t_min_str)]
+        enum_meta: dict[str, dict] = {}
         for k, _c in caches:
             headers.extend([f"{k}_min", f"{k}_max", f"{k}_mean"])
+            meta = self.canvas._signal_meta.get(k) or {}  # noqa: SLF001
+            if meta.get("enum_values"):
+                enum_meta[k] = meta
+                headers.append(f"{k}_text")
         headless = QApplication.platformName() == "offscreen"
         dlg = ExportProgressDialog("导出当前时间窗口 (CSV)", parent=self)
         if not headless:
@@ -8989,6 +8994,13 @@ class PreviewWorkspace(QWidget):
                                 row.append(f"{float(v):.{dec_k}f}")
                             else:
                                 row.append(v)
+                        if _k in enum_meta:
+                            lo = c.mins[idx] if idx < len(c.mins) else None
+                            hi = c.maxs[idx] if idx < len(c.maxs) else None
+                            label = ""
+                            if _finite(lo) and _finite(hi) and float(lo) == float(hi):
+                                label = _lookup_enum_label(float(lo), enum_meta[_k]) or ""
+                            row.append(label)
                     writer.writerow(row)
             tf_label = dict((v, lbl) for lbl, v in TIME_FORMAT_CHOICES).get(tf, tf)
             dlg.mark_done(target, f"CSV 导出完成（{total_rows:,} 行 · 时间口径：{tf_label}）")

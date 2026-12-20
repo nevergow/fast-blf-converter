@@ -325,9 +325,35 @@ def _dbc_section(meta: dict, dbc_errors: dict) -> str:
             "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>")
 
 
+def _enum_states_text(enum_values) -> str:
+    """按原始码排好 DBC 状态定义；调用方负责 HTML 转义外部 DBC 文本。"""
+    if not isinstance(enum_values, dict) or not enum_values:
+        return ""
+
+    def _sort_key(raw):
+        try:
+            return (0, int(raw), "")
+        except (TypeError, ValueError):
+            return (1, 0, str(raw))
+
+    entries = []
+    for raw, label in enum_values.items():
+        try:
+            code = int(raw)
+        except (TypeError, ValueError):
+            code = raw
+        entries.append((code, str(label)))
+    entries.sort(key=lambda pair: _sort_key(pair[0]))
+    return ", ".join(f"{code}={label}" for code, label in entries)
+
+
 def _stats_table(series: list[dict]) -> str:
     if not series:
         return "<p class='muted empty'>（没有可统计的信号）</p>"
+    has_enum = any(
+        isinstance(item.get("enum_values"), dict) and item.get("enum_values")
+        for item in series
+    )
     rows = []
     for idx, item in enumerate(series):
         finite_means = [v for v in (_finite_float(x) for x in (item.get("mean") or []))
@@ -344,12 +370,17 @@ def _stats_table(series: list[dict]) -> str:
         dot = (f"<span class='swatch' data-light='{series_color(idx)}' "
                f"data-dark='{series_color_dark(idx)}' style='background:{series_color(idx)}'></span>")
         count = int(item.get("count", 0) or 0)
+        states_cell = ""
+        if has_enum:
+            states_text = _enum_states_text(item.get("enum_values"))
+            states_cell = f"<td class='muted'>{_html.escape(states_text)}</td>"
         rows.append(
             "<tr>"
             f"<td><span class='ch-tag'>Ch{ch_text}</span></td>"
             f"<td>{_html.escape(str(item.get('message') or ''))}</td>"
             f"<td class='strong'>{dot}{_html.escape(str(item.get('signal') or ''))}</td>"
             f"<td class='muted'>{_html.escape(unit)}</td>"
+            f"{states_cell}"
             f"<td class='num' data-sort='{count}'>{count:,}</td>"
             f"<td class='num' data-sort='{'' if vmin is None else vmin}'>{_fmt_num(vmin)}</td>"
             f"<td class='num' data-sort='{'' if vmax is None else vmax}'>{_fmt_num(vmax)}</td>"
@@ -358,19 +389,35 @@ def _stats_table(series: list[dict]) -> str:
             f"<td class='num' data-sort='{'' if _finite_float(item.get('first')) is None else _finite_float(item.get('first'))}'>{_fmt_num(item.get('first'))}</td>"
             f"<td class='num' data-sort='{'' if _finite_float(item.get('last')) is None else _finite_float(item.get('last'))}'>{_fmt_num(item.get('last'))}</td>"
             "</tr>")
+    if has_enum:
+        header_cells = (
+            "<th data-col='0'>通道</th><th data-col='1'>报文</th><th data-col='2'>信号</th>"
+            "<th data-col='3'>单位</th><th data-col='4'>状态定义</th>"
+            "<th class='num' data-col='5' data-num='1'>原始点数</th>"
+            "<th class='num' data-col='6' data-num='1'>min</th>"
+            "<th class='num' data-col='7' data-num='1'>max</th>"
+            "<th class='num' data-col='8' data-num='1'>峰峰值</th>"
+            "<th class='num' data-col='9' data-num='1'>mean</th>"
+            "<th class='num' data-col='10' data-num='1'>first</th>"
+            "<th class='num' data-col='11' data-num='1'>last</th>"
+        )
+    else:
+        header_cells = (
+            "<th data-col='0'>通道</th><th data-col='1'>报文</th><th data-col='2'>信号</th>"
+            "<th data-col='3'>单位</th><th class='num' data-col='4' data-num='1'>原始点数</th>"
+            "<th class='num' data-col='5' data-num='1'>min</th><th class='num' data-col='6' data-num='1'>max</th>"
+            "<th class='num' data-col='7' data-num='1'>峰峰值</th>"
+            "<th class='num' data-col='8' data-num='1'>mean</th>"
+            "<th class='num' data-col='9' data-num='1'>first</th><th class='num' data-col='10' data-num='1'>last</th>"
+        )
     return (
         "<div class='stats-bar'>"
         "<input id='statsSearch' class='search-input' type='search' placeholder='搜索通道 / 报文 / 信号 / 单位…'>"
         "<button id='exportStatsCsv' class='tool-btn' type='button'>导出统计 CSV</button>"
         "</div>"
         "<div class='table-wrap'><table id='statsTable' class='grid sortable'><thead><tr>"
-        "<th data-col='0'>通道</th><th data-col='1'>报文</th><th data-col='2'>信号</th>"
-        "<th data-col='3'>单位</th><th class='num' data-col='4' data-num='1'>原始点数</th>"
-        "<th class='num' data-col='5' data-num='1'>min</th><th class='num' data-col='6' data-num='1'>max</th>"
-        "<th class='num' data-col='7' data-num='1'>峰峰值</th>"
-        "<th class='num' data-col='8' data-num='1'>mean</th>"
-        "<th class='num' data-col='9' data-num='1'>first</th><th class='num' data-col='10' data-num='1'>last</th>"
-        "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>"
+        + header_cells
+        + "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>"
         "<p class='muted footnote'><strong>原始点数 / min / max / 峰峰值 / mean / first / last 全部来自全量原始数据</strong>，"
         "非抽稀估算（标注 * 的 mean 表示缺少全量均值字段，退回桶均值近似；点击列头可排序）。</p>")
 

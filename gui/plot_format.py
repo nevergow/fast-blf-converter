@@ -508,8 +508,10 @@ def _lookup_enum_label(value: float | None, meta: dict | None) -> str | None:
         f = float(factor) if factor is not None else 1.0
         o = float(offset) if offset is not None else 0.0
     except (TypeError, ValueError):
-        f, o = 1.0, 0.0
-    raw_f = (v - o) / f if (math.isfinite(f) and f != 0.0) else v
+        return None
+    if not math.isfinite(f) or f == 0.0:
+        return None
+    raw_f = (v - o) / f
     if not math.isfinite(raw_f):
         return None
     raw_i = int(round(raw_f))

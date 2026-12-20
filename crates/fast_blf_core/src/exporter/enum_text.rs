@@ -24,11 +24,10 @@ impl EnumLookup {
         if !phys.is_finite() {
             return None;
         }
-        let raw_f = if self.factor.is_finite() && self.factor != 0.0 {
-            (phys - self.offset) / self.factor
-        } else {
-            phys
-        };
+        if !self.factor.is_finite() || self.factor == 0.0 {
+            return None;
+        }
+        let raw_f = (phys - self.offset) / self.factor;
         if !raw_f.is_finite() {
             return None;
         }
@@ -223,4 +222,60 @@ pub(super) fn read_mask(reader: &mut (impl Read + Seek), offset: u64, len: usize
     reader.seek(SeekFrom::Start(offset)).and_then(|_| reader.read_exact(&mut bytes))
         .map_err(|err| CoreError::export_failed(format!("读取重采样临时掩码文件失败：{err}")))?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EnumLookup;
+    use std::collections::HashMap;
+
+    fn lookup(factor: f64, offset: f64, entries: &[(i64, &str)]) -> EnumLookup {
+        EnumLookup {
+            factor,
+            offset,
+            entries: entries.iter().map(|(raw, text)| (*raw, (*text).to_owned())).collect(),
+        }
+    }
+
+    #[test]
+    fn finite_nonzero_factor_keeps_scaling_offset_tolerance_and_negative_codes() {
+        let table = lookup(0.5, 10.0, &[(-1, "Neg"), (0, "Zero"), (2, "Two")]);
+        assert_eq!(table.lookup(9.5), Some("Neg"));
+        assert_eq!(table.lookup(10.0), Some("Zero"));
+        assert_eq!(table.lookup(11.0), Some("Two"));
+        // Physical values within 1e-3 raw units still snap to the integral state.
+        assert_eq!(table.lookup(10.0004), Some("Zero"));
+        assert_eq!(table.lookup(10.0011), None);
+        assert_eq!(table.lookup(10.5), None);
+        assert_eq!(table.lookup(f64::NAN), None);
+    }
+
+    #[test]
+    fn negative_finite_factor_is_inverted_for_lookup() {
+        let table = lookup(-2.0, 4.0, &[(-1, "Neg"), (2, "Two")]);
+        assert_eq!(table.lookup(0.0), Some("Two"));
+        assert_eq!(table.lookup(6.0), Some("Neg"));
+    }
+
+    #[test]
+    fn zero_or_non_finite_factor_never_guesses_a_state() {
+        let entries = [(0, "Zero"), (1, "One")];
+        for factor in [0.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let table = lookup(factor, 0.0, &entries);
+            assert_eq!(table.lookup(0.0), None, "factor={factor}");
+            assert_eq!(table.lookup(1.0), None, "factor={factor}");
+        }
+        let scaled = lookup(0.0, 10.0, &entries);
+        assert_eq!(scaled.lookup(0.0), None);
+        assert_eq!(scaled.lookup(10.0), None);
+        assert_eq!(scaled.lookup(10.5), None);
+    }
+
+    #[test]
+    fn missing_raw_code_stays_unresolved() {
+        let mut entries = HashMap::new();
+        entries.insert(0_i64, "Zero".to_owned());
+        let table = EnumLookup { factor: 1.0, offset: 0.0, entries };
+        assert_eq!(table.lookup(1.0), None);
+    }
 }
