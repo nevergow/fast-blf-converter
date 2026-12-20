@@ -73,11 +73,14 @@ fast_blf_core.convert(config: dict, progress_cb: Callable[[dict], None] | None =
 | `excel_row_limit` | `int` | 默认 `1_000_000`；xlsx 模式超过即降级 |
 | `memory_budget_mb` | `int` | 默认 `1536`。**两处生效**：① phase 1 分片缓冲达到该值即 flush 落盘；② **phase 2 宽表重采样的分配预算闸门**（v0.4.1）：估算峰值超过预算即返回 `BAD_CONFIG`，消息里给出 `t0/t1/duration_s/hz/G/S/est_mb/budget_mb` 与「降到多少 Hz」的建议，**绝不 abort** |
 | `gui_decode_milestones` | `bool` | **可选**，默认 `false`；GUI 转换单个 BLF 时显式开启帧数里程碑（见 §2），对 MDF 和多文件无效 |
+| `cancel_token` | `fast_blf_core.CancelToken \| None` | **可选**。每次转换创建一个新 token；其他线程可调用 `token.cancel()`。不要求传入或收到进度回调 |
 | `log_path` | `str \| None` | **可选**，默认 `None`（= 不写日志文件，行为与旧版一致）。给出时内核把 phase 2 预检行（`export phase2 wide-resample t0=… G=… S=… est_mb=…`）、phase 2 错误行、以及 Rust `panic` 的 `location/message` 追加写进该文件 |
 | `ffill` | `bool` | **兼容别名**（Step 14 起，等价于 `fill_policy="hold"`），默认 `false`。仅在 `split_by_message == false` 且 `resample_hz == None`（保持原始时序）时生效：对 outer join 后的宽表做前向填充 |
 | `fill_policy` | `str` | 填充策略：`none`（不填充，留空）\| `hold`（阶梯保持/ZOH：把最近一次**真实采样**保持到下一拍，**不造新值**）\| `linear`（线性插值：**会在两个真实采样点之间造出从未采样过的数值**）。**未显式给出时按路径取默认**：重采样网格路径（`resample_hz != None`）= `hold`；保持原始时序的宽表 = `none`（即 `ffill=false` 的现状）。`ffill=true` 等价于显式指定 `hold`。拆表模式下不生效（同一报文内周期一致、不产生跨信号空值）；宽表-原时序与宽表-网格按上述默认生效。**状态/枚举/计数类信号必须用 `hold`**——线性插值会把档位 1→2 插成 1.5、把累加计数插成小数。`none` 在网格路径上无意义（网格点必须有值）→ 按 `hold` 处理并记 `warnings` |
 | `ffill_max_gap_ms` | `float \| None` | 默认 `None`。仅 `hold` 生效：某行往前超过该毫秒数找不到新采样时**不再保持**，该行置空——防止"通信中断/丢帧"被旧值掩盖成"一直正常"。受影响行数按信号计入 `warnings` |
 | `time_format` | `str` | 时间列口径，默认 `"relative_s"`。取值：`relative_s`（相对秒，float）\| `relative_ms`（相对毫秒，float）\| `absolute`（`YYYY-MM-DD HH:MM:SS.ffffff` 字符串）\| `unix_s`（绝对秒，float）。列名统一保持 `timestamp` |
+
+`cancel()` 是幂等的协作取消请求，置位后不可重置。内核在准备、解码和导出检查点观察到请求时抛出以 `CANCELLED:` 开头的 `CoreError`；它不会撤销已经完成的转换。原有通过进度回调抛取消异常的用法仍受支持。
 
 **`time_format` 的语义（务必逐条实现，口径错了等于导出错数据）：**
 - `relative_s` / `relative_ms`：相对**本次任务全部输入文件中最早的时间戳**（全局基准 = 0）。单文件时等价于"相对测量开始"；多文件切片合并后仍保持单调递增。

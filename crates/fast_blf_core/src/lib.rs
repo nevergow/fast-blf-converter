@@ -184,7 +184,7 @@ pub struct ProgressThrottle {
     last_phase: AtomicU8,
     /// 回调异常等非致命告警，任务结束后并入 `warnings`。
     warnings: Mutex<Vec<String>>,
-    /// 用户取消标志：回调抛"取消"类异常时置位，phase 2 在行块边界检查。
+    /// 解码与导出共用的取消标志；可由任务 token 或进度回调置位。
     cancel: Arc<AtomicBool>,
     /// 已完成的文件数（phase 1）。
     files_done: AtomicU64,
@@ -210,12 +210,26 @@ impl ProgressThrottle {
         files_total: u64,
         bytes_total: u64,
     ) -> Self {
+        Self::with_cancel_flag(
+            callback,
+            files_total,
+            bytes_total,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    fn with_cancel_flag(
+        callback: Option<Py<PyAny>>,
+        files_total: u64,
+        bytes_total: u64,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             callback,
             last_emit: Mutex::new(None),
             last_phase: AtomicU8::new(0),
             warnings: Mutex::new(Vec::new()),
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel,
             files_done: AtomicU64::new(0),
             max_dispatched_p1: AtomicU64::new(0),
             files_total,
@@ -1192,6 +1206,16 @@ pub fn convert<'py>(
     let started = Instant::now();
 
     // ---------------- 手工提取 config（不使用 pythonize）----------------
+    let cancel_flag = config_optional::<Option<Py<decoder::cancel::CancelToken>>>(
+        config,
+        "cancel_token",
+        None,
+    )?
+    .map_or_else(
+        || Arc::new(AtomicBool::new(false)),
+        |token| token.bind(py).borrow().flag(),
+    );
+    decoder::cancel::check_preparation(&cancel_flag)?;
     let blf_paths: Vec<String> = config_required(config, "blf_paths")?;
     let dbc_raw: HashMap<u32, String> = config_required(config, "dbc_by_channel")?;
     let selected_raw: HashMap<String, HashMap<String, Vec<String>>> =
@@ -1410,6 +1434,7 @@ pub fn convert<'py>(
         }
         (plan, dbc_errors, dbc_notes, mdf_warns)
     });
+    decoder::cancel::check_preparation(&cancel_flag)?;
     if paths.iter().any(|p| mdf3::is_mdf3_path(p)) {
         let mdf_plans = py.detach(|| {
             let mut mdf_files = Vec::new();
@@ -1424,6 +1449,7 @@ pub fn convert<'py>(
             tmp.extend_messages(mdf3::build_mdf_message_plans(&mdf_files));
             tmp.filter(&selection).messages().cloned().collect::<Vec<_>>()
         });
+        decoder::cancel::check_preparation(&cancel_flag)?;
         plan.extend_messages(mdf_plans);
     }
     let dbc_error_reasons: BTreeMap<u32, String> = dbc_errors
@@ -1476,6 +1502,7 @@ pub fn convert<'py>(
     // 每文件的头部墙钟：`absolute` 需要它原样格式化；失败文件也照读（wall=None）。
     let file_timings: Vec<FileTiming> =
         py.detach(|| paths.iter().map(|path| read_file_timing(path)).collect());
+    decoder::cancel::check_preparation(&cancel_flag)?;
     if time_format == TimeFormat::Absolute {
         if let Some(missing) = file_timings.iter().find(|timing| timing.wall.is_none()) {
             return Err(CoreError::new(
@@ -1514,6 +1541,7 @@ pub fn convert<'py>(
 
     // ---------------- 重活：并行解码落分片 → 合并导出 → 清理 ----------------
     let outcome: Result<ConvertOutcome, CoreError> = py.detach(|| {
+        decoder::cancel::check_preparation(&cancel_flag)?;
         let sink = ShardSink::new(temp.clone())?;
 
         // 进度回调节流器：解码/导出期间由工作线程直接调用（GIL 串行化 + 50ms 节流），携带字节级进度。
@@ -1521,12 +1549,12 @@ pub fn convert<'py>(
             .iter()
             .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
             .sum();
-        let throttle = Arc::new(ProgressThrottle::with_total_bytes(
+        let throttle = Arc::new(ProgressThrottle::with_cancel_flag(
             progress_cb,
             total_files,
             total_bytes,
+            Arc::clone(&cancel_flag),
         ));
-        let cancel_flag = throttle.cancel_flag();
         let warnings: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let parallel_containers = paths.len() < rayon::current_num_threads().max(2);
 
@@ -1691,7 +1719,11 @@ pub fn convert<'py>(
             decode_enum_text,
             enum_tables,
         };
-        let export_result = export_with_runtime(&tables, &export_opts, &export_emit, &export_runtime);
+        let export_result = if cancel_flag.load(Ordering::Relaxed) {
+            Err(CoreError::cancelled("已取消：用户在导出前取消了任务"))
+        } else {
+            export_with_runtime(&tables, &export_opts, &export_emit, &export_runtime)
+        };
 
         // 只删本次任务专属的 run_<pid>_<nonce> 子目录，彻底隔离并清理（绝不影响并发实例或用户外层文件）。
         let _ = std::fs::remove_dir_all(sink.run_dir());
@@ -2009,6 +2041,7 @@ fn fast_blf_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(convert, m)?)?;
     m.add_function(wrap_pyfunction!(series_for_plot, m)?)?;
     m.add_function(wrap_pyfunction!(open_plot_session, m)?)?;
+    m.add_class::<decoder::cancel::CancelToken>()?;
     m.add("CoreError", m.py().get_type::<CoreErrorPy>())?;
     Ok(())
 }

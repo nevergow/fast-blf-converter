@@ -57,10 +57,14 @@ class Worker(QThread):
         #: 内核异常的稳定错误码（如 CACHE_BUDGET_EXCEEDED / CANCELLED），供预览窗口/状态区区分处理。
         self.error_code: str | None = None
         self._cancelled = False
+        token_type = getattr(core, "CancelToken", None) if mode == "convert" else None
+        self._cancel_token = token_type() if token_type is not None else None
 
     def cancel(self) -> None:
-        """请求取消：通过 progress 回调协作中断 Rust 解码与合并阶段。"""
+        """请求取消；转换直接通知内核，旧内核及其他任务保留回调路径。"""
         self._cancelled = True
+        if self._cancel_token is not None:
+            self._cancel_token.cancel()
 
     def _progress_bridge(self, payload: dict) -> None:
         """运行在 Rust 工作线程：只允许 emit，禁止触碰任何控件。"""
@@ -100,6 +104,8 @@ class Worker(QThread):
                 paths = config.get("blf_paths") or []
                 if self.mode == "convert" and len(paths) == 1 and str(paths[0]).lower().endswith(".blf"):
                     config = {**config, "gui_decode_milestones": True}
+                if self._cancel_token is not None:
+                    config = {**config, "cancel_token": self._cancel_token}
                 report = core.convert(config, self._progress_bridge)
         except BaseException as exc:  # noqa: BLE001 - pyo3 PanicException 是 BaseException 子类
             # Step 22：``pyo3_runtime.PanicException`` 不走 ``Exception``，必须抓 BaseException，

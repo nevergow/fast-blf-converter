@@ -36,6 +36,7 @@ use crate::dbc_norm::normalize_dbc_bytes;
 use crate::error::CoreError;
 use crate::fast_blf;
 
+pub(crate) mod cancel;
 pub(crate) mod progress;
 use self::progress::{DecodeProgress, Dispatch};
 
