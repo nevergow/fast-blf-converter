@@ -150,6 +150,7 @@ try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path �
         run_selftest_plot,
         run_selftest_plot_perf,
     )
+    from dbc_filter import DbcFilterButton, DbcFilterControls, DbcFilterMode
     from signal_tree import (
         CH_ROLE,
         DBC_PATH_ROLE,
@@ -275,6 +276,7 @@ except ImportError:  # 作为包导入（gui.main）时
         run_selftest_plot,
         run_selftest_plot_perf,
     )
+    from gui.dbc_filter import DbcFilterButton, DbcFilterControls, DbcFilterMode
     from gui.signal_tree import (
         CH_ROLE,
         DBC_PATH_ROLE,
@@ -1293,25 +1295,23 @@ class MainWindow(QMainWindow):
         seg_row.setContentsMargins(2, 2, 2, 2)
         seg_row.setSpacing(2)
 
-        self.btn_preview_flt_all = QToolButton(seg_bar)
+        self.btn_preview_flt_all = DbcFilterButton(seg_bar)
         self.btn_preview_flt_all.setObjectName("filterSegBtn")
         self.btn_preview_flt_all.setText("全部")
         self.btn_preview_flt_all.setCheckable(True)
-        self.btn_preview_flt_all.setChecked(True)
         self.btn_preview_flt_all.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_preview_flt_all.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         seg_row.addWidget(self.btn_preview_flt_all, 1)
 
-        self.preview_btn_hide_zero = QToolButton(seg_bar)
+        self.preview_btn_hide_zero = DbcFilterButton(seg_bar)
         self.preview_btn_hide_zero.setObjectName("filterSegBtn")
         self.preview_btn_hide_zero.setText("有数据")
         self.preview_btn_hide_zero.setCheckable(True)
         self.preview_btn_hide_zero.setCursor(Qt.CursorShape.PointingHandCursor)
         self.preview_btn_hide_zero.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.preview_btn_hide_zero.setToolTip("仅显示当前 BLF 中出现过的报文（隐藏 0 帧）")
         seg_row.addWidget(self.preview_btn_hide_zero, 1)
 
-        self.preview_btn_only_checked = QToolButton(seg_bar)
+        self.preview_btn_only_checked = DbcFilterButton(seg_bar)
         self.preview_btn_only_checked.setObjectName("filterSegBtn")
         self.preview_btn_only_checked.setText("已选 · 0")
         self.preview_btn_only_checked.setCheckable(True)
@@ -1503,23 +1503,21 @@ class MainWindow(QMainWindow):
         c_seg_row.setContentsMargins(2, 2, 2, 2)
         c_seg_row.setSpacing(2)
 
-        self.btn_convert_flt_all = QToolButton(c_seg)
+        self.btn_convert_flt_all = DbcFilterButton(c_seg)
         self.btn_convert_flt_all.setObjectName("filterSegBtn")
         self.btn_convert_flt_all.setText("全部")
         self.btn_convert_flt_all.setCheckable(True)
-        self.btn_convert_flt_all.setChecked(True)
         self.btn_convert_flt_all.setCursor(Qt.CursorShape.PointingHandCursor)
         c_seg_row.addWidget(self.btn_convert_flt_all, 0)
 
-        self.btn_hide_zero = QToolButton(c_seg)
+        self.btn_hide_zero = DbcFilterButton(c_seg)
         self.btn_hide_zero.setObjectName("filterSegBtn")
         self.btn_hide_zero.setText("有数据")
         self.btn_hide_zero.setCheckable(True)
         self.btn_hide_zero.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_hide_zero.setToolTip("仅显示当前 BLF 中有帧数的报文")
         c_seg_row.addWidget(self.btn_hide_zero, 0)
 
-        self.btn_only_checked = QToolButton(c_seg)
+        self.btn_only_checked = DbcFilterButton(c_seg)
         self.btn_only_checked.setObjectName("filterSegBtn")
         self.btn_only_checked.setText("已选 · 0")
         self.btn_only_checked.setCheckable(True)
@@ -2721,30 +2719,6 @@ class MainWindow(QMainWindow):
             finally:
                 tile.blockSignals(False)
 
-    def _on_filter_all_clicked(self) -> None:
-        if self._filter_sync_guard:
-            return
-        self._filter_sync_guard = True
-        try:
-            for btn in (self.btn_hide_zero, self.btn_only_checked,
-                        self.preview_btn_hide_zero, self.preview_btn_only_checked):
-                btn.blockSignals(True)
-                btn.setChecked(False)
-                btn.blockSignals(False)
-            self._sync_filter_seg_all()
-        finally:
-            self._filter_sync_guard = False
-        self._apply_search_filter()
-
-    def _sync_filter_seg_all(self) -> None:
-        is_all = not (self.btn_hide_zero.isChecked() or self.btn_only_checked.isChecked())
-        for btn in (getattr(self, "btn_preview_flt_all", None),
-                    getattr(self, "btn_convert_flt_all", None)):
-            if btn is not None:
-                btn.blockSignals(True)
-                btn.setChecked(is_all)
-                btn.blockSignals(False)
-
     def _toggle_preview_sidebar(self) -> None:
         self._set_preview_sidebar_open(not self._preview_sidebar_open, animate=True)
 
@@ -3187,12 +3161,12 @@ class MainWindow(QMainWindow):
 
         self.preview_btn_add_dbc.clicked.connect(self.add_dbc_quick_dialog)
         self.preview_search_edit.textChanged.connect(self._on_preview_search_changed)
-        if hasattr(self, "btn_preview_flt_all"):
-            self.btn_preview_flt_all.clicked.connect(self._on_filter_all_clicked)
-        if hasattr(self, "btn_convert_flt_all"):
-            self.btn_convert_flt_all.clicked.connect(self._on_filter_all_clicked)
-        self.preview_btn_only_checked.toggled.connect(self._on_preview_only_checked_toggled)
-        self.preview_btn_hide_zero.toggled.connect(self._on_preview_hide_zero_toggled)
+        self._dbc_filter_controls = DbcFilterControls(
+            self.signal_proxy,
+            (self.btn_preview_flt_all, self.preview_btn_hide_zero, self.preview_btn_only_checked),
+            (self.btn_convert_flt_all, self.btn_hide_zero, self.btn_only_checked),
+        )
+        self.signal_proxy.filter_mode_changed.connect(self._refresh_dbc_filter_view)
         self.preview_btn_rescan.clicked.connect(self._toggle_parse_dbc)
         self.btn_queue_parse_toggle.clicked.connect(self._toggle_parse_blf)
         self.btn_convert_dbc_parse.clicked.connect(self._toggle_parse_dbc)
@@ -3263,8 +3237,6 @@ class MainWindow(QMainWindow):
         self.btn_add_blf_dashed.clicked.connect(self.add_blf_dialog)
 
         self.search_edit.textChanged.connect(self._on_search_changed)
-        self.btn_only_checked.toggled.connect(self._on_filter_chip_toggled)
-        self.btn_hide_zero.toggled.connect(self._on_filter_chip_toggled)
         self.btn_add_channel.clicked.connect(self.add_channel_dialog)
         self._act_expand_all.triggered.connect(self.signal_view.expandAll)
         self._act_collapse_all.triggered.connect(self._collapse_to_channels)
@@ -3586,7 +3558,7 @@ class MainWindow(QMainWindow):
             return
         files = len(self.entries)
         if checked is None:
-            checked, _total = self._visible_signal_states()
+            checked = len(self._checked_keys_cache or ())
         fmt = FORMAT_CHOICES[max(0, self.combo_format.currentIndex())][1].upper()
         split_txt = "按报文拆表" if self.chk_split.isChecked() else "单张宽表"
         lines = [f"{files} 个 BLF 文件 · 已选 {checked} 个信号", f"{fmt} · {split_txt}"]
@@ -4540,10 +4512,8 @@ class MainWindow(QMainWindow):
 
     def _upsert_dbc_node(self, channel: int, path: str, status: str) -> QStandardItem:
         """在通道下插入/更新唯一的 DBC 节点。"""
+        self._remove_dbc_nodes(channel)
         channel_item = self._channel_item(channel)
-        for row in range(channel_item.rowCount() - 1, -1, -1):
-            if channel_item.child(row).data(NODE_ROLE) == NODE_DBC:
-                channel_item.takeRow(row)
         node = self._make_node(f"{os.path.basename(path)}   {status}", NODE_DBC,
                                os.path.basename(path), f"{path}\n{status}",
                                checkable=False, channel=channel, dbc_path=path)
@@ -4986,8 +4956,7 @@ class MainWindow(QMainWindow):
             self._checks_guard = prev
             if paused_updates:
                 self.signal_view.setUpdatesEnabled(True)
-        if self.signal_proxy._only_checked:  # noqa: SLF001
-            self.signal_proxy.invalidateFilter()
+        self.signal_proxy.refresh_checked_rows()
         self._sync_select_all_checkbox()
         self._refresh_action_state()
 
@@ -5626,6 +5595,7 @@ class MainWindow(QMainWindow):
                 if self._is_checkable(item) and item.checkState() == Qt.CheckState.Checked
             }
         self._cascade_checks()
+        self.signal_proxy.refresh_checked_rows()
         self._refresh_dbc_label()
         self._sync_select_all_checkbox()
         self._sync_selected_panel()
@@ -5841,7 +5811,7 @@ class MainWindow(QMainWindow):
                         item["is_fd"] = bool(bm.get("is_fd", item.get("is_fd", False)))
                         messages_out.append(item)
                     elif dm is not None:
-                        messages_out.append(dict(dm))
+                        messages_out.append(dict(dm, frame_count=0))
                     elif bm is not None:
                         messages_out.append(dict(bm))
             merged[str(ch)] = {
@@ -6388,16 +6358,13 @@ class MainWindow(QMainWindow):
         finally:
             self._checks_guard = previous
             self.signal_view.setUpdatesEnabled(True)
-        self.signal_view.expandToDepth(0)
-        for channel in sorted(self._collect_dbc_by_channel()):
-            self._reveal_dbc_node(channel)
         if hasattr(self, "preview_workspace") and self.preview_workspace.has_data():
             self._sync_plot_state_to_tree(
                 self.preview_workspace.visible_keys(),
                 self.preview_workspace.colors_by_key(),
             )
         self._refresh_dbc_label()
-        self._sync_select_all_checkbox()
+        self._refresh_dbc_filter_view()
         self._sync_selected_panel()
         self._refresh_frequent_suggestions()
 
@@ -6422,50 +6389,10 @@ class MainWindow(QMainWindow):
         self._search_timer.start()
 
     def _apply_search_filter(self) -> None:
-        text = self.search_edit.text()
-        self.signal_proxy.set_keyword(text)
-        if self.signal_proxy.has_active_filter():
-            self.signal_view.expandAll()
-        else:
-            self.signal_view.collapseAll()
-            self.signal_view.expandToDepth(0)
-            for channel in sorted(self._collect_dbc_by_channel()):
-                self._reveal_dbc_node(channel)
-        self._sync_select_all_checkbox()
+        self.signal_proxy.set_keyword(self.search_edit.text())
+        self._refresh_dbc_filter_view()
 
-    def _on_preview_only_checked_toggled(self, checked: bool) -> None:
-        if self._filter_sync_guard:
-            return
-        self._filter_sync_guard = True
-        try:
-            self.btn_only_checked.setChecked(bool(checked))
-        finally:
-            self._filter_sync_guard = False
-        self._on_filter_chip_toggled(checked)
-
-    def _on_preview_hide_zero_toggled(self, checked: bool) -> None:
-        if self._filter_sync_guard:
-            return
-        self._filter_sync_guard = True
-        try:
-            self.btn_hide_zero.setChecked(bool(checked))
-        finally:
-            self._filter_sync_guard = False
-        self._on_filter_chip_toggled(checked)
-
-    def _on_filter_chip_toggled(self, _checked: bool) -> None:
-        if not self._filter_sync_guard:
-            self._filter_sync_guard = True
-            try:
-                if hasattr(self, "preview_btn_only_checked"):
-                    self.preview_btn_only_checked.setChecked(self.btn_only_checked.isChecked())
-                if hasattr(self, "preview_btn_hide_zero"):
-                    self.preview_btn_hide_zero.setChecked(self.btn_hide_zero.isChecked())
-            finally:
-                self._filter_sync_guard = False
-        self._sync_filter_seg_all()
-        self.signal_proxy.set_only_checked(self.btn_only_checked.isChecked())
-        self.signal_proxy.set_hide_zero_frame(self.btn_hide_zero.isChecked())
+    def _refresh_dbc_filter_view(self) -> None:
         if self.signal_proxy.has_active_filter():
             self.signal_view.expandAll()
         else:
@@ -6973,8 +6900,7 @@ class MainWindow(QMainWindow):
             self._selected_order = rest[:insert_row] + matched + rest[insert_row:]
         else:
             self._selected_order = rest + matched
-        if self.signal_proxy._only_checked:  # noqa: SLF001
-            self.signal_proxy.invalidateFilter()
+        self.signal_proxy.refresh_checked_rows()
         self._sync_select_all_checkbox()
         self._refresh_action_state()
 
@@ -7060,8 +6986,7 @@ class MainWindow(QMainWindow):
             self._checks_guard = False
         self._selected_order = [k for k in self._selected_order if k not in remove_set]
         self._cascade_checks()
-        if self.signal_proxy._only_checked:  # noqa: SLF001
-            self.signal_proxy.invalidateFilter()
+        self.signal_proxy.refresh_checked_rows()
         self._sync_select_all_checkbox()
         self._refresh_action_state()
         self._sync_preview_after_batch_check(changed_keys=list(remove_set), checked=False)
@@ -7095,8 +7020,7 @@ class MainWindow(QMainWindow):
                 if k in prev_vis:
                     self._pre_load_visible[k] = prev_vis[k]
             self._cascade_checks()
-            if self.signal_proxy._only_checked:  # noqa: SLF001
-                self.signal_proxy.invalidateFilter()
+            self.signal_proxy.refresh_checked_rows()
             self._sync_select_all_checkbox()
             self._refresh_action_state()
             self._sync_preview_after_batch_check(changed_keys=list(removed_ordered), checked=True)
@@ -7246,10 +7170,8 @@ class MainWindow(QMainWindow):
         if not proxy_idx.isValid():
             # 清除过滤以确保节点可见
             self.search_edit.clear()
-            if self.btn_only_checked.isChecked():
-                self.btn_only_checked.setChecked(False)
-            if self.btn_hide_zero.isChecked():
-                self.btn_hide_zero.setChecked(False)
+            self._search_timer.stop()
+            self.signal_proxy.set_filter_mode(DbcFilterMode.ALL)
             self._apply_search_filter()
             proxy_idx = self.signal_proxy.mapFromSource(src_idx)
         if not proxy_idx.isValid():
@@ -7284,8 +7206,7 @@ class MainWindow(QMainWindow):
                 parent = parent.parent()
         finally:
             self._checks_guard = False
-        if self.signal_proxy._only_checked:  # noqa: SLF001
-            self.signal_proxy.invalidateFilter()
+        self.signal_proxy.refresh_checked_rows()
         self._sync_select_all_checkbox()
         self._refresh_action_state()
 
@@ -7374,7 +7295,7 @@ class MainWindow(QMainWindow):
         return checked, len(signals)
 
     def _sync_select_all_checkbox(self) -> None:
-        """把树里可见信号的勾选态映射到三态复选框与「已选 · N」筛选胶囊。"""
+        """全选只看可见项；两栏「已选」显示全局已勾选信号数。"""
         checkbox = getattr(self, "chk_select_all", None)
         checked, total = self._visible_signal_states()
         if checkbox is not None:
@@ -7391,11 +7312,9 @@ class MainWindow(QMainWindow):
                 i18n.set_text(checkbox, f"全选（{checked}/{total}）")
             finally:
                 checkbox.blockSignals(False)
-        for chip_name in ("btn_only_checked", "preview_btn_only_checked"):
-            chip = getattr(self, chip_name, None)
-            if chip is not None:
-                i18n.set_text(chip, f"已选 · {checked}")
-        self._sync_export_estimate(checked=checked)
+        global_checked = len(self._checked_keys_cache or ())
+        self._dbc_filter_controls.set_selected_count(global_checked)
+        self._sync_export_estimate(checked=global_checked)
 
     def _set_visible_checked(self, checked: bool) -> None:
         """只修改当前可见叶子信号的勾选态，然后向上重算父节点三态（绝不误伤隐藏信号）。"""
@@ -7410,8 +7329,7 @@ class MainWindow(QMainWindow):
         finally:
             self._checks_guard = False
         self._cascade_checks()
-        if self.signal_proxy._only_checked:  # noqa: SLF001
-            self.signal_proxy.invalidateFilter()
+        self.signal_proxy.refresh_checked_rows()
         self._sync_select_all_checkbox()
         self._refresh_action_state()
         self._sync_preview_after_batch_check(changed_keys=changed_keys, checked=bool(checked))
@@ -7550,6 +7468,7 @@ class MainWindow(QMainWindow):
         finally:
             self._checks_guard = False
         self._cascade_checks()
+        self.signal_proxy.refresh_checked_rows()
         self._sync_select_all_checkbox()
         self._notify("已清空全部勾选（此时启动转换将不会导出任何信号）")
         self._refresh_action_state()

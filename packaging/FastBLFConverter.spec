@@ -57,6 +57,7 @@ a = Analysis(
         "i18n",
         "blf_widgets",
         "signal_tree",
+        "dbc_filter",
         "main_worker",
         "main_dialogs",
         "theme_loader",

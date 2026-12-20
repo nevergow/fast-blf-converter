@@ -19,10 +19,12 @@ from PySide6.QtWidgets import QAbstractItemView, QTreeView, QWidget
 try:
     from blf_widgets import _is_log_file  # type: ignore
     from check_delegate import CheckStateDelegate, PLOT_VIS_ROLE  # type: ignore
+    from dbc_filter import DbcFilterMode
     from plot_format import SIGNAL_DRAG_MIME  # type: ignore
 except ImportError:
     from gui.blf_widgets import _is_log_file  # type: ignore
     from gui.check_delegate import CheckStateDelegate, PLOT_VIS_ROLE  # type: ignore
+    from gui.dbc_filter import DbcFilterMode
     from gui.plot_format import SIGNAL_DRAG_MIME  # type: ignore
 
 NODE_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -39,7 +41,9 @@ NODE_CHANNEL, NODE_DBC, NODE_MESSAGE, NODE_SIGNAL = "channel", "dbc", "message",
 
 
 class SignalFilterProxy(QSortFilterProxyModel):
-    """支持多关键词 AND 搜索（命中祖先自动展示全部后代）、只看已选、隐藏0帧。"""
+    """多关键词 AND 搜索独立于互斥的全部 / 有数据 / 已选模式。"""
+
+    filter_mode_changed = Signal(object)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -47,8 +51,7 @@ class SignalFilterProxy(QSortFilterProxyModel):
         self.setRecursiveFilteringEnabled(False)
         self._keyword = ""
         self._terms: list[str] = []
-        self._only_checked = False
-        self._hide_zero_frame = False
+        self._filter_mode = DbcFilterMode.ALL
 
     def _refilter(self) -> None:
         if hasattr(self, "beginFilterChange") and hasattr(self, "endFilterChange"):
@@ -66,20 +69,35 @@ class SignalFilterProxy(QSortFilterProxyModel):
     def keyword(self) -> str:
         return self._keyword
 
-    def set_only_checked(self, enabled: bool) -> None:
-        flag = bool(enabled)
-        if self._only_checked != flag:
-            self._only_checked = flag
+    @property
+    def filter_mode(self) -> DbcFilterMode:
+        return self._filter_mode
+
+    def set_filter_mode(self, mode: DbcFilterMode) -> None:
+        if mode is not self._filter_mode:
+            self._filter_mode = mode
             self._refilter()
+            self.filter_mode_changed.emit(mode)
+
+    def set_only_checked(self, enabled: bool) -> None:
+        if enabled:
+            self.set_filter_mode(DbcFilterMode.SELECTED)
+        elif self._filter_mode is DbcFilterMode.SELECTED:
+            self.set_filter_mode(DbcFilterMode.ALL)
 
     def set_hide_zero_frame(self, enabled: bool) -> None:
-        flag = bool(enabled)
-        if self._hide_zero_frame != flag:
-            self._hide_zero_frame = flag
+        if enabled:
+            self.set_filter_mode(DbcFilterMode.HAS_DATA)
+        elif self._filter_mode is DbcFilterMode.HAS_DATA:
+            self.set_filter_mode(DbcFilterMode.ALL)
+
+    def refresh_checked_rows(self) -> None:
+        # A changed leaf can also change whether any of its ancestors are shown.
+        if self._filter_mode is DbcFilterMode.SELECTED:
             self._refilter()
 
     def has_active_filter(self) -> bool:
-        return bool(self._terms or self._only_checked or self._hide_zero_frame)
+        return bool(self._terms) or self._filter_mode is not DbcFilterMode.ALL
 
     def _matches_text(self, index: QModelIndex) -> bool:
         if not self._terms:
@@ -99,26 +117,17 @@ class SignalFilterProxy(QSortFilterProxyModel):
 
     def _passes_node_filters(self, index: QModelIndex) -> bool:
         kind = index.data(NODE_ROLE)
-        if self._hide_zero_frame:
+        if self._filter_mode is DbcFilterMode.HAS_DATA:
             if kind == NODE_MESSAGE:
-                frames = index.data(MSG_FRAMES_ROLE)
-                if frames is not None and int(frames) <= 0:
-                    return False
+                return int(index.data(MSG_FRAMES_ROLE) or 0) > 0
             elif kind == NODE_SIGNAL:
-                parent = index.parent()
-                if parent.isValid() and parent.data(NODE_ROLE) == NODE_MESSAGE:
-                    frames = parent.data(MSG_FRAMES_ROLE)
-                    if frames is not None and int(frames) <= 0:
-                        return False
-        if self._only_checked:
+                return int(index.parent().data(MSG_FRAMES_ROLE) or 0) > 0
+        if self._filter_mode is DbcFilterMode.SELECTED:
             if kind == NODE_SIGNAL:
                 state = index.data(Qt.ItemDataRole.CheckStateRole)
-                if state != Qt.CheckState.Checked:
-                    return False
+                return state in (Qt.CheckState.Checked.value, Qt.CheckState.Checked)
             elif kind == NODE_MESSAGE and self.sourceModel().rowCount(index) == 0:
-                state = index.data(Qt.ItemDataRole.CheckStateRole)
-                if state != Qt.CheckState.Checked:
-                    return False
+                return False  # Raw message rows are not DBC signal selections.
         return True
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:  # noqa: N802
@@ -143,7 +152,7 @@ class SignalFilterProxy(QSortFilterProxyModel):
         if any(self.filterAcceptsRow(row, index) for row in range(row_count)):
             return True
         # 无筛选开关（只看已选/隐藏0帧）时，无子节点的通道/DBC自身命中关键词仍保留
-        if not self._only_checked and not self._hide_zero_frame and self._terms:
+        if self._filter_mode is DbcFilterMode.ALL and self._terms:
             return self._matches_text(index) or self._ancestor_matches_text(index)
         return False
 

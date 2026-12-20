@@ -186,6 +186,8 @@ ZH_TO_EN: dict[str, str] = {
     "折叠全部": "Collapse All",
     "重新扫描": "Rescan Files",
     "仅显示有数据": "Active Only",
+    "仅显示当前日志中有实际帧数据的信号": "Show only signals with actual frames in the current log",
+    "仅显示已勾选的信号": "Show only checked signals",
     "常用信号": "Frequent",
     "选择多个 .blf 文件加入队列（Ctrl+O），或直接拖入窗口": "Add .blf / .dat files (Ctrl+O) or drop into window",
     "开始解析 BLF 文件（手动触发，可与 DBC 并行）": "Scan log files",
