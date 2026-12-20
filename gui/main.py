@@ -1039,6 +1039,9 @@ class MainWindow(QMainWindow):
         ws.btn_export.setFixedHeight(29)
         self._topbar_preview_actions_layout.addWidget(ws.btn_export, 0)
 
+        ws.btn_legend.setParent(self._topbar_preview_actions)
+        self._topbar_preview_actions_layout.addWidget(ws.btn_legend, 0)
+
     def _build_preview_page(self, parent: QWidget) -> QWidget:
         """预览工作区：左右可拖拽分栏；左侧为 BLF 文件 / DBC 信号 / 已选信号 三段可拖拽竖分栏。"""
         page = QWidget(parent)
