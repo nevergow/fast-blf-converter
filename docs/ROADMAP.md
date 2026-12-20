@@ -1,7 +1,7 @@
 # Fast BLF Converter 开发任务清单 / Roadmap
 
 > 本文是当前这轮「Bug 修复 + 性能优化 + UI 升级 + AI 接口」需求的持久任务清单（TODO），
-> 供下一位 Agent 直接续做。状态快照：2026-12-20 19:30 CST。
+> 供下一位 Agent 直接续做。状态快照：2026-12-20 23:52 CST。
 >
 > 相关文件：
 > - 编码规范：`docs/CODING_AGENT.md`（模块拆分、双模式导入、spec 登记、测试/构建纪律）
@@ -15,7 +15,7 @@
 |---|---|---|
 | 第 0 阶段（追加） | 进度回调里程碑、转换独立取消 | [x] 已完成并提交 |
 | 第一阶段 | 4 个 Bug 修复 | [x] 已完成并提交（main `533202f`，未 push） |
-| 第二阶段 | 性能基线 + 4 项优化 + 复测 | [~] 进行中（压测数据与 Rust 计时完成，GUI 基线未跑通；未提交） |
+| 第二阶段 | 性能基线 + 4 项优化 + 复测 | [~] 进行中（2.0 基线已完成并提交 `f2e9f65`，下一步 2.1） |
 | 第三阶段 | 9 项 UI 交互升级/新功能 | [ ] 未开始 |
 | 第四阶段 | AI CLI / SKILL / MCP / 测试 | [ ] 未开始 |
 
@@ -69,12 +69,12 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
 
 ## 第二阶段：多信号 + 长时长渲染与交互性能优化（进行中）
 
-- [~] 2.0 基线压测（至少 20–30 信号、数百万帧；监控内存峰值；统计缩放/平移/移动游标三段耗时 ms 与 FPS 估算）
+- [x] 2.0 基线压测（至少 20–30 信号、数百万帧；监控内存峰值；统计缩放/平移/移动游标三段耗时 ms 与 FPS 估算）
   - [x] 2.0a 合成数据：24 信号、2,400,000 真实 CAN 帧、已知单帧电压/电流尖峰与黄金校验器
-    - `tests/make_plot_perf_fixture.py`、`tests/test_plot_perf_fixture.py`（未提交）
+    - `tests/make_plot_perf_fixture.py`、`tests/test_plot_perf_fixture.py`
     - 数据独立核验：6 ID × 400,000 帧、时长 ~3999.998s、raw ±30000（±300V/±30A）
-  - [x] 2.0b Rust 计时探针（未提交）：`perf_timing.rs` + `plot_session/mod.rs`；`FBLF_PLOT_PERF=1` 时 `view()` 返回 `_perf_ns.rust_query` / `_perf_ns.pyo3_transfer`；默认不影响 payload
-  - [ ] 2.0c GUI 基准驱动：**未通过/草稿** `tests/bench_plot_perf.py`（不能 monkeypatch 只读 `PlotSession.view`；引用不存在的 `session.raw_extrema`；未产出基线 JSON）；需重写并跑出真实 zoom/pan/cursor 三段耗时、RSS 峰值、FPS 估算、尖峰校验
+  - [x] 2.0b Rust 计时探针：`perf_timing.rs` + `plot_session/mod.rs`；`FBLF_PLOT_PERF=1` 时 `view()` 返回 `_perf_ns.rust_query` / `_perf_ns.pyo3_transfer`；默认不影响 payload
+  - [x] 2.0c GUI 基准驱动：`tests/bench_plot_perf.py`、`tests/test_plot_perf_benchmark.py`、`docs/performance/baseline.json`；主窗口真实控件和原生会话；2.4M 帧、24 信号、各交互 20 次、24/24 黄金尖峰（全域和窄窗）通过；峰值 RSS 338.0 MiB；Rust 198 + ignored 4、Pytest 100、Acceptance 56、9 项离屏自检全部通过。提交 `f2e9f65`。完整数据见 JSON，日志见 HANDOFF。
   - 三段统计口径：
     1. Rust 侧 query/金字塔降采样耗时（`plot_session` / `pyramid.rs`）
     2. Rust→Python 数据转换与传输耗时
@@ -161,7 +161,6 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
 
 ## 当前下一步（给接手的 Agent）
 
-1. 先读 `docs/HANDOFF.md` 和本文件，确认 worktree `/Users/wuzeqin/.hermes/cache/scratch/blf-review.ytQB08/tree` 的 5 个未提交文件（压测 fixture + Rust 计时 + 草稿 bench）。
-2. 修好 `tests/bench_plot_perf.py`（重写，不要 monkeypatch 只读 `PlotSession.view`，不要用不存在的 `raw_extrema`），跑 2.4M 帧真实 GUI 基线并保存 JSON。
-3. 完成 2.1–2.5 逐项优化与复测，每项独立 commit。
-4. 依次完成第三阶段 9 项、第四阶段 4.1–4.7，最终全套复验并更新本清单与 handoff。
+1. 在当前主仓 `main` 继续，从 2.1 视口裁剪开始。2.0 的全部代码和真实基线已提交，旧 scratch worktree 的原始草稿保留。
+2. 依次完成 2.1–2.5；每项独立实现、补测试、全套通过、提交并更新记录。
+3. 依次完成第三阶段 9 项、第四阶段 4.1–4.7，最终全套复验。
