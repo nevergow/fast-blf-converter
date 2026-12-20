@@ -49,8 +49,8 @@ pub use error::{
 };
 pub use exporter::{
     catch_export_panic, export, export_with_runtime, materialize_computed_shards, EnumLookup,
-    ExportFormat, ExportOptions, ExportPanicContext, ExportReport, ExportRuntime, FillPolicy,
-    TableResult, TimeFormat,
+    EnumTables, ExportFormat, ExportOptions, ExportPanicContext, ExportReport, ExportRuntime,
+    FillPolicy, TableResult, TimeFormat,
 };
 
 // ---------------------------------------------------------------------------
@@ -300,9 +300,15 @@ impl ProgressThrottle {
                 let sd = PyDict::new(py);
                 sd.set_item("key", &s.key)?;
                 sd.set_item("channel", s.channel)?;
+                sd.set_item("frame_id", s.frame_id)?;
                 sd.set_item("message", &s.message)?;
                 sd.set_item("signal", &s.signal)?;
                 sd.set_item("unit", &s.unit)?;
+                if let Some(signal) = &s.enum_signal {
+                    set_enum_values(py, &sd, &signal.enum_values)?;
+                    sd.set_item("factor", signal.factor)?;
+                    sd.set_item("offset", signal.offset)?;
+                }
                 let t_vec: Vec<f64> = s.t.iter().map(|&v| convert_t(v)).collect();
                 sd.set_item("t", t_vec)?;
                 sd.set_item("min", &s.min)?;
@@ -1685,23 +1691,6 @@ pub fn convert<'py>(
                 });
             }
         }
-        let mut enum_tables: HashMap<(u32, String, String), EnumLookup> = HashMap::new();
-        if decode_enum_text {
-            for msg in plan.messages() {
-                for sig in &msg.signals {
-                    if !sig.enum_values.is_empty() {
-                        enum_tables.insert(
-                            (msg.channel, msg.name.clone(), sig.name.clone()),
-                            EnumLookup {
-                                factor: sig.factor,
-                                offset: sig.offset,
-                                entries: sig.enum_values.iter().cloned().collect(),
-                            },
-                        );
-                    }
-                }
-            }
-        }
         let export_emit = |payload: Progress| {
             throttle.emit(payload);
         };
@@ -1717,7 +1706,7 @@ pub fn convert<'py>(
             time_start_abs_s,
             time_end_abs_s,
             decode_enum_text,
-            enum_tables,
+            enum_tables: exporter::build_enum_tables(&plan, decode_enum_text),
         };
         let export_result = if cancel_flag.load(Ordering::Relaxed) {
             Err(CoreError::cancelled("已取消：用户在导出前取消了任务"))
@@ -1883,10 +1872,15 @@ pub fn series_for_plot<'py>(
     let series_list = PyList::empty(py);
     for s in &out.series {
         let item = PyDict::new(py);
+        item.set_item("key", &s.key)?;
         item.set_item("channel", s.channel)?;
+        item.set_item("frame_id", s.frame_id)?;
         item.set_item("message", &s.message)?;
         item.set_item("signal", &s.signal)?;
         item.set_item("unit", s.unit.as_deref())?;
+        if let Some(dbc_enum) = &s.dbc_enum {
+            dbc_enum.write_python(py, &item)?;
+        }
         item.set_item("count", s.count)?;
         item.set_item("t", PyList::new(py, s.t.iter().copied())?)?;
         item.set_item("min", PyList::new(py, s.min.iter().copied())?)?;

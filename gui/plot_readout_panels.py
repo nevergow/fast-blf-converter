@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 try:
     import icons as ui_icons  # type: ignore
     import theme_tokens  # type: ignore
+    from plot_enum import tooltip_text  # type: ignore
     from plot_format import (  # type: ignore
         _finite,
         _fmt_num,
@@ -37,6 +38,7 @@ try:
 except ImportError:
     from gui import icons as ui_icons  # type: ignore
     from gui import theme_tokens  # type: ignore
+    from gui.plot_enum import tooltip_text  # type: ignore
     from gui.plot_format import (  # type: ignore
         _finite,
         _fmt_num,
@@ -305,6 +307,11 @@ class _CursorReadoutRow(QFrame):
         self._unit.setObjectName("cursorRowUnit")
         self._unit.setTextFormat(Qt.TextFormat.PlainText)
         top.addWidget(self._unit, 0)
+        self._val_c = QLabel(self)
+        self._val_c.setObjectName("cursorVal")
+        self._val_c.setTextFormat(Qt.TextFormat.PlainText)
+        self._val_c.hide()
+        top.addWidget(self._val_c, 0)
         root.addLayout(top)
 
         vals = QHBoxLayout()
@@ -322,7 +329,7 @@ class _CursorReadoutRow(QFrame):
             vals.addWidget(lbl, 1)
         root.addLayout(vals)
 
-    def update_row(self, row: dict, *, show_hover: bool = False) -> None:
+    def update_row(self, row: dict, *, show_hover: bool = False, show_c: bool = False) -> None:
         color = str(row.get("color") or theme_tokens.current().accent)
         self._dot.setStyleSheet(
             f"background-color: {color}; border-radius: 4px; "
@@ -338,7 +345,7 @@ class _CursorReadoutRow(QFrame):
 
         def _fv(v, *, signed: bool = False, enum_lbl: str | None = None) -> str:
             if v is None or not _finite(v):
-                return "—"
+                return enum_lbl or "—"
             if dec_i is not None:
                 num = f"{float(v):+.{dec_i}f}" if signed else f"{float(v):.{dec_i}f}"
             elif signed:
@@ -351,12 +358,18 @@ class _CursorReadoutRow(QFrame):
                 return f"{num} ({short})"
             return num
 
+        vc, ec = row.get("val_c"), row.get("enum_c")
+        show_c = show_c and bool(row.get("has_enum"))
+        self._val_c.setText(f"C {_fv(vc, enum_lbl=ec)}" if show_c else "")
+        self._val_c.setToolTip(tooltip_text(f"C {_fv(vc)} · {ec}") if show_c and ec else "")
+        self._val_c.setVisible(show_c)
         if show_hover:
             hv = row.get("hover_val")
             he = row.get("hover_enum")
             self._val_a.setText(_fv(hv, enum_lbl=he))
-            self._val_a.setToolTip(f"{_fv(hv)} · {he}" if he else "")
+            self._val_a.setToolTip(tooltip_text(f"{_fv(hv)} · {he}") if he else "")
             self._val_b.setText("—")
+            self._val_b.setToolTip("")
             self._val_d.setText("—")
         else:
             va = row.get("val_a")
@@ -365,9 +378,9 @@ class _CursorReadoutRow(QFrame):
             ea = row.get("enum_a")
             eb = row.get("enum_b")
             self._val_a.setText(_fv(va, enum_lbl=ea))
-            self._val_a.setToolTip(f"{_fv(va)} · {ea}" if ea else "")
+            self._val_a.setToolTip(tooltip_text(f"{_fv(va)} · {ea}") if ea else "")
             self._val_b.setText(_fv(vb, enum_lbl=eb))
-            self._val_b.setToolTip(f"{_fv(vb)} · {eb}" if eb else "")
+            self._val_b.setToolTip(tooltip_text(f"{_fv(vb)} · {eb}") if eb else "")
             self._val_d.setText(_fv(vd, signed=True))
 
     def enterEvent(self, event) -> None:  # noqa: N802 - Qt 命名
@@ -552,6 +565,7 @@ class CursorReadoutDrawer(QWidget):
     def _apply_rows(self, payload: dict) -> None:
         rows = list(payload.get("rows") or [])
         show_hover = bool(getattr(self, "_last_show_hover", False))
+        show_c = bool(payload.get("single_enabled") and payload.get("cursor_c") is not None)
         keys = [str(r.get("key") or "") for r in rows if r.get("key")]
         if keys != self._row_order:
             self._rebuild_rows(keys)
@@ -560,7 +574,7 @@ class CursorReadoutDrawer(QWidget):
             key = str(item.get("key") or "")
             widget = self._rows.get(key)
             if widget is not None:
-                widget.update_row(item, show_hover=show_hover)
+                widget.update_row(item, show_hover=show_hover, show_c=show_c)
 
     def _rebuild_rows(self, keys: list[str]) -> None:
         for old in self._rows.values():

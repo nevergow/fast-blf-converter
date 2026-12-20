@@ -276,8 +276,10 @@ pub struct StreamingSignalSpec {
 pub struct StreamingSeriesSnapshot {
     pub key: String,
     pub channel: u32,
+    pub frame_id: u32,
     pub message: String,
     pub signal: String,
+    pub(crate) enum_signal: Option<Arc<SignalPlan>>,
     pub unit: String,
     pub t: Vec<f64>,
     pub min: Vec<f64>,
@@ -1070,8 +1072,10 @@ impl StreamSignalAcc {
         Some(StreamingSeriesSnapshot {
             key: self.spec.key.clone(),
             channel: self.spec.channel,
+            frame_id: self.spec.frame_id,
             message: self.spec.message.clone(),
             signal: self.spec.signal.name.clone(),
+            enum_signal: (!self.spec.signal.enum_values.is_empty()).then(|| Arc::clone(&self.spec.signal)),
             unit: self.spec.unit.clone(),
             t,
             min,

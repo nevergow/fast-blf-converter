@@ -57,6 +57,11 @@ use rust_xlsxwriter::{Workbook, Worksheet, XlsxError};
 use crate::decoder::{FileTiming, Progress, ShardRef, TableKey, TableShards, BAD_TIME_HEADER};
 use crate::error::{CoreError, EXPORT_INTERNAL};
 
+mod enum_text;
+pub(crate) use enum_text::build_enum_tables;
+pub use enum_text::{EnumLookup, EnumTables};
+use enum_text::{read_mask, write_mask, EnumColumns};
+
 /// 重采样网格点数的硬上限（约 50 Hz 下 111 小时）。
 ///
 /// 超过该值一律返回结构化 `BAD_CONFIG`，绝不把 `usize` 分配交给 allocator abort。
@@ -248,37 +253,6 @@ fn atomic_commit(tmp_path: &Path, final_path: &Path) -> Result<(), CoreError> {
     )))
 }
 
-/// 单个信号的 DBC `VAL_` 枚举查表元数据（用于导出附加 `_text` 状态文字列）。
-#[derive(Debug, Clone)]
-pub struct EnumLookup {
-    pub factor: f64,
-    pub offset: f64,
-    pub entries: HashMap<i64, String>,
-}
-
-impl EnumLookup {
-    /// 将物理值反算回原始整数并查询对应枚举文案（无精确匹配时返回 `None`）。
-    #[inline]
-    pub fn lookup(&self, phys: f64) -> Option<&str> {
-        if !phys.is_finite() {
-            return None;
-        }
-        let raw_f = if self.factor.is_finite() && self.factor != 0.0 {
-            (phys - self.offset) / self.factor
-        } else {
-            phys
-        };
-        if !raw_f.is_finite() {
-            return None;
-        }
-        let raw_i = raw_f.round();
-        if (raw_f - raw_i).abs() > 1e-3 {
-            return None;
-        }
-        self.entries.get(&(raw_i as i64)).map(String::as_str)
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct ExportRuntime {
     /// phase 2 的内存预算（MB），语义与 phase 1 的 `memory_budget_mb` 一致。
@@ -299,8 +273,8 @@ pub struct ExportRuntime {
     pub time_end_abs_s: Option<f64>,
     /// 是否为具备 DBC `VAL_` 枚举表的信号追加 `{col}_text` 状态文字列。
     pub decode_enum_text: bool,
-    /// `(channel, message, signal)` → 枚举查表元数据。
-    pub enum_tables: HashMap<(u32, String, String), EnumLookup>,
+    /// `(channel, message, full frame ID)` → 原始信号名 → 枚举元数据。
+    pub enum_tables: EnumTables,
 }
 
 impl Default for ExportRuntime {
@@ -315,7 +289,7 @@ impl Default for ExportRuntime {
             time_start_abs_s: None,
             time_end_abs_s: None,
             decode_enum_text: false,
-            enum_tables: HashMap::new(),
+            enum_tables: EnumTables::new(),
         }
     }
 }
@@ -905,21 +879,24 @@ fn export_inner(
 
 /// 拆表模式：合并单张表，并按需在其自身时间轴上重采样与截取时间范围。
 fn prepare_split_table(
+    key: &TableKey,
     shards: &TableShards,
     resample_hz: Option<f64>,
     transform: &TimeTransform,
     window: &TimeWindow,
+    runtime: &ExportRuntime,
 ) -> Result<DataFrame, CoreError> {
     let df = merge_table(&shards.shards, transform)?;
+    let enums = EnumColumns::split(&df, key, runtime);
     match resample_hz {
-        None => window.filter_df(df),
+        None => enums.append(window.filter_df(df)?),
         Some(hz) => {
             let (t0, t1) = frame_time_bounds(&df)?;
             let Ok((lo, hi)) = window.clamp_bounds(t0, t1) else {
                 return Ok(df.head(Some(0)));
             };
             let grid = resample_grid(lo, hi, hz)?;
-            resample_frame(&df, &grid)
+            resample_frame(&df, &grid, &enums)
         }
     }
 }
@@ -951,6 +928,7 @@ fn prepare_wide(
         ),
         None => {
             let wide = merge_wide(tables, transform, &names, progress, runtime)?;
+            let enums = EnumColumns::wide(tables, &names, runtime);
             let mut warnings = names.warnings.clone();
             let wide = match opts.fill_policy {
                 FillPolicy::None => wide,
@@ -971,7 +949,7 @@ fn prepare_wide(
                     filled
                 }
                 FillPolicy::Linear => {
-                    let (filled, count) = linear_fill_frame(&wide)?;
+                    let (filled, count) = linear_fill_frame(&wide, &enums)?;
                     warnings.push(linear_fill_warning(count));
                     filled
                 }
@@ -982,6 +960,11 @@ fn prepare_wide(
                     "指定时间范围内没有任何数据行，请检查起止时间设置",
                 ));
             }
+            let wide = if opts.fill_policy == FillPolicy::Linear {
+                wide
+            } else {
+                enums.append(wide)?
+            };
             Ok((wide, warnings))
         }
     }
@@ -1033,8 +1016,11 @@ fn resample_preflight(
         points
     };
     let est_bytes = chunk_cells
-        .saturating_mul(signals)
-        .saturating_mul(EST_BYTES_PER_CELL)
+        .saturating_mul(
+            signals
+                .saturating_mul(EST_BYTES_PER_CELL)
+                .saturating_add(enum_text::row_bytes(tables, runtime)),
+        )
         .saturating_add(if chunked {
             points.saturating_mul(std::mem::size_of::<f64>() as u64)
         } else {
@@ -1135,6 +1121,8 @@ fn prepare_wide_resampled(
     // xlsx 仍一次性 materialize，因此这里的预检按整表估算。
     let preflight = resample_preflight(tables, hz, transform, window, runtime, false)?;
     let grid = resample_grid(preflight.t0, preflight.t1, hz)?;
+    let enums = EnumColumns::wide(tables, names, runtime);
+    let mut enum_mask = Vec::new();
 
     let mut columns: Vec<Column> = Vec::new();
     let mut warnings: Vec<String> = names.warnings.clone();
@@ -1164,11 +1152,11 @@ fn prepare_wide_resampled(
             let values = f64_column(&df, signal)?;
             match fill_policy {
                 FillPolicy::Linear => {
-                    let resampled = resample_linear(&times, &values, &grid);
-                    columns.push(Column::from(Series::from_vec(
-                        final_name.as_str().into(),
-                        resampled,
-                    )));
+                    let resampled =
+                        enums.linear(final_name, &times, &values, &grid, &mut enum_mask);
+                    let number =
+                        Column::from(Series::from_vec(final_name.as_str().into(), resampled));
+                    enums.push(&mut columns, number, &enum_mask);
                     linear_signals += 1;
                 }
                 // `none` 在网格路径上无意义：由 lib.rs 归一成 `hold`，这里也按 hold 兜底。
@@ -1181,10 +1169,8 @@ fn prepare_wide_resampled(
                             nulled,
                         ));
                     }
-                    columns.push(Column::from(Series::new(
-                        final_name.as_str().into(),
-                        resampled,
-                    )));
+                    let number = Column::from(Series::new(final_name.as_str().into(), resampled));
+                    enums.push(&mut columns, number, &[]);
                 }
             }
         }
@@ -1240,12 +1226,13 @@ fn export_split_tabular(
             message: format!("合并 {}", shards.name),
         });
         let mut df = transform.finalize(prepare_split_table(
+            key,
             shards,
             opts.resample_hz,
             transform,
             window,
+            runtime,
         )?)?;
-        df = append_split_enum_columns(df, key, runtime)?;
         let rows = df.height() as u64;
         if rows == 0 && window.is_active() {
             report
@@ -1343,12 +1330,13 @@ fn export_split_xlsx(
             message: format!("合并 {}", shards.name),
         });
         let df = transform.finalize(prepare_split_table(
+            key,
             shards,
             opts.resample_hz,
             transform,
             window,
+            runtime,
         )?)?;
-        let df = append_split_enum_columns(df, key, runtime)?;
         let rows = df.height() as u64;
         if rows == 0 {
             report
@@ -1448,7 +1436,6 @@ fn export_wide_tabular(
     let (wide, warnings) = prepare_wide(tables, opts, transform, window, progress, runtime)?;
     report.warnings.extend(warnings);
     let mut wide = transform.finalize(wide)?;
-    wide = append_wide_enum_columns(wide, tables, runtime)?;
 
     progress(Progress {
         phase: 2,
@@ -1530,6 +1517,7 @@ fn export_wide_resampled_tabular(
         .resample_hz
         .ok_or_else(|| CoreError::export_internal("流式重采样路径缺少 resample_hz"))?;
     let names = plan_wide_names(tables);
+    let enums = EnumColumns::wide(tables, &names, runtime);
     let preflight = resample_preflight(tables, hz, transform, window, runtime, true)?;
     let t0 = preflight.t0;
     let points = preflight.points as usize;
@@ -1571,7 +1559,7 @@ fn export_wide_resampled_tabular(
     };
 
     // 临时值/掩码文件优先放在本地 temp_dir（而非可能是慢速 U 盘/网络盘的 out_dir）；
-    // Linear 策略永不产生 null，彻底跳过 .u8 掩码文件的创建与读写。
+    // Linear 数值不会产生 null；仅枚举列记录标签来源掩码。
     let scratch_dir = runtime
         .temp_dir
         .as_deref()
@@ -1581,7 +1569,7 @@ fn export_wide_resampled_tabular(
     let pid = std::process::id();
     let value_path = scratch_dir.join(format!(".fblf_resample_values_{pid}_{unique}.f64"));
     let mask_path = scratch_dir.join(format!(".fblf_resample_masks_{pid}_{unique}.u8"));
-    let need_mask = opts.fill_policy != FillPolicy::Linear;
+    let need_mask = opts.fill_policy != FillPolicy::Linear || !enums.is_empty();
     let _value_guard = TempValueFile { path: value_path.clone() };
     let _mask_guard = TempValueFile { path: mask_path.clone() };
     let mut value_writer = BufWriter::with_capacity(
@@ -1671,8 +1659,22 @@ fn export_wide_resampled_tabular(
 
                 match opts.fill_policy {
                     FillPolicy::Linear => {
-                        let resampled = resample_linear(times_slice, values_slice, &chunk_grid);
+                        let resampled = enums.linear(
+                            &global_finals[column],
+                            times_slice,
+                            values_slice,
+                            &chunk_grid,
+                            &mut mask_bytes_buf,
+                        );
                         next_value_offset += write_f64_slice(&mut value_writer, &resampled)? as u64;
+                        if !mask_bytes_buf.is_empty() {
+                            let mw = mask_writer.as_mut().ok_or_else(|| {
+                                CoreError::export_internal("枚举掩码写入器未初始化")
+                            })?;
+                            mask_offsets[slot] = next_mask_offset;
+                            write_mask(mw, &mask_bytes_buf)?;
+                            next_mask_offset += mask_bytes_buf.len() as u64;
+                        }
                     }
                     FillPolicy::None | FillPolicy::Hold => {
                         let (resampled, nulls, _nulled) = resample_hold_masked(
@@ -1686,9 +1688,7 @@ fn export_wide_resampled_tabular(
                             mask_offsets[slot] = next_mask_offset;
                             mask_bytes_buf.clear();
                             mask_bytes_buf.extend(nulls.iter().map(|is_null| u8::from(*is_null)));
-                            mw.write_all(&mask_bytes_buf).map_err(|err| {
-                                CoreError::export_failed(format!("写入重采样临时掩码文件失败：{err}"))
-                            })?;
+                            write_mask(mw, &mask_bytes_buf)?;
                             next_mask_offset += mask_bytes_buf.len() as u64;
                         }
                     }
@@ -1754,27 +1754,22 @@ fn export_wide_resampled_tabular(
             let final_name = &global_finals[column];
             match opts.fill_policy {
                 FillPolicy::Linear => {
-                    columns.push(Column::from(Series::from_vec(
-                        final_name.as_str().into(),
-                        values,
-                    )));
+                    let mask = if enums.contains(final_name) {
+                        let mr = mask_reader.as_mut().ok_or_else(|| {
+                            CoreError::export_internal("枚举掩码读取器未初始化")
+                        })?;
+                        read_mask(mr, mask_offsets[slot], len)?
+                    } else {
+                        Vec::new()
+                    };
+                    let number = Column::from(Series::from_vec(final_name.as_str().into(), values));
+                    enums.push(&mut columns, number, &mask);
                 }
                 FillPolicy::None | FillPolicy::Hold => {
                     let mr = mask_reader
                         .as_mut()
                         .ok_or_else(|| CoreError::export_internal("掩码文件读取器未初始化"))?;
-                    let mut mask_bytes = vec![0u8; len];
-                    mr.seek(SeekFrom::Start(mask_offsets[slot]))
-                        .map_err(|err| {
-                            CoreError::export_failed(format!(
-                                "定位重采样临时掩码文件失败：{err}"
-                            ))
-                        })?;
-                    mr.read_exact(&mut mask_bytes).map_err(|err| {
-                        CoreError::export_failed(format!(
-                            "读取重采样临时掩码文件失败：{err}"
-                        ))
-                    })?;
+                    let mask_bytes = read_mask(mr, mask_offsets[slot], len)?;
                     let mut nulled = 0u64;
                     let ca: Float64Chunked = values
                         .iter()
@@ -1789,10 +1784,8 @@ fn export_wide_resampled_tabular(
                         })
                         .collect();
                     gap_totals[column] += nulled;
-                    columns.push(Column::from(Series::new(
-                        final_name.as_str().into(),
-                        ca,
-                    )));
+                    let number = Column::from(Series::new(final_name.as_str().into(), ca));
+                    enums.push(&mut columns, number, &[]);
                 }
             }
         }
@@ -1805,7 +1798,6 @@ fn export_wide_resampled_tabular(
             CoreError::export_failed(format!("组装第 {} 个重采样行块失败：{err}", chunk + 1))
         })?;
         let mut chunk_df = transform.finalize(chunk_df)?;
-        chunk_df = append_wide_enum_columns(chunk_df, tables, runtime)?;
 
         match effective {
             ExportFormat::Parquet => {
@@ -1913,7 +1905,6 @@ fn export_wide_xlsx(
     let (wide, warnings) = prepare_wide(tables, opts, transform, window, progress, runtime)?;
     report.warnings.extend(warnings);
     let mut wide = transform.finalize(wide)?;
-    wide = append_wide_enum_columns(wide, tables, runtime)?;
 
     if wide.height() == 0 {
         return Err(CoreError::empty_result("宽表没有任何数据行，无可导出内容"));
@@ -2310,7 +2301,7 @@ fn forward_fill_frame(
 ///
 /// 返回 `(插值后的 DataFrame, 被插值的信号数)`。行首（第一个真实采样之前）沿用
 /// [`resample_linear`] 的 backward clamp 语义，与网格路径保持一致。
-fn linear_fill_frame(df: &DataFrame) -> Result<(DataFrame, u64), CoreError> {
+fn linear_fill_frame(df: &DataFrame, enums: &EnumColumns<'_>) -> Result<(DataFrame, u64), CoreError> {
     let times = f64_column(df, "timestamp")?;
     let mut columns: Vec<Column> = Vec::with_capacity(df.width());
     let timestamp = df
@@ -2320,6 +2311,7 @@ fn linear_fill_frame(df: &DataFrame) -> Result<(DataFrame, u64), CoreError> {
     columns.push(timestamp);
 
     let mut signal_count = 0u64;
+    let mut enum_mask = Vec::new();
     for name in df.get_column_names() {
         if name.as_str() == "timestamp" {
             continue;
@@ -2334,15 +2326,18 @@ fn linear_fill_frame(df: &DataFrame) -> Result<(DataFrame, u64), CoreError> {
             }
         }
         let out: Vec<Option<f64>> = if sample_times.is_empty() {
+            enum_mask.clear();
             vec![None; times.len()]
         } else {
-            resample_linear(&sample_times, &sample_values, &times)
+            enums
+                .linear(name.as_str(), &sample_times, &sample_values, &times, &mut enum_mask)
                 .into_iter()
                 .map(Some)
                 .collect()
         };
         signal_count += 1;
-        columns.push(Column::from(Series::new(name.as_str().into(), out)));
+        let number = Column::from(Series::new(name.as_str().into(), out));
+        enums.push(&mut columns, number, &enum_mask);
     }
 
     let filled = DataFrame::new_infer_height(columns)
@@ -2473,6 +2468,15 @@ fn grid_point_count(t0: f64, t1: f64, hz: f64) -> Result<u64, CoreError> {
 ///
 /// 内部用 `partition_point` 二分定位前驱/后继，整体复杂度 `O(|grid| * log |times|)`。
 pub fn resample_linear(times: &[f64], values: &[f64], grid: &[f64]) -> Vec<f64> {
+    resample_linear_observed(times, values, grid, |_, _| {})
+}
+
+fn resample_linear_observed(
+    times: &[f64],
+    values: &[f64],
+    grid: &[f64],
+    mut observe: impl FnMut(f64, usize),
+) -> Vec<f64> {
     let len = times.len().min(values.len());
     if len == 0 || grid.is_empty() {
         return Vec::new();
@@ -2511,6 +2515,7 @@ pub fn resample_linear(times: &[f64], values: &[f64], grid: &[f64]) -> Vec<f64> 
                 v_left + (v_right - v_left) * ratio
             }
         };
+        observe(point, idx);
         out.push(value);
     }
     out
@@ -2582,23 +2587,26 @@ pub fn resample_hold_masked(
 }
 
 /// 把一张表的全部信号列重采样到给定网格，返回 `timestamp = grid` 的新表。
-fn resample_frame(df: &DataFrame, grid: &[f64]) -> Result<DataFrame, CoreError> {
+fn resample_frame(
+    df: &DataFrame,
+    grid: &[f64],
+    enums: &EnumColumns<'_>,
+) -> Result<DataFrame, CoreError> {
     let times = f64_column(df, "timestamp")?;
     let mut columns: Vec<Column> = Vec::with_capacity(df.width());
     columns.push(Column::from(Series::from_vec(
         "timestamp".into(),
         grid.to_vec(),
     )));
+    let mut enum_mask = Vec::new();
     for name in df.get_column_names() {
         if name.as_str() == "timestamp" {
             continue;
         }
         let values = f64_column(df, name.as_str())?;
-        let resampled = resample_linear(&times, &values, grid);
-        columns.push(Column::from(Series::from_vec(
-            name.as_str().into(),
-            resampled,
-        )));
+        let resampled = enums.linear(name.as_str(), &times, &values, grid, &mut enum_mask);
+        let number = Column::from(Series::from_vec(name.as_str().into(), resampled));
+        enums.push(&mut columns, number, &enum_mask);
     }
     DataFrame::new_infer_height(columns)
         .map_err(|err| CoreError::export_failed(format!("组装重采样表失败：{err}")))
@@ -2829,95 +2837,6 @@ pub fn materialize_computed_shards(
         },
     );
     Ok(warnings)
-}
-
-/// 为拆表 DataFrame 中的枚举信号追加紧邻的 `{signal}_text` 状态文字列。
-fn append_split_enum_columns(
-    df: DataFrame,
-    key: &TableKey,
-    runtime: &ExportRuntime,
-) -> Result<DataFrame, CoreError> {
-    if !runtime.decode_enum_text || runtime.enum_tables.is_empty() || df.height() == 0 {
-        return Ok(df);
-    }
-    let mut col_map: HashMap<String, &EnumLookup> = HashMap::new();
-    for name in df.get_column_names() {
-        let s = name.as_str();
-        if s == "timestamp" {
-            continue;
-        }
-        if let Some(lookup) = runtime
-            .enum_tables
-            .get(&(key.channel, key.message.clone(), s.to_string()))
-        {
-            col_map.insert(s.to_string(), lookup);
-        }
-    }
-    append_enum_columns_by_map(df, &col_map)
-}
-
-/// 为宽表 DataFrame 中的枚举信号追加紧邻的 `{final_col}_text` 状态文字列。
-fn append_wide_enum_columns(
-    df: DataFrame,
-    tables: &BTreeMap<TableKey, TableShards>,
-    runtime: &ExportRuntime,
-) -> Result<DataFrame, CoreError> {
-    if !runtime.decode_enum_text || runtime.enum_tables.is_empty() || df.height() == 0 {
-        return Ok(df);
-    }
-    let wide_names = plan_wide_names(tables);
-    let mut col_map: HashMap<String, &EnumLookup> = HashMap::new();
-    for (tkey, shards) in tables {
-        let Some(finals) = wide_names.per_table.get(tkey) else {
-            continue;
-        };
-        for (sig_name, final_name) in shards.signal_names.iter().zip(finals.iter()) {
-            if let Some(lookup) = runtime
-                .enum_tables
-                .get(&(tkey.channel, tkey.message.clone(), sig_name.clone()))
-            {
-                col_map.insert(final_name.clone(), lookup);
-            }
-        }
-    }
-    append_enum_columns_by_map(df, &col_map)
-}
-
-fn append_enum_columns_by_map(
-    df: DataFrame,
-    col_map: &HashMap<String, &EnumLookup>,
-) -> Result<DataFrame, CoreError> {
-    if col_map.is_empty() {
-        return Ok(df);
-    }
-    let existing: BTreeSet<String> = df
-        .get_column_names()
-        .iter()
-        .map(|n| n.to_string())
-        .collect();
-    let mut out_cols: Vec<Column> = Vec::with_capacity(df.width() + col_map.len());
-    for col_item in df.columns() {
-        let cname = col_item.name().to_string();
-        out_cols.push(col_item.clone());
-        let Some(lookup) = col_map.get(&cname) else {
-            continue;
-        };
-        let Ok(ca) = col_item.f64() else {
-            continue;
-        };
-        let mut text_name = format!("{cname}_text");
-        if existing.contains(&text_name) {
-            text_name = format!("{cname}_enum_text");
-        }
-        let vals: Vec<Option<&str>> = ca
-            .iter()
-            .map(|opt| opt.and_then(|v| lookup.lookup(v)))
-            .collect();
-        let text_series = Series::new(text_name.into(), vals);
-        out_cols.push(Column::from(text_series));
-    }
-    DataFrame::new_infer_height(out_cols)
-        .map_err(|err| CoreError::export_failed(format!("附加状态文字枚举列失败：{err}")))
 }
 
 // ---------------------------------------------------------------------------

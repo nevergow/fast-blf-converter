@@ -57,7 +57,9 @@ try:
     import i18n  # type: ignore
     import icons as ui_icons  # type: ignore
     import palettes as color_palettes  # type: ignore
+    import plot_enum  # type: ignore
     import plot_format  # type: ignore
+    from plot_enum_query import EnumSampleQuery  # type: ignore
     import theme_tokens  # type: ignore
     import view_tabs  # type: ignore
 except ImportError:
@@ -65,7 +67,9 @@ except ImportError:
     from gui import i18n  # type: ignore
     from gui import icons as ui_icons  # type: ignore
     from gui import palettes as color_palettes  # type: ignore
+    from gui import plot_enum  # type: ignore
     from gui import plot_format  # type: ignore
+    from gui.plot_enum_query import EnumSampleQuery  # type: ignore
     from gui import theme_tokens  # type: ignore
     from gui import view_tabs  # type: ignore
 
@@ -369,6 +373,9 @@ class PlotCanvas(QWidget):
         self.setAutoFillBackground(True)
 
         self._session = None
+        self._enum_query = EnumSampleQuery(self)
+        self._enum_query.changed.connect(self._enum_samples_ready)
+        self._enum_buckets = plot_enum.AggregateEnumBuckets()
         self._info: dict = {}
         self._config: dict = {}
         self._static_data: dict | None = None
@@ -627,6 +634,8 @@ class PlotCanvas(QWidget):
                     max_initial: int | None = 3) -> None:
         """注入 ``PlotSession`` 并完成首次取数（只在打开会话时调用）。"""
         self._session = session
+        self._enum_query.set_source(getattr(session, "enum_samples", None))
+        self._enum_buckets.set_data(None)
         self._static_data = None
         self._static_data_raw = None
         self._outlier_filters.clear()
@@ -659,6 +668,7 @@ class PlotCanvas(QWidget):
         self._set_initial_visible(initial_keys or self._keys, max_initial=max_initial)
         self._y_override.clear()
         self._readout_t = None
+        self._hover_t = self._hover_pos = None
         self._select_anchor = None
         self._select_pos = None
         self._cache.clear()
@@ -674,6 +684,7 @@ class PlotCanvas(QWidget):
                         *, max_initial: int | None = 3) -> None:
         """静态回退通道（"不建缓存继续"）：一份一次性抽稀数据，不持有会话。"""
         self._session = None
+        self._enum_query.set_source(None)
         self._static_data = dict(data or {})
         self._static_data_raw = {
             **self._static_data,
@@ -690,14 +701,7 @@ class PlotCanvas(QWidget):
         for item in series:
             key = _series_key(item)
             self._keys.append(key)
-            self._signal_meta[key] = {
-                "key": key,
-                "channel": item.get("channel"),
-                "message": item.get("message"),
-                "signal": item.get("signal"),
-                "unit": item.get("unit"),
-                "cached": True,
-            }
+            self._signal_meta[key] = plot_enum.series_metadata(key, item)
         self._stats = {}
         for key, item in zip(self._keys, series):
             vmin = item.get("vmin")
@@ -741,6 +745,7 @@ class PlotCanvas(QWidget):
         self._set_initial_visible(self._keys, max_initial=max_initial)
         self._y_override.clear()
         self._readout_t = None
+        self._hover_t = self._hover_pos = None
         self._select_anchor = None
         self._select_pos = None
         self._cache.clear()
@@ -764,6 +769,9 @@ class PlotCanvas(QWidget):
         first_chunk = (not self._streaming_active) or (not self._keys)
         self._streaming_active = True
         self._session = None
+        self._enum_query.set_source(None)
+        if first_chunk:
+            self._readout_t = self._hover_t = self._hover_pos = None
         self._static_data = dict(data)
         if time_format:
             self._time_format = str(time_format)
@@ -780,14 +788,7 @@ class PlotCanvas(QWidget):
             if not key or key in new_meta:
                 continue
             new_keys.append(key)
-            new_meta[key] = {
-                "key": key,
-                "channel": item.get("channel"),
-                "message": item.get("message"),
-                "signal": item.get("signal"),
-                "unit": item.get("unit"),
-                "cached": True,
-            }
+            new_meta[key] = plot_enum.series_metadata(key, item)
             vmin = item.get("vmin")
             vmax = item.get("vmax")
             if not (_finite(vmin) and _finite(vmax)):
@@ -849,6 +850,12 @@ class PlotCanvas(QWidget):
         """关闭会话句柄（缓存文件保留，供下次 ``open_plot_session`` 命中）。"""
         session = self._session
         self._session = None
+        self._enum_query.set_source(None)
+        self._enum_buckets.set_data(None)
+        if session is not None and self._has_visible_enum():
+            self._hover_t = self._hover_pos = None
+            self._emit_readout()
+            self.update()
         self._tab_cache_store.clear()
         if session is not None:
             try:
@@ -1056,6 +1063,7 @@ class PlotCanvas(QWidget):
                         if len(self._tab_cache_store) <= 384:
                             break
         elif self._static_data is not None:
+            self._enum_buckets.set_data(self._static_data)
             self._cache = self._cache_from_static()
         else:
             self._cache = {}
@@ -1645,6 +1653,7 @@ class PlotCanvas(QWidget):
                 return (time.perf_counter() - started) * 1000.0
         self._time_format = time_format
         # A：口径变了，Y 覆盖的时间窗口语义随之失效。
+        self._enum_query.invalidate()
         self._y_override.clear()
         self._invalidate_layout()
         self._publish_readout()
@@ -1847,6 +1856,8 @@ class PlotCanvas(QWidget):
                 saved["lo"] = res.get("lo")
                 saved["hi"] = res.get("hi")
                 self._outlier_filters[key] = saved
+            if plot_enum.has_enum(self._signal_meta.get(key)):
+                self._enum_query.invalidate()
             self._invalidate_layout()
             self._request_view(self._actual_width(), force=True)
             return res
@@ -3328,31 +3339,16 @@ class PlotCanvas(QWidget):
 
         # 实时读数 / 统计区（紧靠微按钮左侧，等宽数字）
         right_edge = solo_rect.left() - 10.0
-        cache = self._cache.get(key)
-        ls = style.line_style
         lo, hi = self._y_range(key)
         dec = self.effective_decimals(key)
-        readout_segments: list[tuple[str, str]] = []
-        if self._ab_enabled and (self._cursor_a is not None or self._cursor_b is not None):
-            va = self._sample_at_time(cache, self._cursor_a, line_style=ls) if self._cursor_a is not None else None
-            vb = self._sample_at_time(cache, self._cursor_b, line_style=ls) if self._cursor_b is not None else None
-            if va is not None:
-                readout_segments.append((f"A {_fmt_readout(va, lo, hi, decimals=dec)}", pal.text_primary))
-            if vb is not None:
-                readout_segments.append((f"B {_fmt_readout(vb, lo, hi, decimals=dec)}", pal.text_primary))
-            if va is not None and vb is not None:
-                dv = vb - va
-                sign = "+" if dv > 0 else ""
-                dcol = pal.success if dv >= 0 else pal.warning
-                readout_segments.append((f"Δ {sign}{_fmt_readout(dv, lo, hi, decimals=dec)}", dcol))
-        elif self._single_cursor_enabled and self._cursor_c is not None:
-            vc = self._sample_at_time(cache, self._cursor_c, line_style=ls)
-            if vc is not None:
-                readout_segments.append((f"C {_fmt_readout(vc, lo, hi, decimals=dec)}", pal.text_primary))
-        elif self._hover_t is not None:
-            vh = self._sample_at_time(cache, self._hover_t, line_style=ls)
-            if vh is not None:
-                readout_segments.append((f"{_fmt_readout(vh, lo, hi, decimals=dec)}", pal.text_primary))
+        readout_segments = plot_enum.lane_values(
+            lambda t: self._reading(key, t),
+            self._cursor_a if self._ab_enabled else None,
+            self._cursor_b if self._ab_enabled else None,
+            self._cursor_c if self._single_cursor_enabled else None, self._hover_t,
+            lo=lo, hi=hi, decimals=dec, unit=unit if self._is_enum(key) else "",
+            primary=pal.text_primary, success=pal.success, warning=pal.warning,
+        )
 
         # 轻量统计 min · avg · max（空间充足时显示在读数左侧）
         st = self._stats.get(key) or {}
@@ -3722,11 +3718,9 @@ class PlotCanvas(QWidget):
             rect = self._rect_for_key(key)
             if rect is None or rect.width() <= 2 or rect.height() <= 2:
                 continue
-            cache = self._cache.get(key)
-            if cache is None:
-                continue
             style = self.style(key)
-            val = self._sample_at_time(cache, t_val, line_style=style.line_style)
+            reading = self._reading(key, t_val)
+            val = None if reading.mixed else reading.value
             if val is None or not math.isfinite(val):
                 continue
             lo, hi = _safe_range(*self._y_range(key))
@@ -3849,6 +3843,12 @@ class PlotCanvas(QWidget):
         text = format_tick_time(hover_t, self._time_format, self._t_min_str,
                                 decimals=decimals, raw_min=self._raw_min,
                                 include_date=self._view_is_cross_day())
+        for label, key in self._readout_groups():
+            if self._is_enum(key):
+                reading = self._reading(key, hover_t)
+                if reading.value is not None or reading.label:
+                    text += f"   {label}: {reading.legend(self.effective_decimals(key), unit=self.effective_unit(key), limit=16)}"
+        text = metrics.elidedText(text, Qt.TextElideMode.ElideRight, max(1, int(rect.width() - 20)))
         tw = metrics.horizontalAdvance(text) + 12
         th = 18
         bx = min(max(rect.left() + 4.0, x - tw / 2.0), rect.right() - tw - 4.0)
@@ -3952,6 +3952,29 @@ class PlotCanvas(QWidget):
         """所有三种模式下均返回全部可见信号（避免叠加模式只显示第 1 条信号值）。"""
         return [(self._signal_label(key), key) for key in self.visible_keys()]
 
+    def _is_enum(self, key: str) -> bool:
+        return plot_enum.has_enum(self._signal_meta.get(key))
+
+    def _has_visible_enum(self) -> bool:
+        return any(self._is_enum(key) for key in self.visible_keys())
+
+    def _reading(self, key: str, t: float | None) -> plot_enum.Reading:
+        if t is None:
+            return plot_enum.EMPTY
+        meta = self._signal_meta.get(key)
+        if plot_enum.has_enum(meta):
+            if self._session is not None:
+                return plot_enum.real_reading(self._enum_query.value(key, t), meta)
+            tolerance = (self._view[1] - self._view[0]) / max(1.0, self._time_rect().width()) * 0.51
+            return self._enum_buckets.reading(key, t, meta, tolerance)
+        value = self._sample_at_time(self._cache.get(key), t, line_style=self.style(key).line_style)
+        return plot_enum.Reading(value)
+
+    def _hover_reading(self, key: str) -> plot_enum.Reading:
+        if self._is_enum(key) and self._hover_pos is None:
+            return plot_enum.EMPTY
+        return self._reading(key, self._readout_t)
+
     @staticmethod
     def _bucket_sample(cache: SeriesCache, index: int) -> float | None:
         """桶读数：mean 优先，缺失时退回 min/max 中点；空桶向两侧再看 4 个。"""
@@ -4008,15 +4031,15 @@ class PlotCanvas(QWidget):
             freq_str = f" ({1.0 / abs_dt:.2f} Hz)" if abs_dt > 1e-9 else ""
             parts.append(f"Δt(A→B) = {dt_str}{freq_str}")
             for label, key in self._readout_groups()[:4]:
-                cache = self._cache.get(key)
-                if cache is None:
-                    continue
-                ls = self.style(key).line_style
-                va = self._sample_at_time(cache, self._cursor_a, line_style=ls)
-                vb = self._sample_at_time(cache, self._cursor_b, line_style=ls)
-                if va is not None and vb is not None:
-                    lo, hi = self._y_range(key)
-                    parts.append(f"Δ{label} = {_fmt_readout(vb - va, lo, hi, decimals=self.effective_decimals(key))}")
+                a, b = self._reading(key, self._cursor_a), self._reading(key, self._cursor_b)
+                delta = plot_enum.difference(a, b)
+                lo, hi = self._y_range(key)
+                dec = self.effective_decimals(key)
+                if self._is_enum(key):
+                    unit = self.effective_unit(key)
+                    parts.append(f"{label}: A {a.canvas(lo, hi, decimals=dec, unit=unit)}  B {b.canvas(lo, hi, decimals=dec, unit=unit)}")
+                if delta is not None:
+                    parts.append(f"Δ{label} = {_fmt_readout(delta, lo, hi, decimals=dec)}")
             return "   ".join(parts)
         ref_t = self._cursor_c if (self._single_cursor_enabled and self._cursor_c is not None) else self._readout_t
         if ref_t is None or not self._keys:
@@ -4034,17 +4057,12 @@ class PlotCanvas(QWidget):
         groups = self._readout_groups()
         shown = 0
         for label, key in groups:
-            cache = self._cache.get(key)
-            if cache is None:
-                continue
-            value = self._sample_at_time(cache, ref_t, line_style=self.style(key).line_style)
-            if value is None:
+            reading = self._reading(key, ref_t) if prefix == "C" else self._hover_reading(key)
+            if reading.value is None and not reading.label:
                 continue
             lo, hi = self._y_range(key)
-            val_txt = _fmt_readout(value, lo, hi, decimals=self.effective_decimals(key))
-            enum_lbl = _lookup_enum_label(value, self._signal_meta.get(key))
-            if enum_lbl:
-                val_txt = f"{val_txt} ({enum_lbl})"
+            val_txt = reading.canvas(lo, hi, decimals=self.effective_decimals(key),
+                                     unit=self.effective_unit(key) if self._is_enum(key) else "")
             parts.append(f"{label} = {val_txt}")
             shown += 1
             if shown >= 10:
@@ -4070,39 +4088,15 @@ class PlotCanvas(QWidget):
         for key in self.visible_keys():
             meta = self._signal_meta.get(key, {})
             style = self.style(key)
-            cache = self._cache.get(key)
-            hover_val: float | None = None
-            val_c: float | None = None
-            val_a: float | None = None
-            val_b: float | None = None
-            delta: float | None = None
-            if cache is not None:
-                ls = style.line_style
-                if hover_t is not None:
-                    hover_val = self._sample_at_time(cache, hover_t, line_style=ls)
-                if cc is not None:
-                    val_c = self._sample_at_time(cache, cc, line_style=ls)
-                if ca is not None:
-                    val_a = self._sample_at_time(cache, ca, line_style=ls)
-                if cb is not None:
-                    val_b = self._sample_at_time(cache, cb, line_style=ls)
-                if val_a is not None and val_b is not None:
-                    delta = float(val_b - val_a)
             rows.append({
                 "key": key,
                 "name": str(meta.get("signal") or key),
                 "unit": self.effective_unit(key),
                 "decimals": self.effective_decimals(key),
                 "color": style.color,
-                "hover_val": hover_val,
-                "val_c": val_c,
-                "val_a": val_a,
-                "val_b": val_b,
-                "delta": delta,
-                "hover_enum": _lookup_enum_label(hover_val, meta),
-                "enum_c": _lookup_enum_label(val_c, meta),
-                "enum_a": _lookup_enum_label(val_a, meta),
-                "enum_b": _lookup_enum_label(val_b, meta),
+                **plot_enum.payload_values(self._hover_reading(key), self._reading(key, cc),
+                                           self._reading(key, ca), self._reading(key, cb),
+                                           enumerated=plot_enum.has_enum(meta)),
             })
         return {
             "single_enabled": bool(self._single_cursor_enabled),
@@ -4121,6 +4115,28 @@ class PlotCanvas(QWidget):
         }
 
     def _publish_readout(self) -> None:
+        if self._session is not None:
+            keys = [key for key in self.visible_keys() if self._is_enum(key)]
+            self._enum_query.request(
+                keys, (self._readout_t if self._hover_pos is not None else None,
+                       self._cursor_c, self._cursor_a, self._cursor_b),
+                mode=(self._time_format, self._mode, self._single_cursor_enabled, self._ab_enabled,
+                      frozenset(key for key in keys if not self._signal_meta[key].get("cached", True))),
+                offset=self._raw_min if self._time_format == "unix_s" else 0.0,
+            )
+        self._emit_readout()
+
+    def reset_enum_tab(self) -> None:
+        self._enum_query.invalidate()
+        if self._has_visible_enum():
+            self._hover_t = self._hover_pos = None
+            self._emit_readout()
+
+    def _enum_samples_ready(self) -> None:
+        self._emit_readout()
+        self.update()
+
+    def _emit_readout(self) -> None:
         try:
             self.readout_changed.emit(self._readout_text())
             self.cursor_data_changed.emit(self._cursor_data_payload())
@@ -4353,6 +4369,9 @@ class PlotCanvas(QWidget):
                 elif self._dragging_cursor == "B":
                     self._cursor_b = t_val
                 self._readout_t = t_val
+                if self._has_visible_enum():
+                    self._hover_pos = position
+                    self._hover_t = t_val
                 self._publish_readout()
                 self.update()
             event.accept()
@@ -4401,6 +4420,8 @@ class PlotCanvas(QWidget):
         else:
             self._hover_t = None
             self._hover_pos = None
+            if self._has_visible_enum():
+                self._publish_readout()
         self.update()
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt 命名
@@ -4546,6 +4567,8 @@ class PlotCanvas(QWidget):
         # E：十字线隐藏，但读数条保留最后一次数值。
         self._hover_t = None
         self._hover_pos = None
+        if self._has_visible_enum():
+            self._publish_readout()
         self.update()
         super().leaveEvent(event)
 
@@ -6633,25 +6656,10 @@ class PreviewWorkspace(QWidget):
 
     def _on_cursor_float_updated(self, payload: dict) -> None:
         if hasattr(self, "cursor_float_strip"):
-            self.cursor_float_strip.update_payload(payload)
+            self.cursor_float_strip.update_payload(payload, selected_key=self.canvas.selected_key())
             self._position_floating_overlays()
         if hasattr(self, "signal_chip_strip") and self.signal_chip_strip.isVisible():
-            rows = payload.get("rows") or []
-            ab_on = bool(payload.get("ab_enabled"))
-            c_on = bool(payload.get("single_enabled"))
-            vals: dict[str, str] = {}
-            for r in rows:
-                k = str(r.get("key") or "")
-                if not k:
-                    continue
-                dec = r.get("decimals")
-                if ab_on and r.get("delta") is not None and _finite(r.get("delta")):
-                    vals[k] = f"Δ {_fmt_legend_val(r['delta'], signed=True, decimals=dec)}"
-                elif c_on and r.get("val_c") is not None and _finite(r.get("val_c")):
-                    vals[k] = _fmt_legend_val(r["val_c"], decimals=dec)
-                elif r.get("hover_val") is not None and _finite(r.get("hover_val")):
-                    vals[k] = _fmt_legend_val(r["hover_val"], decimals=dec)
-            self.signal_chip_strip.update_readouts(vals)
+            self.signal_chip_strip.update_readouts(plot_enum.chip_readouts(payload))
 
     def _clear_all_cursors(self) -> None:
         self.canvas.set_ab_mode(False)
@@ -6783,6 +6791,8 @@ class PreviewWorkspace(QWidget):
                     "visible": self.canvas.is_key_visible(k),
                 })
             self.signal_chip_strip.set_items(items, selected_key=self.canvas.selected_key())
+            if self.canvas._has_visible_enum():  # noqa: SLF001
+                self.signal_chip_strip.update_readouts(plot_enum.chip_readouts(self.canvas._cursor_data_payload()))
         self._position_floating_overlays()
 
     # ----------------------------------------------------------- 右侧图例与抽屉联动 ----
@@ -8416,6 +8426,7 @@ class PreviewWorkspace(QWidget):
         linked_viewport: list[float] | None = None,
     ) -> None:
         """切换到指定标签页（共享 PlotSession，仅对当前标签页可见信号懒加载金字塔）。"""
+        self.canvas.reset_enum_tab()
         ps = dict(tab.plot_settings or {})
         self._solo_backup = None
         self._solo_key = None
@@ -8449,6 +8460,7 @@ class PreviewWorkspace(QWidget):
                 self._sync_mode_buttons()
                 self._sync_style_drawer()
                 self._update_inline_notice()
+                self.canvas._publish_readout()  # noqa: SLF001
                 self.canvas.update()
                 self._emit_plot_state()
                 return

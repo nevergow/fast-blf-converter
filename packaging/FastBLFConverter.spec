@@ -65,6 +65,8 @@ a = Analysis(
         "selftest_convert",
         "selftest_plot",
         "plot_format",
+        "plot_enum",
+        "plot_enum_query",
         "plot_dialogs",
         "plot_pickers",
         "plot_minimap",

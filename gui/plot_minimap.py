@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import math
 
+from html import escape
+
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
@@ -31,6 +33,7 @@ from PySide6.QtWidgets import (
 try:
     import icons as ui_icons  # type: ignore
     import theme_tokens  # type: ignore
+    from plot_enum import float_cursor_values  # type: ignore
     from plot_format import (  # type: ignore
         MIN_SPAN_RATIO,
         _finite,
@@ -42,6 +45,7 @@ try:
 except ImportError:
     from gui import icons as ui_icons  # type: ignore
     from gui import theme_tokens  # type: ignore
+    from gui.plot_enum import float_cursor_values  # type: ignore
     from gui.plot_format import (  # type: ignore
         MIN_SPAN_RATIO,
         _finite,
@@ -456,6 +460,7 @@ class SignalChipStrip(QFrame):
             cl.addWidget(btn_name, 0)
 
             lbl_val = QLabel(val_txt, card)
+            lbl_val.setTextFormat(Qt.TextFormat.PlainText)
             lbl_val.setStyleSheet(
                 f"QLabel {{ background: transparent; color: {pal.text_secondary}; "
                 f"font-size: 11px; font-family: 'SF Mono', Menlo, Consolas, monospace; }}"
@@ -522,7 +527,7 @@ class CursorFloatStrip(QFrame):
         self.setVisible(False)
         self.apply_theme()
 
-    def update_payload(self, payload: dict) -> None:
+    def update_payload(self, payload: dict, *, selected_key: str | None = None) -> None:
         pal = theme_tokens.current()
         a_col = pal.accent if pal.mode == theme_tokens.DARK_MODE else "#245B7A"
         b_col = pal.warning if pal.mode == theme_tokens.DARK_MODE else "#C24D2C"
@@ -560,11 +565,16 @@ class CursorFloatStrip(QFrame):
                 parts.append(f"<span style='color:{muted}'>f</span> {f_str}")
         elif c_on and cc:
             parts.append(f"<span style='color:{a_col};font-weight:700'>C</span> {cc}")
+        value, tooltip = float_cursor_values(payload, selected_key)
+        self.lbl_summary.setToolTip(tooltip)
+        if value:
+            parts.append(escape(value))
         if parts:
             self.lbl_summary.setText("&nbsp;&nbsp;&nbsp;".join(parts))
             self.adjustSize()
             self.setVisible(True)
         else:
+            self.lbl_summary.clear()
             self.setVisible(False)
 
     def apply_theme(self) -> None:

@@ -392,8 +392,8 @@ def _series_key(item: dict) -> str:
 
 def _allowed_keys_from_selection(selection: dict | None, info: dict) -> list[str]:
     """把 ``selected`` 展开成 key 列表；空 dict = 全部。"""
-    info_keys = [str(item.get("key")) for item in (info.get("signals") or [])
-                 if item.get("key")]
+    items = [item for item in (info.get("signals") or []) if item.get("key")]
+    info_keys = [str(item["key"]) for item in items]
     if not selection:
         return info_keys
     wanted: set[str] = set()
@@ -403,7 +403,8 @@ def _allowed_keys_from_selection(selection: dict | None, info: dict) -> list[str
         for message, signals in messages.items():
             for signal in (signals or []):
                 wanted.add(f"ch{channel}/{message}/{signal}")
-    ordered = [key for key in info_keys if key in wanted]
+    ordered = [key for key, item in zip(info_keys, items)
+               if key in wanted or f"ch{item.get('channel')}/{item.get('message')}/{item.get('signal')}" in wanted]
     # 选择里的 key 可能不在 info（理论上不应发生）：保留 info 里全部 key，避免白屏。
     return ordered or info_keys
 

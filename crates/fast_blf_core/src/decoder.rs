@@ -37,6 +37,7 @@ use crate::error::CoreError;
 use crate::fast_blf;
 
 pub(crate) mod cancel;
+mod enum_values;
 pub(crate) mod progress;
 use self::progress::{DecodeProgress, Dispatch};
 
@@ -493,6 +494,7 @@ impl DecodePlan {
             };
             let mut ch_notes = cached.notes.clone();
             let dbc = &cached.dbc;
+            let enum_index = enum_values::EnumValueIndex::from_dbc(dbc);
 
             for msg in &dbc.messages {
                 let Some(filter) = selected.resolve(channel, &msg.name) else {
@@ -511,7 +513,7 @@ impl DecodePlan {
                     if !filter.is_empty() && !filter.iter().any(|n| n == &sig.name) {
                         continue;
                     }
-                    let mut plan = convert_signal(dbc, msg.id, sig, mux_switch);
+                    let mut plan = convert_signal(dbc, &enum_index, msg.id, sig, mux_switch);
                     // 预消歧：避免信号名为保留字 "timestamp" 或同报文内重名导致 Polars DuplicateError。
                     if plan.name == "timestamp" || used_sig_names.contains(&plan.name) {
                         let base = if plan.name == "timestamp" {
@@ -960,6 +962,7 @@ fn median(samples: &mut [f64]) -> Option<f64> {
 /// DBC 信号 → 预编译信号计划（含 `SIG_VALTYPE_` 浮点、多路复用规则与 `VAL_` 枚举值）。
 fn convert_signal(
     dbc: &Dbc,
+    enum_index: &enum_values::EnumValueIndex,
     message_id: can_dbc::MessageId,
     sig: &DbcSignal,
     mux_switch: Option<&DbcSignal>,
@@ -1025,16 +1028,7 @@ fn convert_signal(
         MultiplexIndicator::Plain | MultiplexIndicator::Multiplexor => None,
     };
 
-    let mut enum_values: Vec<(i64, String)> = dbc
-        .value_descriptions_for_signal(message_id, &sig.name)
-        .map(|descs| {
-            descs
-                .iter()
-                .map(|d| (d.id as i64, d.description.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
-    enum_values.sort_by_key(|(k, _)| *k);
+    let enum_values = enum_index.values_for_signal(message_id, &sig.name);
 
     SignalPlan {
         name: sig.name.clone(),

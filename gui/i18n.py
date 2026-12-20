@@ -316,6 +316,7 @@ ZH_TO_EN: dict[str, str] = {
     "文件名": "File Name",
     "大小": "Size",
     "状态": "Status",
+    "混合状态": "Mixed states",
     "拖入 .blf / .dat 日志文件至此": "Drop .blf / .dat log files here",
     "或点击右上角「+ 添加文件」": "or click \"+ Add Files\" in the top right",
     "通道 / DBC / 信号": "Channel / DBC / Signal",

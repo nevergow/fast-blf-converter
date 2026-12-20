@@ -35,6 +35,8 @@ mod outlier;
 use outlier::{compute_mad_bounds, filter_time_value_stream, OutlierFilter};
 mod time_axis;
 use time_axis::{axis_to_pylist, to_raw_seconds, AxisTick, TimeInfo};
+mod enum_readout;
+pub(crate) mod signal_keys;
 mod html_export;
 use html_export::{render_html, write_html_report};
 mod xy;
@@ -1757,10 +1759,11 @@ pub fn open_session_cancellable(
     };
     initial.sort_by_key(|message| (message.channel, message.frame_id));
 
+    let signal_keys = signal_keys::SignalKeys::from_catalog(catalog_plan.messages());
     let mut catalog: Vec<CatalogSignal> = Vec::new();
     for message in catalog_plan.messages() {
         for signal in &message.signals {
-            let key = format!("ch{}/{}/{}", message.channel, message.name, signal.name);
+            let key = signal_keys.key(message, &signal.name);
             catalog.push(CatalogSignal {
                 key,
                 channel: message.channel,
@@ -1968,6 +1971,7 @@ impl PlotSession {
         for signal in &self.inner.catalog {
             let item = PyDict::new(py);
             item.set_item("channel", signal.channel)?;
+            item.set_item("frame_id", signal.frame_id)?;
             item.set_item("message", &signal.message)?;
             item.set_item("signal", &signal.signal.name)?;
             item.set_item("unit", signal.unit.as_deref())?;
@@ -2069,6 +2073,7 @@ impl PlotSession {
             let signal = &self.inner.catalog[idx];
             let item = PyDict::new(py);
             item.set_item("channel", signal.channel)?;
+            item.set_item("frame_id", signal.frame_id)?;
             item.set_item("message", &signal.message)?;
             item.set_item("signal", &signal.signal.name)?;
             item.set_item("unit", signal.unit.as_deref())?;
@@ -2251,6 +2256,47 @@ impl PlotSession {
         Ok(out)
     }
 
+    /// Latest real cached enum value at each cursor time, without building a view.
+    pub fn enum_samples(
+        &self,
+        py: Python<'_>,
+        keys: &Bound<'_, PyList>,
+        times: &Bound<'_, PyList>,
+    ) -> PyResult<enum_readout::EnumSamples> {
+        use enum_readout::{EnumReadout, MAX_KEYS, MAX_TIMES};
+        if keys.len() > MAX_KEYS || times.len() > MAX_TIMES {
+            return Err(CoreError::bad_config(format!(
+                "enum_samples 最多接受 {MAX_KEYS} 个 keys、{MAX_TIMES} 个 times"
+            ))
+            .into());
+        }
+        let keys: Vec<String> = keys.extract()?;
+        let times: Vec<f64> = times.extract()?;
+        py.detach(move || {
+            catch_session_panic("enum_samples", || {
+                let snapshot = {
+                    let state = self.inner.lock_state();
+                    if state.closed {
+                        return Ok(HashMap::new());
+                    }
+                    let mut snapshot = EnumReadout::new(
+                        state.dir.clone(), Arc::clone(&state.meta), state.time_format,
+                    );
+                    for key in keys {
+                        let Some(&index) = self.inner.catalog_by_key.get(&key) else { continue };
+                        let signal = &self.inner.catalog[index];
+                        let message = (signal.channel, signal.frame_id);
+                        let filter = state.signal_filters.get(&key);
+                        snapshot.add(message, key, &signal.signal, filter, state.time_indices.get(&message));
+                    }
+                    snapshot
+                };
+                snapshot.samples(&times)
+            })
+        })
+        .map_err(Into::into)
+    }
+
     pub fn view<'py>(
         &self,
         py: Python<'py>,
@@ -2266,6 +2312,9 @@ impl PlotSession {
         for item in &view.series {
             let dict = PyDict::new(py);
             dict.set_item("key", &item.key)?;
+            if let Some(&idx) = self.inner.catalog_by_key.get(&item.key) {
+                dict.set_item("frame_id", self.inner.catalog[idx].frame_id)?;
+            }
             dict.set_item("min", PyList::new(py, item.min.iter().copied())?)?;
             dict.set_item("max", PyList::new(py, item.max.iter().copied())?)?;
             dict.set_item("mean", PyList::new(py, item.mean.iter().copied())?)?;
@@ -2616,9 +2665,13 @@ fn prefetch_worker_loop(inner: &Arc<SessionInner>) {
             batch
         };
 
-        let active_snapshot: BTreeSet<String> = {
+        let active_mdf: HashSet<_> = {
             let state = inner.lock_state();
-            state.active.clone()
+            state.active.iter().filter_map(|key| {
+                let signal = &inner.catalog[*inner.catalog_by_key.get(key)?];
+                (signal.channel == crate::mdf3::MDF_VIRTUAL_CHANNEL)
+                    .then_some((signal.frame_id, signal.signal.name.as_str()))
+            }).collect()
         };
         let plans: Vec<MessagePlan> = batch
             .iter()
@@ -2629,10 +2682,7 @@ fn prefetch_worker_loop(inner: &Arc<SessionInner>) {
                     let filtered_sigs: Vec<SignalPlan> = full
                         .signals
                         .iter()
-                        .filter(|sig| {
-                            let sk = format!("ch{}/{}/{}", full.channel, full.name, sig.name);
-                            active_snapshot.contains(&sk)
-                        })
+                        .filter(|sig| active_mdf.contains(&(full.frame_id, sig.name.as_str())))
                         .cloned()
                         .collect();
                     let signals = if filtered_sigs.is_empty() {

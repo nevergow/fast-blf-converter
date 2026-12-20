@@ -26,6 +26,10 @@ use crate::decoder::{
 use crate::error::{CoreError, BLF_OPEN, BLF_PARSE};
 use crate::exporter::TimeFormat;
 use crate::fast_blf;
+use crate::plot_session::signal_keys::SignalKeys;
+
+mod enum_values;
+use enum_values::SeriesEnum;
 
 /// `buckets` 缺省值（`docs/INTERFACE.md` §1.3）。
 pub const DEFAULT_BUCKETS: usize = 2000;
@@ -60,10 +64,13 @@ pub struct SeriesFileError {
 /// 单条曲线的抽稀结果与全量统计（字段名与 §1.3 逐字一致）。
 #[derive(Debug, Clone)]
 pub struct SignalSeries {
+    pub key: String,
     pub channel: u32,
+    pub frame_id: u32,
     pub message: String,
     pub signal: String,
     pub unit: Option<String>,
+    pub(crate) dbc_enum: Option<SeriesEnum>,
     /// 原始采样点数（**不是**桶数）。
     pub count: u64,
     /// 非空桶中心时间（秒）。
@@ -428,20 +435,24 @@ fn scan_time_range(
 
 /// 第二阶段用的一条信号槽位（顺序固定，供输出与解码索引对齐）。
 struct SignalSlot {
+    key: String,
     channel: u32,
+    frame_id: u32,
     message: String,
     signal: String,
     unit: Option<String>,
+    dbc_enum: Option<SeriesEnum>,
 }
 
 /// 第二阶段：解码 + 入桶 + 全量统计。返回每条有采样的曲线的结果。
 ///
 /// 内存 = `信号数 × buckets × sizeof(BucketAgg)` + 输出数组，与采样点数无关。
 #[allow(clippy::too_many_arguments)]
-fn decode_and_bucket(
+fn decode_and_bucket<'a>(
     paths: &[PathBuf],
     failed: &[usize],
-    plan: &DecodePlan,
+    plan: &'a DecodePlan,
+    signal_keys: &SignalKeys<'a>,
     format: TimeFormat,
     raw_min: f64,
     grid_min: f64,
@@ -467,7 +478,9 @@ fn decode_and_bucket(
         for signal in &message.signals {
             indices.push(slots.len());
             slots.push(SignalSlot {
+                key: signal_keys.key(message, &signal.name),
                 channel: message.channel,
+                frame_id: message.frame_id,
                 message: message.name.clone(),
                 signal: signal.name.clone(),
                 unit: if signal.unit.is_empty() {
@@ -475,6 +488,7 @@ fn decode_and_bucket(
                 } else {
                     Some(signal.unit.clone())
                 },
+                dbc_enum: SeriesEnum::from_signal(signal),
             });
         }
         by_key.insert(key, indices);
@@ -606,10 +620,13 @@ fn decode_and_bucket(
         }
         let bucketed = acc.finish();
         series.push(SignalSeries {
+            key: slot.key,
             channel: slot.channel,
+            frame_id: slot.frame_id,
             message: slot.message,
             signal: slot.signal,
             unit: slot.unit,
+            dbc_enum: slot.dbc_enum,
             count: acc.count,
             t: bucketed.t,
             min: bucketed.min,
@@ -758,10 +775,17 @@ pub fn series_for_plot(request: &SeriesRequest) -> Result<SeriesOutput, CoreErro
     };
 
     // 第二阶段：解码 + 入桶 + 全量统计。
+    // Use full DBC identities, independently of the selected or observed frames.
+    // Keep the existing selected decoder plan (including its signal-name rules).
+    let full_plan = (!request.selected.channels.is_empty()).then(|| {
+        DecodePlan::build_lenient(&request.dbc_by_channel, &Selection::default()).0
+    });
+    let signal_keys = SignalKeys::from_catalog(full_plan.as_ref().unwrap_or(&plan).messages());
     let series = decode_and_bucket(
         &request.blf_paths,
         &scan.failed,
         &plan,
+        &signal_keys,
         request.time_format,
         scan.raw_min,
         grid_min,

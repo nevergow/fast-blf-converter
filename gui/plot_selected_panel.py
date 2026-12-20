@@ -26,6 +26,7 @@ try:
     import palettes as color_palettes  # type: ignore
     import theme_tokens  # type: ignore
     from plot_dialogs import CurveColorPickerDialog  # type: ignore
+    from plot_enum import active_tags, cursor_parts, payload_reading, tooltip_text  # type: ignore
     from plot_format import (  # type: ignore
         LINE_STYLE_LABELS,
         SIGNAL_DRAG_MIME,
@@ -60,6 +61,7 @@ except ImportError:
     from gui import palettes as color_palettes  # type: ignore
     from gui import theme_tokens  # type: ignore
     from gui.plot_dialogs import CurveColorPickerDialog  # type: ignore
+    from gui.plot_enum import active_tags, cursor_parts, payload_reading, tooltip_text  # type: ignore
     from gui.plot_format import (  # type: ignore
         LINE_STYLE_LABELS,
         SIGNAL_DRAG_MIME,
@@ -400,18 +402,32 @@ class SelectedSignalsPanel(QFrame):
 
         # 3) 更新各信号行 Y 值列
         row_map = {str(r.get("key") or ""): r for r in (payload.get("rows") or []) if r.get("key")}
+        tags = active_tags(payload)
+        has_enum = any(row.get("has_enum") for row in row_map.values())
+        if ab_on and has_enum:
+            self._lbl_val_col.setText("Y(C/A/B) · ΔY" if single_on else "Y(A/B) · ΔY")
         for key, li in self._items_by_key.items():
             row = row_map.get(key)
             base_tip = str(li.data(_SEL_BASE_TIP_ROLE) or "")
             if row is None:
                 li.setData(_SEL_VAL_ROLE, "")
-                if base_tip:
-                    li.setToolTip(base_tip)
+                li.setToolTip(base_tip)
                 continue
             unit = str(row.get("unit") or "").strip()
             dec = row.get("decimals")
             dec_i = int(dec) if isinstance(dec, int) and 0 <= dec <= 6 else None
             li.setData(_SEL_UNIT_ROLE, unit)
+            if row.get("has_enum"):
+                hover = payload_reading(row, "hover")
+                if tags:
+                    val_str = " · ".join(cursor_parts(row, tags, limit=16, compact=True))
+                    extra = cursor_parts(row, tags, unit=unit)
+                else:
+                    val_str = hover.legend(dec_i, limit=16)
+                    extra = [hover.legend(dec_i, unit=unit)] if hover.label else []
+                li.setData(_SEL_VAL_ROLE, val_str)
+                li.setToolTip(tooltip_text("\n".join(filter(None, (base_tip, " · ".join(extra))))) if extra else base_tip)
+                continue
             u_sfx = f" {unit}" if unit else ""
             vc = row.get("val_c")
             va = row.get("val_a")

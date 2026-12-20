@@ -78,6 +78,7 @@ fast_blf_core.convert(config: dict, progress_cb: Callable[[dict], None] | None =
 | `ffill` | `bool` | **兼容别名**（Step 14 起，等价于 `fill_policy="hold"`），默认 `false`。仅在 `split_by_message == false` 且 `resample_hz == None`（保持原始时序）时生效：对 outer join 后的宽表做前向填充 |
 | `fill_policy` | `str` | 填充策略：`none`（不填充，留空）\| `hold`（阶梯保持/ZOH：把最近一次**真实采样**保持到下一拍，**不造新值**）\| `linear`（线性插值：**会在两个真实采样点之间造出从未采样过的数值**）。**未显式给出时按路径取默认**：重采样网格路径（`resample_hz != None`）= `hold`；保持原始时序的宽表 = `none`（即 `ffill=false` 的现状）。`ffill=true` 等价于显式指定 `hold`。拆表模式下不生效（同一报文内周期一致、不产生跨信号空值）；宽表-原时序与宽表-网格按上述默认生效。**状态/枚举/计数类信号必须用 `hold`**——线性插值会把档位 1→2 插成 1.5、把累加计数插成小数。`none` 在网格路径上无意义（网格点必须有值）→ 按 `hold` 处理并记 `warnings` |
 | `ffill_max_gap_ms` | `float \| None` | 默认 `None`。仅 `hold` 生效：某行往前超过该毫秒数找不到新采样时**不再保持**，该行置空——防止"通信中断/丢帧"被旧值掩盖成"一直正常"。受影响行数按信号计入 `warnings` |
+| `decode_enum_text` | `bool` | **可选**，默认 `false`。启用后为有 `VAL_` 的信号追加相邻 `_text` 列（与数值列同名冲突时消歧），按通道、报文名、完整帧 ID 和原始信号名查表。未知码、空值及无法确定真实状态的线性插值不填文字；数值列不变。 |
 | `time_format` | `str` | 时间列口径，默认 `"relative_s"`。取值：`relative_s`（相对秒，float）\| `relative_ms`（相对毫秒，float）\| `absolute`（`YYYY-MM-DD HH:MM:SS.ffffff` 字符串）\| `unix_s`（绝对秒，float）。列名统一保持 `timestamp` |
 
 `cancel()` 是幂等的协作取消请求，置位后不可重置。内核在准备、解码和导出检查点观察到请求时抛出以 `CANCELLED:` 开头的 `CoreError`；它不会撤销已经完成的转换。原有通过进度回调抛取消异常的用法仍受支持。
@@ -122,7 +123,9 @@ config 字段（在 `convert` 的 config 之上）：
   "buckets": int,                        # 实际使用的桶数
   "series": [
     {
-      "channel": int, "message": str, "signal": str, "unit": str | None,
+      "key": str, "channel": int, "frame_id": int, "message": str, "signal": str, "unit": str | None,
+      # 仅信号有 DBC VAL_ 时附带以下三个字段；枚举键是原始码，桶统计仍是物理值。
+      "enum_values": dict[int, str], "factor": float, "offset": float,
       "count": int,                      # 该信号的**原始采样点数**（不是桶数）
       "t":    [float, ...],              # 桶中心时间，长度 = 非空桶数
       "min":  [float, ...], "max": [float, ...], "mean": [float, ...],
@@ -225,17 +228,20 @@ sess = fast_blf_core.open_plot_session(config, progress_cb=None)   # -> PlotSess
 
 | 方法 | 返回 | 说明 |
 |---|---|---|
-| `info()` | `{t_min, t_max, t_min_str, t_max_str, files, cache_bytes, cache_hit, evicted_bytes, prefetch_busy, pyramid_bytes, pyramid_budget_bytes, warnings:[str], signals:[{channel,message,signal,unit,cached,**key**}]}` | 打开后立刻可用；`key` = `"ch{channel}/{message}/{signal}"`，与 `statistics/add_signals/remove_signals` 入参完全一致。`pyramid_bytes` 是当前常驻金字塔字节数（受 `pyramid_budget_bytes` 限，默认 256 MiB，超限按 LRU 淘汰并计入 `warnings`） |
+| `info()` | `{t_min, t_max, t_min_str, t_max_str, files, cache_bytes, cache_hit, evicted_bytes, prefetch_busy, pyramid_bytes, pyramid_budget_bytes, warnings:[str], signals:[{channel,frame_id,message,signal,unit,cached,key}]}` | 打开后立刻可用；`info_for_keys(keys)` 用同一信号标识。`pyramid_bytes` 是当前常驻金字塔字节数（受 `pyramid_budget_bytes` 限，默认 256 MiB，超限按 LRU 淘汰并计入 `warnings`） |
 | `set_time_format(fmt)` | `None` | **纯显示层**，零解码、零 I/O（≤16 ms） |
 | `add_signals(items)` | `{added:int, pending:int}` | 已缓存的立即生效；未缓存的转后台预取 |
 | `remove_signals(items)` | `{removed:int}` | 只影响绘制与统计 |
 | `prefetch_status()` | `{busy, done, total, message}` | 供界面显示 |
 | `view(t0, t1, width_px)` | `{t:[float], series:[{key, min:[], max:[], mean:[]}], truncated:bool}` | **只返回该窗口**的 min/max 包络，每信号点数 ≤ `2*width_px`，桶数由 `width_px` 决定。`truncated` **只表示真正缺数据**（后台预取未完成或读盘/解码出错），"信号本身稀疏"不算截断 |
+| `enum_samples(keys, times)` | `dict[str, list[float \| None]]` | 供游标异步读取真实帧值，不读取窗口或重建金字塔。 |
 | `stats(keys)` | `[{key, count, vmin, vmax, mean, first, last, pending}]` | 全量原始数据口径。**未知 key → `BAD_CONFIG` 并点名**；已知但尚未就绪 → `count=0, pending=true` 占位，**绝不静默少返回**（调用方可按位置对齐） |
 | `export_html(path, title)` | `{ok, bytes}` | 复用缓存，秒级；单文件离线可开 |
 | `close()` | `None` | 释放句柄；缓存文件保留供下次复用（受预算 LRU 管理） |
 
-`key` = `"ch{channel}/{message}/{signal}"` 字符串，全链路唯一标识。
+**预览信号标识：** 默认 `key = "ch{channel}/{message}/{signal}"`。同通道、同名报文、同名信号对应多个完整帧 ID 时，最小 ID 保留原 key，其余用 `"ch{channel}/{message}@{frame_id:08X}/{signal}"`。依据完整 DBC 目录，不随命中帧改变；`message`、`signal` 保持原样。静态预览、会话目录及 `view` 的原始信号、渐进预览（`preview_keys` / `preview_chunk.partial_preview.series`）共享此标识，并提供整数 `frame_id`（含扩展位）。渐进与静态预览只对有 `VAL_` 的信号附带 `enum_values: dict[int, str]`、`factor`、`offset`；数值包络不变。
+
+**游标真值：** `enum_samples` 接受最多 256 个 key 和 8 个时刻，超限为 `BAD_CONFIG`。`times` 使用 `view` 坐标（`relative_ms` 也传秒）；输出按入参顺序对齐。每点取不晚于该时刻的最后一帧（同时间取缓存中最后一帧），返回物理值，未知枚举码仍返回数值。首帧前、非有限时间、最近帧无效或被过滤时返回 `None`，不向未来取值，也不回填过去状态。毛刺过滤最多检查左右各 8 帧，需要更多上下文时同样报 `BAD_CONFIG`。未缓存/空段、普通信号、计算信号和未知 key 不返回；关闭后为空字典。缓存读盘错误以 `CoreError` 上抛，不作为无值处理。
 
 ## 2. 进度回调协议（唯一线程接口）
 
