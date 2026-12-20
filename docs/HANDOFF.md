@@ -1,10 +1,10 @@
-# Fast BLF Converter — 当前交接（2026-12-21 00:08 CST）
+# Fast BLF Converter — 当前交接（2026-12-21 07:27 CST）
 
 执行协议见 `docs/EXECUTION_PROTOCOL.md`，任务清单与验收标准见 `docs/ROADMAP.md`，编码规范见 `docs/CODING_AGENT.md`。历史切片 `docs/tasks/step*.md` 不作为本轮 TODO。
 
 ## 1. 当前工作状态
 
-- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。已完成 0、1 阶段及 2.0；**2.1 已触发连续性能回归停止条件并回滚，当前 Goal 停止开发推进**。最近功能提交 `f2e9f65`，HEAD / ahead 数以 `git status` 和 `git log` 为准。所有本地提交均未 push。
+- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。已完成 0、1 阶段及 2.0、2.1；下一任务 2.2。最近功能提交 `4b9f79e`，HEAD / ahead 数以 `git status` 和 `git log` 为准。所有本地提交均未 push。
 - 接手时已存在的未跟踪文件 `docs/EXECUTION_PROTOCOL.md` 保留原样，不属于本次提交。
 - 旧 scratch worktree `/Users/wuzeqin/.hermes/cache/scratch/blf-review.ytQB08/tree`（detached `636d02e`）仍保留 5 个原始未提交文件。其备份 `.git/blf-perf-work-checkpoint.fAV8ob/` 已逐文件比较一致，2.0a/b 已从备份移至主仓继续开发。旧 worktree 未修改。
 - 完整 2.4M CAN 帧数据备份 `.git/blf-perf-fixture.rN4xmL/`，包括 BLF、DBC 和带 SHA256 的 manifest。可用 `tests/make_plot_perf_fixture.py --out-dir <dir>` 重建。压测数据不入 Git。
@@ -55,7 +55,7 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 - `git diff --check` 通过。禁止裸 `cargo build` 加载扩展，Rust 改动使用上述 `--build` 或 `scripts/dev_install.sh release`。Rust 测试需 `DYLD_FALLBACK_LIBRARY_PATH=/opt/anaconda3/lib RUST_TEST_THREADS=1`。GUI 测试隔离 HOME、配置、日志、TMPDIR；Qt `offscreen`。
 - 测试历史注意：真实预览初始时间窗口只显示前 2 秒或 2%，黄金全域校验先点击 Fit All；不能 monkeypatch 只读原生 `PlotSession.view`；基准通过透明 Python 代理收集 `_perf_ns`，不改原生实例。
 
-## 5. 停止 Checkpoint — 2.1 视口裁剪未通过性能验收
+## 5. 历史 Checkpoint — 2.1 首轮停止与回滚
 
 尝试为 Rust 会话增加独立 `view_keys` 子集查询，GUI 按实际滚动视口查询和绘制，保留原 active 集合；全图/CSV 导出显式获取完整信号，屏外数值读数通过异步小窗口查询维持。新增原生/Qt 测试，初次针对性测试发现嵌入式 CSV 导出仍使用裁剪缓存，修复后相关 8 项测试全部通过。全量性能结果如下（每项 20 次，数据 SHA、视口、DPR、操作序列与 2.0 一致）：
 
@@ -73,4 +73,13 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 - 第一次性能失败的证据：屏外读数完成触发额外画布更新，Hover/A/B 交互 P50 完成延迟约翻倍。针对性修复只取消屏外读数回调主动调用画布 `update()`，针对性 8/8 复验通过。
 - 第二次性能失败的证据：读数面板/浮层联动仍产生额外 paintEvent（Hover 20→40、A/B 各 40→60），Hover/A/B 完成延迟较基线仍分别上升约 17% / 23% / 24%。Qt paintEvent 的累计耗时与 P95 完成延迟亦保存在 JSON。根据 `EXECUTION_PROTOCOL.md` 第 10 节，禁止第三轮继续修复；2.1 未进入全套门禁或功能提交。
 - 完整证据目录 `tmp/goal-validation/sol-viewport-target/`：`targeted.log`、`targeted-retry.log`、`targeted-perf-retry.log`、`viewport.json`、`viewport-retry.json`、`benchmark.log`、`benchmark-retry.log`。`rollback/tracked.patch` 保存被回滚的 5 个跟踪文件修改；`rollback/` 内对应路径保存 3 个新增文件与原 Git 状态，已通过 `git apply --check`。仅回滚本步文件，接手时未跟踪的 `docs/EXECUTION_PROTOCOL.md` 和旧 worktree 原样保留。
-- 回滚后主仓源码与 2.0 验收提交一致，后续任务保持未完成。Release 内核已重新构建并通过加载及 API 检查，确认不存在已回滚的 `view_keys` 接口；2.0 基准 smoke/fixture 2/2 重新通过，日志见 `rollback/build-release.log`、`rollback/targeted.log`。待用户明确新的恢复方案后重新进入 2.1，优先解决屏外读数与浮层联动造成的重复绘制，保留全部读数语义及完整导出。
+- 回滚后主仓源码与 2.0 验收提交一致，Release 内核重新构建并通过加载及 API 检查，2.0 基准 smoke/fixture 2/2 重新通过，日志见 `rollback/build-release.log`、`rollback/targeted.log`。
+
+## 6. Checkpoint — 2.1 恢复后验收通过
+
+- 用户明确授权新方案，恢复原 Roadmap 与两次失败停止规则。提交 `4b9f79e`，恢复有界作用域视口查询与完整导出，浮层仅在显示内容或可见性变化时调整布局，避免重复 `adjustSize()` / `raise_()` 导致画布重绘。
+- 恢复前基线：`sol-viewport-resume-baseline/run-ym7gliid`，Rust 198+4、仓库正式 Pytest 100、Acceptance 56、9 项自检均通过。首次 runner 自动发现 `tmp/.../rollback/tests` 中两份历史回滚测试，导致总计 100 passed / 2 archived failed；两项失败均为已回滚 API 不存在。已将本地 runner 的 Pytest 命令改为仓库 README 的 `pytest tests/ -q`，覆盖全部正式测试并保留原始证据。
+- `sol-viewport-resume/targeted.log` 21/21 通过；`docs/performance/viewport.json` 为完整同口径 2.4M 帧、24 信号、20 次复测，24/24 黄金尖峰通过，波形查询 24→8 条，屏外数值仅查至多 9 个桶。
+- 与 2.0 基线相比的 P50 完成延迟（ms）：Zoom 1677.2→1499.3，Pan 1418.5→1292.9，Hover 1300.0→1272.8，Cursor A 1354.9→1325.8，Cursor B 1351.3→1322.3；各操作 P95/P99 亦下降，绘制次数 40/20/20/40/40 与基线一致。RSS 峰值 338.0→341.2 MiB。离屏性能数据的适用范围见第 3 节。
+- `sol-viewport-resume-acceptance/run-jjic98ud`：Release/Debug 构建、Rust 198/198 + ignored 4/4、Pytest 103/103、Acceptance 56/56、9 项离屏自检、Git guard 全部通过，退出 0。
+- 下一项 2.2 像素封顶与缩放精化，重点核对真实波形绘图区宽度与 min/max 点数约束，并保持现有 X-Y、CSV 和 PNG 路径兼容。
