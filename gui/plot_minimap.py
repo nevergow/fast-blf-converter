@@ -62,8 +62,14 @@ class PlotScrollArea(QScrollArea):
     def scrollContentsBy(self, dx: int, dy: int) -> None:  # noqa: N802 - Qt 命名
         super().scrollContentsBy(dx, dy)
         canvas = self.widget()
-        if dy and canvas is not None and getattr(canvas, "mode", None) == "lanes":
-            canvas.update()
+        if dy and canvas is not None and getattr(canvas, "mode", None) in ("lanes", "unit_lanes"):
+            canvas.viewport_scrolled()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        canvas = self.widget()
+        if canvas is not None and hasattr(canvas, "viewport_scrolled"):
+            canvas.viewport_scrolled()
 
     def wheelEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         canvas = self.widget()
@@ -527,7 +533,8 @@ class CursorFloatStrip(QFrame):
         self.setVisible(False)
         self.apply_theme()
 
-    def update_payload(self, payload: dict, *, selected_key: str | None = None) -> None:
+    def update_payload(self, payload: dict, *, selected_key: str | None = None) -> bool:
+        """Return whether the displayed content or visibility needs repositioning."""
         pal = theme_tokens.current()
         a_col = pal.accent if pal.mode == theme_tokens.DARK_MODE else "#245B7A"
         b_col = pal.warning if pal.mode == theme_tokens.DARK_MODE else "#C24D2C"
@@ -566,16 +573,18 @@ class CursorFloatStrip(QFrame):
         elif c_on and cc:
             parts.append(f"<span style='color:{a_col};font-weight:700'>C</span> {cc}")
         value, tooltip = float_cursor_values(payload, selected_key)
-        self.lbl_summary.setToolTip(tooltip)
+        if tooltip != self.lbl_summary.toolTip():
+            self.lbl_summary.setToolTip(tooltip)
         if value:
             parts.append(escape(value))
-        if parts:
-            self.lbl_summary.setText("&nbsp;&nbsp;&nbsp;".join(parts))
-            self.adjustSize()
-            self.setVisible(True)
-        else:
-            self.lbl_summary.clear()
-            self.setVisible(False)
+        summary = "&nbsp;&nbsp;&nbsp;".join(parts)
+        text_changed = summary != self.lbl_summary.text()
+        visibility_changed = bool(parts) == self.isHidden()
+        if text_changed:
+            self.lbl_summary.setText(summary)
+        if visibility_changed:
+            self.setVisible(bool(parts))
+        return text_changed or visibility_changed
 
     def apply_theme(self) -> None:
         pal = theme_tokens.current()

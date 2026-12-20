@@ -59,6 +59,7 @@ try:
     import palettes as color_palettes  # type: ignore
     import plot_enum  # type: ignore
     import plot_format  # type: ignore
+    import plot_viewport  # type: ignore
     from plot_enum_query import EnumSampleQuery  # type: ignore
     import theme_tokens  # type: ignore
     import view_tabs  # type: ignore
@@ -69,6 +70,7 @@ except ImportError:
     from gui import palettes as color_palettes  # type: ignore
     from gui import plot_enum  # type: ignore
     from gui import plot_format  # type: ignore
+    from gui import plot_viewport  # type: ignore
     from gui.plot_enum_query import EnumSampleQuery  # type: ignore
     from gui import theme_tokens  # type: ignore
     from gui import view_tabs  # type: ignore
@@ -375,6 +377,9 @@ class PlotCanvas(QWidget):
         self._session = None
         self._enum_query = EnumSampleQuery(self)
         self._enum_query.changed.connect(self._enum_samples_ready)
+        self._point_readouts = EnumSampleQuery(self)
+        # Offscreen readouts refresh panels only; they cannot change painted lanes.
+        self._point_readouts.changed.connect(self._emit_readout)
         self._enum_buckets = plot_enum.AggregateEnumBuckets()
         self._info: dict = {}
         self._config: dict = {}
@@ -388,6 +393,11 @@ class PlotCanvas(QWidget):
         self._cache: dict[str, SeriesCache] = {}
         #: 跨标签页视窗桶缓存：key -> (vp_sig, SeriesCache)，切回已访问标签页时命中则 0 次 FFI 秒画
         self._tab_cache_store: dict[str, tuple[tuple, SeriesCache]] = {}
+        self._viewport_requested: set[str] = set()
+        self._full_render = False
+        self._viewport_timer = QTimer(self)
+        self._viewport_timer.setSingleShot(True)
+        self._viewport_timer.timeout.connect(self._sync_viewport_scope)
 
         self._time_format = time_format or "relative_s"
         self._time_choices = list(TIME_FORMAT_CHOICES)
@@ -685,6 +695,9 @@ class PlotCanvas(QWidget):
         """静态回退通道（"不建缓存继续"）：一份一次性抽稀数据，不持有会话。"""
         self._session = None
         self._enum_query.set_source(None)
+        self._point_readouts.set_source(None)
+        self._viewport_timer.stop()
+        self._viewport_requested.clear()
         self._static_data = dict(data or {})
         self._static_data_raw = {
             **self._static_data,
@@ -770,6 +783,9 @@ class PlotCanvas(QWidget):
         self._streaming_active = True
         self._session = None
         self._enum_query.set_source(None)
+        self._point_readouts.set_source(None)
+        self._viewport_timer.stop()
+        self._viewport_requested.clear()
         if first_chunk:
             self._readout_t = self._hover_t = self._hover_pos = None
         self._static_data = dict(data)
@@ -851,6 +867,9 @@ class PlotCanvas(QWidget):
         session = self._session
         self._session = None
         self._enum_query.set_source(None)
+        self._point_readouts.set_source(None)
+        self._viewport_timer.stop()
+        self._viewport_requested.clear()
         self._enum_buckets.set_data(None)
         if session is not None and self._has_visible_enum():
             self._hover_t = self._hover_pos = None
@@ -1001,9 +1020,11 @@ class PlotCanvas(QWidget):
             self.request_view(coarse=False)
             return
         width_px = max(1, int(self._actual_width()))
-        vis_active = [k for k in self.visible_keys() if k in self._active_keys]
+        vis_active = self._waveform_query_keys()
         if not vis_active:
             self._cache = {}
+            self._viewport_requested.clear()
+            self._reset_point_readouts()
             self._geometry.clear()
             self._backing_pixmap = None
             self._publish_readout()
@@ -1025,6 +1046,8 @@ class PlotCanvas(QWidget):
                 restored[k] = hit[1]
         self._last_fetch_width = width_px
         self._cache = restored
+        self._viewport_requested = set(vis_active)
+        self._reset_point_readouts()
         self._data_version += 1
         self._geometry.clear()
         self._layout_version += 1
@@ -1043,15 +1066,19 @@ class PlotCanvas(QWidget):
         self._last_fetch_width = width_px
         if self._session is not None:
             t0, t1 = self._display_range()
+            keys = self._waveform_query_keys()
+            scope = keys if set(keys) != self._active_keys else None
             try:
-                result = self._session.view(float(t0), float(t1), width_px)
+                result = plot_viewport.query_view(self._session, float(t0), float(t1), width_px, scope)
             except Exception as exc:  # noqa: BLE001 - 视图失败不能打断窗口
                 self._last_error = f"{type(exc).__name__}: {exc}"
                 result = {}
             self._view_call_count += 1
             self._cache = self._cache_from_view(result)
+            self._viewport_requested = set(keys) if result else set()
+            self._reset_point_readouts()
             vp_sig = self._view_cache_sig(width_px)
-            for k in self._active_keys:
+            for k in keys:
                 self._tab_cache_store[k] = (vp_sig, self._cache.get(k))
             for k, sc in self._cache.items():
                 self._tab_cache_store[k] = (vp_sig, sc)
@@ -1074,6 +1101,69 @@ class PlotCanvas(QWidget):
         self.view_refreshed.emit()
         self._publish_readout()
         self.update()
+
+    def waveform_viewport_keys(self) -> list[str]:
+        if self._full_render or not self._is_stacked_mode():
+            return self.visible_keys()
+        clip = plot_viewport.viewport_rect(self, self._find_scroll_area())
+        if self._mode == "lanes":
+            groups = [(keys, rect) for _, keys, rect, _ in self._lane_group_rects()]
+        else:
+            groups = [(keys, rect) for _, keys, rect in self._unit_lane_rects()]
+        return plot_viewport.lane_keys(groups, clip)
+
+    def _waveform_query_keys(self) -> list[str]:
+        if self._session is None or not hasattr(self._session, "view_keys"):
+            return [key for key in self.visible_keys() if key in self._active_keys]
+        return [key for key in self.waveform_viewport_keys() if key in self._active_keys]
+
+    def viewport_scrolled(self) -> None:
+        """Called by the real scroll area after its viewport changes."""
+        if self._session is not None and hasattr(self._session, "view_keys"):
+            self._viewport_timer.start(0)
+        self.update()
+
+    def _sync_viewport_scope(self) -> None:
+        if self._session is None or self._full_render:
+            return
+        needed = set(self._waveform_query_keys())
+        if needed.difference(self._viewport_requested):
+            self.restore_or_request_view()
+
+    def _reset_point_readouts(self) -> None:
+        if self._session is None or not hasattr(self._session, "view_keys"):
+            self._point_readouts.set_source(None)
+            return
+        self._point_readouts.set_source(plot_viewport.point_sampler(
+            self._session, self._display_range(), max(1, self._last_fetch_width),
+            {key: self.style(key).line_style for key in self._keys}, self._sample_at_time,
+        ))
+
+    def full_window_caches(self) -> dict[str, SeriesCache]:
+        """Exports still include every visible active signal, including offscreen lanes."""
+        keys = [key for key in self.visible_keys() if key in self._active_keys]
+        cached = [self._cache[key] for key in keys if key in self._cache]
+        aligned = not cached or all(row.times is cached[0].times or row.times == cached[0].times
+                                    for row in cached)
+        if self._session is None or (set(keys).issubset(self._viewport_requested) and aligned):
+            return self._cache
+        t0, t1 = self._display_range()
+        result = plot_viewport.query_view(self._session, t0, t1, self._actual_width(), keys)
+        self._view_call_count += 1
+        return self._cache_from_view(result)
+
+    def grab_full_waveform(self) -> QPixmap:
+        cache = self._cache
+        self._cache = self.full_window_caches()
+        self._full_render = True
+        self._geometry.clear()
+        self._backing_pixmap = None
+        try:
+            return self.grab()
+        finally:
+            self._full_render = False
+            self._cache = cache
+            self._invalidate_layout()
 
     def _cache_from_view(self, result: dict) -> dict[str, SeriesCache]:
         raw_times = list(result.get("t") or [])
@@ -1654,6 +1744,7 @@ class PlotCanvas(QWidget):
         self._time_format = time_format
         # A：口径变了，Y 覆盖的时间窗口语义随之失效。
         self._enum_query.invalidate()
+        self._reset_point_readouts()
         self._y_override.clear()
         self._invalidate_layout()
         self._publish_readout()
@@ -1766,6 +1857,8 @@ class PlotCanvas(QWidget):
     def set_series_line_style(self, key: str, line_style: str) -> None:
         if key in self._styles and line_style in LINE_STYLE_LABELS:
             self._styles[key].line_style = line_style
+            self._reset_point_readouts()
+            self._publish_readout()
             self._geometry.pop(key, None)
             self._backing_pixmap = None
             self._layout_version += 1
@@ -2006,7 +2099,7 @@ class PlotCanvas(QWidget):
         self._unit_lane_rects_cache = None
         self._backing_pixmap = None
         self._backing_key = None
-        self.update()
+        self.viewport_scrolled()
 
     # ------------------------------------------------- 平行参考线 & Common Axis ----
     def reference_lines(self) -> list[ReferenceLine]:
@@ -2828,10 +2921,16 @@ class PlotCanvas(QWidget):
             painter.drawPixmap(0, 0, self._backing_pixmap)
         elif self._mode == "lanes":
             painter.fillRect(self.rect(), QColor(pal.plot_bg))
-            self._paint_lanes(painter, QRectF(event.rect()))
+            clip = QRectF(event.rect())
+            if not self._full_render:
+                clip = clip.intersected(plot_viewport.viewport_rect(self, self._find_scroll_area()))
+            self._paint_lanes(painter, clip)
         elif self._mode == "unit_lanes":
             painter.fillRect(self.rect(), QColor(pal.plot_bg))
-            self._paint_unit_lanes(painter, QRectF(event.rect()))
+            clip = QRectF(event.rect())
+            if not self._full_render:
+                clip = clip.intersected(plot_viewport.viewport_rect(self, self._find_scroll_area()))
+            self._paint_unit_lanes(painter, clip)
         else:
             painter.fillRect(self.rect(), QColor(pal.plot_bg))
             self._paint_overlay(painter)
@@ -3714,7 +3813,7 @@ class PlotCanvas(QWidget):
         """在可见曲线上绘制游标交点圆点，拖动游尺时即时对准各曲线采样值。"""
         pal = theme_tokens.current()
         stroke_bg = QColor(pal.plot_bg)
-        for key in self.visible_keys():
+        for key in self.waveform_viewport_keys():
             rect = self._rect_for_key(key)
             if rect is None or rect.width() <= 2 or rect.height() <= 2:
                 continue
@@ -3967,7 +4066,9 @@ class PlotCanvas(QWidget):
                 return plot_enum.real_reading(self._enum_query.value(key, t), meta)
             tolerance = (self._view[1] - self._view[0]) / max(1.0, self._time_rect().width()) * 0.51
             return self._enum_buckets.reading(key, t, meta, tolerance)
-        value = self._sample_at_time(self._cache.get(key), t, line_style=self.style(key).line_style)
+        cache = self._cache.get(key)
+        value = (self._point_readouts.value(key, t) if cache is None else
+                 self._sample_at_time(cache, t, line_style=self.style(key).line_style))
         return plot_enum.Reading(value)
 
     def _hover_reading(self, key: str) -> plot_enum.Reading:
@@ -4117,6 +4218,13 @@ class PlotCanvas(QWidget):
     def _publish_readout(self) -> None:
         if self._session is not None:
             keys = [key for key in self.visible_keys() if self._is_enum(key)]
+            point_keys = [key for key in self.visible_keys() if key in self._active_keys
+                          and key not in self._cache and not self._is_enum(key)]
+            self._point_readouts.request(
+                point_keys, (self._readout_t, self._cursor_c, self._cursor_a, self._cursor_b),
+                mode=(self._data_version, self._time_format),
+                offset=self._raw_min if self._time_format == "unix_s" else 0.0,
+            )
             self._enum_query.request(
                 keys, (self._readout_t if self._hover_pos is not None else None,
                        self._cursor_c, self._cursor_a, self._cursor_b),
@@ -4983,7 +5091,7 @@ class PreviewWindow(QWidget):
             return
         if not target.lower().endswith(".png"):
             target += ".png"
-        pm = self.canvas.grab()
+        pm = self.canvas.grab_full_waveform()
         if pm.save(target, "PNG"):
             self.readout.setText(f"已导出视图 PNG：{target}")
 
@@ -4999,7 +5107,8 @@ class PreviewWindow(QWidget):
             return
         if not target.lower().endswith(".csv"):
             target += ".csv"
-        caches = [(k, self.canvas.cache_for(k)) for k in vis_keys]
+        full_caches = self.canvas.full_window_caches()
+        caches = [(k, full_caches.get(k)) for k in vis_keys]
         caches = [(k, c) for k, c in caches if c is not None and c.times]
         if not caches:
             self.readout.setText("当前窗口无采样数据")
@@ -6628,36 +6737,30 @@ class PreviewWorkspace(QWidget):
         qp_w = 0
         has_qp = hasattr(self, "floating_quick_pill")
         if has_qp:
-            self.floating_quick_pill.adjustSize()
             qp_w = self.floating_quick_pill.sizeHint().width()
 
         if hasattr(self, "floating_hud"):
-            self.floating_hud.adjustSize()
             hud_w = min(w - 24, self.floating_hud.sizeHint().width())
             if has_qp and qp_w + 14 + 12 + hud_w + 12 <= w:
                 # 宽度足够容纳左右两枚胶囊时，优先居中；若左侧胶囊变宽（如出现隐藏计数）则轻微右让，避免隐藏左下快捷胶囊
                 hud_x = min(w - hud_w - 12, max(14 + qp_w + 12, (w - hud_w) // 2))
                 self.floating_quick_pill.setGeometry(14, bottom_y, qp_w, 36)
                 self.floating_quick_pill.setVisible(True)
-                self.floating_quick_pill.raise_()
             else:
                 hud_x = max(12, (w - hud_w) // 2)
                 if has_qp:
                     self.floating_quick_pill.setVisible(False)
             self.floating_hud.setGeometry(hud_x, bottom_y, hud_w, 36)
-            self.floating_hud.raise_()
 
         if hasattr(self, "cursor_float_strip") and self.cursor_float_strip.isVisible():
-            self.cursor_float_strip.adjustSize()
             cw = min(w - 32, self.cursor_float_strip.sizeHint().width())
             cy = max(12, bottom_y - 34)
             self.cursor_float_strip.setGeometry(max(12, (w - cw) // 2), cy, cw, 28)
-            self.cursor_float_strip.raise_()
 
     def _on_cursor_float_updated(self, payload: dict) -> None:
         if hasattr(self, "cursor_float_strip"):
-            self.cursor_float_strip.update_payload(payload, selected_key=self.canvas.selected_key())
-            self._position_floating_overlays()
+            if self.cursor_float_strip.update_payload(payload, selected_key=self.canvas.selected_key()):
+                self._position_floating_overlays()
         if hasattr(self, "signal_chip_strip") and self.signal_chip_strip.isVisible():
             self.signal_chip_strip.update_readouts(plot_enum.chip_readouts(payload))
 
@@ -7802,15 +7905,17 @@ class PreviewWorkspace(QWidget):
 
     def _on_canvas_view_refreshed(self) -> None:
         if self.has_data():
-            if self.canvas.is_full_view():
-                self.minimap.set_overview(self.canvas.overview_series(3))
+            overview = self.canvas.overview_series(3) if self.canvas.is_full_view() else []
+            if overview:
+                self.minimap.set_overview(overview)
                 self._overview_populated = True
             elif not self._overview_populated and self._session is not None:
                 # 首次加载默认处于局部视口时，主动拉一次轻量 240px 全跨度概览填满缩略图，避免空白。
                 try:
                     full_t0, full_t1 = self.canvas._full  # noqa: SLF001
                     if full_t1 > full_t0 and self.canvas.visible_keys():
-                        ov = self._session.view(float(full_t0), float(full_t1), 240)
+                        ov = plot_viewport.query_view(self._session, float(full_t0), float(full_t1), 240,
+                                                      self.canvas.visible_keys()[:3])
                         times = list(ov.get("t") or [])
                         series_map = {
                             str(s.get("key")): s
@@ -8877,7 +8982,7 @@ class PreviewWorkspace(QWidget):
         dlg.set_progress(35, "正在渲染画布截图…", target)
         QApplication.processEvents()
         active_widget = self.xy_canvas if self._x_mode == "xy" else self.canvas
-        pm = active_widget.grab()
+        pm = active_widget.grab() if active_widget is self.xy_canvas else self.canvas.grab_full_waveform()
         dlg.set_progress(75, "正在写入 PNG 文件…", target)
         QApplication.processEvents()
         ok = pm.save(target, "PNG")
@@ -8941,7 +9046,8 @@ class PreviewWorkspace(QWidget):
             return
         if not target.lower().endswith(".csv"):
             target += ".csv"
-        caches = [(k, self.canvas.cache_for(k)) for k in vis_keys]
+        full_caches = self.canvas.full_window_caches()
+        caches = [(k, full_caches.get(k)) for k in vis_keys]
         caches = [(k, c) for k, c in caches if c is not None and c.times]
         if not caches:
             return

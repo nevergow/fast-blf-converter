@@ -53,12 +53,19 @@ class Probe:
                 return getattr(native, name)
 
             def view(self, *args, **kwargs):
+                return self._timed_view(native.view, *args, **kwargs)
+
+            def view_keys(self, *args, **kwargs):
+                return self._timed_view(native.view_keys, *args, **kwargs)
+
+            def _timed_view(self, method, *args, **kwargs):
                 started = time.perf_counter_ns()
-                result = native.view(*args, **kwargs)
+                result = method(*args, **kwargs)
                 ended = time.perf_counter_ns()
                 timing = result["_perf_ns"]
                 probe.queries.append({"start": started, "end": ended,
                                       "width": args[2], "range": list(args[:2]),
+                                      "requested_keys": len(args[3]) if len(args) > 3 else None,
                                       "series": len(result["series"]), "buckets": len(result["t"]),
                                       "truncated": result["truncated"],
                                       "gui_thread": threading.get_ident() == probe.gui_thread, **timing})
@@ -110,7 +117,9 @@ def settle(app, probe, canvas, mark, require_query=False):
         queries, frames, _ = probe.since(mark)
         if not frames or (require_query and not queries):
             return False
-        if canvas._refine_timer.isActive() or canvas._pan_timer.isActive():
+        if (canvas._refine_timer.isActive() or canvas._pan_timer.isActive()
+                or canvas._viewport_timer.isActive() or canvas._point_readouts._running
+                or canvas._point_readouts._timer.isActive()):
             return False
         last = max(frames[-1][1], *(q["end"] for q in queries)) if queries else frames[-1][1]
         return time.perf_counter_ns() - last >= 250_000_000

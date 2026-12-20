@@ -33,7 +33,9 @@ use crate::frame_cache::{self, CacheMeta, CacheOptions, CachedMessageMeta};
 
 mod outlier;
 mod perf_timing;
-use perf_timing::{elapsed_ns, PerfTiming};
+use perf_timing::PerfTiming;
+mod viewport;
+use viewport::includes_key;
 use outlier::{compute_mad_bounds, filter_time_value_stream, OutlierFilter};
 mod time_axis;
 use time_axis::{axis_to_pylist, to_raw_seconds, AxisTick, TimeInfo};
@@ -345,7 +347,7 @@ impl SessionInner {
     /// * 只重建 `meta` 里已有报文段的信号（未缓存报文仍走预取，`view()` 记为 pending）；
     /// * 失败只记 warning，不把 `view()` 变成异常（与预取路径一致）；
     /// * 本次调用重建的全部信号都受保护，不会被自己这次插入挤掉。
-    fn ensure_active_pyramids(&self) {
+    fn ensure_active_pyramids(&self, keys: Option<&BTreeSet<String>>) {
         let jobs: BTreeMap<(u32, u32), Vec<String>> = {
             let state = self.lock_state();
             if state.closed {
@@ -353,7 +355,7 @@ impl SessionInner {
             }
             let mut jobs: BTreeMap<(u32, u32), Vec<String>> = BTreeMap::new();
             for key in &state.active {
-                if state.pyramids.contains_key(key) {
+                if !includes_key(keys, key) || state.pyramids.contains_key(key) {
                     continue;
                 }
                 let Some(&index) = self.catalog_by_key.get(key) else {
@@ -497,7 +499,7 @@ impl SessionInner {
     /// 立即放锁；所有 `read_at` / 解码都在锁外进行。因此预取线程持锁时，
     /// `view()` 不会把锁竞争带回到持有 GIL 的 UI 线程上。
     fn compute_view(&self, t0: f64, t1: f64, width_px: usize) -> Result<ViewData, CoreError> {
-        self.compute_view_measured(t0, t1, width_px, None)
+        self.compute_view_measured(t0, t1, width_px, None, None)
     }
 
     fn compute_view_measured(
@@ -505,11 +507,12 @@ impl SessionInner {
         t0: f64,
         t1: f64,
         width_px: usize,
+        keys: Option<&BTreeSet<String>>,
         mut timing: Option<&mut PerfTiming>,
     ) -> Result<ViewData, CoreError> {
         // B2：金字塔被 LRU 淘汰后，在本次 view 前按需重建（只重建已缓存报文）。
-        self.ensure_active_pyramids();
-        let snapshot = self.view_snapshot();
+        self.ensure_active_pyramids(keys);
+        let snapshot = self.view_snapshot(keys);
         let time_info = snapshot.time_info.clone();
         if snapshot.closed || width_px == 0 {
             return Ok(ViewData {
@@ -846,7 +849,7 @@ impl SessionInner {
     }
 
     /// 锁内取一份轻量快照：`meta` 是 `Arc`，金字塔是 `Arc`，全程零 I/O。
-    fn view_snapshot(&self) -> ViewSnapshot {
+    fn view_snapshot(&self, keys: Option<&BTreeSet<String>>) -> ViewSnapshot {
         let mut state = self.lock_state();
         let mut by_message: BTreeMap<
             (u32, u32),
@@ -856,7 +859,7 @@ impl SessionInner {
         let used: Vec<String> = state
             .active
             .iter()
-            .filter(|key| state.pyramids.contains_key(*key))
+            .filter(|key| includes_key(keys, key) && state.pyramids.contains_key(*key))
             .cloned()
             .collect();
         // 本次 view 真正用到的信号刷新 LRU 时间戳，避免“正在看的信号”被后续淘汰。
@@ -865,6 +868,9 @@ impl SessionInner {
         }
         let mut active_computed: Vec<Arc<ComputedSignalData>> = Vec::new();
         for key in &state.active {
+            if !includes_key(keys, key) {
+                continue;
+            }
             if let Some(comp) = state.computed.get(key) {
                 active_computed.push(Arc::clone(comp));
                 continue;
@@ -2322,49 +2328,19 @@ impl PlotSession {
         t1: f64,
         width_px: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let measure = perf_timing::enabled();
-        let mut timing = measure.then(|| PerfTiming::new(true));
-        let inner = Arc::clone(&self.inner);
-        let (view, timing) = py.detach(move || {
-            let view = catch_session_panic("view", || {
-                inner.compute_view_measured(t0, t1, width_px, timing.as_mut())
-            })?;
-            Ok::<_, PyErr>((view, timing))
-        })?;
-        let transfer_start = measure.then(std::time::Instant::now);
-        let out = PyDict::new(py);
-        out.set_item("t", PyList::new(py, view.t.iter().copied())?)?;
-        let series = PyList::empty(py);
-        for item in &view.series {
-            let dict = PyDict::new(py);
-            dict.set_item("key", &item.key)?;
-            if let Some(&idx) = self.inner.catalog_by_key.get(&item.key) {
-                dict.set_item("frame_id", self.inner.catalog[idx].frame_id)?;
-            }
-            dict.set_item("min", PyList::new(py, item.min.iter().copied())?)?;
-            dict.set_item("max", PyList::new(py, item.max.iter().copied())?)?;
-            dict.set_item("mean", PyList::new(py, item.mean.iter().copied())?)?;
-            if let Some((t, v)) = item.left {
-                dict.set_item("left", PyList::new(py, [t, v])?)?;
-            }
-            if let Some((t, v)) = item.right {
-                dict.set_item("right", PyList::new(py, [t, v])?)?;
-            }
-            series.append(dict)?;
-        }
-        out.set_item("series", series)?;
-        out.set_item("truncated", view.truncated)?;
-        out.set_item("t_min_str", view.t_min_str.as_deref())?;
-        out.set_item("t_max_str", view.t_max_str.as_deref())?;
-        out.set_item("t_axis", axis_to_pylist(py, &view.t_axis)?)?;
-        let transfer_ns = transfer_start.map(elapsed_ns);
-        if let (Some(timing), Some(transfer_ns)) = (timing.as_ref(), transfer_ns) {
-            let perf = PyDict::new(py);
-            perf.set_item("rust_query", timing.rust_query_ns())?;
-            perf.set_item("pyo3_transfer", transfer_ns)?;
-            out.set_item("_perf_ns", perf)?;
-        }
-        Ok(out)
+        self.view_for_keys(py, t0, t1, width_px, None)
+    }
+
+    /// Query a subset of active signals without changing the session or pyramids.
+    pub fn view_keys<'py>(
+        &self,
+        py: Python<'py>,
+        t0: f64,
+        t1: f64,
+        width_px: usize,
+        keys: Vec<String>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.view_for_keys(py, t0, t1, width_px, Some(keys.into_iter().collect()))
     }
 
     pub fn stats<'py>(
