@@ -1,0 +1,167 @@
+# Fast BLF Converter 开发任务清单 / Roadmap
+
+> 本文是当前这轮「Bug 修复 + 性能优化 + UI 升级 + AI 接口」需求的持久任务清单（TODO），
+> 供下一位 Agent 直接续做。状态快照：2026-12-20 19:30 CST。
+>
+> 相关文件：
+> - 编码规范：`docs/CODING_AGENT.md`（模块拆分、双模式导入、spec 登记、测试/构建纪律）
+> - 详细技术交接：`docs/HANDOFF.md`（当前 worktree、未提交文件、备份、验证命令、已知坑）
+> - 原需求附件（会话外，已把任务全文整理进本文）：`/Users/wuzeqin/.hermes/attachments/pasted_content_2026-12-19_16-21-15-886_13eb00.txt`
+> - `docs/tasks/step*.md` 是历史开发切片记录，**不是**本轮 TODO。
+
+## 总体进度
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| 第 0 阶段（追加） | 进度回调里程碑、转换独立取消 | [x] 已完成并提交 |
+| 第一阶段 | 4 个 Bug 修复 | [x] 已完成并提交（main `533202f`，未 push） |
+| 第二阶段 | 性能基线 + 4 项优化 + 复测 | [~] 进行中（压测数据与 Rust 计时完成，GUI 基线未跑通；未提交） |
+| 第三阶段 | 9 项 UI 交互升级/新功能 | [ ] 未开始 |
+| 第四阶段 | AI CLI / SKILL / MCP / 测试 | [ ] 未开始 |
+
+阶段总览：原需求共 **4 个阶段**；另加第 0 阶段临时修复（会话中 Neil 确认先修基线失败）。
+- 第一阶段：4 个 Bug
+- 第二阶段：1 个基线压测 + 4 个优化项 + 1 个复测验收（共 6 个交付步）
+- 第三阶段：9 项 UI 功能（每项独立模块/commit）
+- 第四阶段：5 个 CLI 子命令 + 1 份外部 SKILL.md + 1 个 MCP Server 封装 + 测试（共 4.1–4.7）
+
+---
+
+## 第 0 阶段：基线失败修复（追加，已完成）
+
+- [x] 0.1 进度：单 BLF GUI 解码有界帧里程碑，保留普通定时心跳
+  - commit `106ed34` `fix(progress): report bounded decode milestones for single-BLF GUI conversions`
+- [x] 0.2 取消：独立 `CancelToken`，无回调时也可取消正在运行的转换
+  - commit `aee37ed` `fix(convert): cancel active conversions independently of progress callbacks`
+
+---
+
+## 第一阶段：修复明确 Bug（4 项，全部已完成）
+
+每项排查根因、补自动化测试、全套通过、单独 commit。
+
+- [x] 1.1 DBC 信号栏筛选 Tab 状态错乱（全部 / 有数据 / 已选）
+  - 修复点击“已选”无论是否有勾选下方均为空白；
+  - 修复从“已选”切回“全部”依然空白、需连点两次“已选”才恢复；
+  - 修复“有数据”与“已选”同时选中（3 个 Tab 严格互斥、单一状态来源、与画布实际勾选数实时同步）；
+  - “有数据”按钮 tooltip：“仅显示当前日志中有实际帧数据的信号”，过滤逻辑正确。
+  - 实现：`gui/dbc_filter.py` 等；commit `04124a5`；
+  - 测试：`tests/test_dbc_filter.py`；全套 Rust 190+4 / pytest 72 / acceptance 56 / 9 GUI 自检通过。
+- [x] 1.2 DBC 枚举文字解码未显示
+  - 带 `VAL_` 枚举定义的信号在波形读数、图例、悬浮提示、游标面板中不能只显示数字；
+  - Rust 解码 → 前端显示/悬浮/导出的完整链路正确映射枚举文本。
+  - 实现：`crates/fast_blf_core/src/decoder/enum_values.rs`、`series/enum_values.rs`、`exporter/enum_text.rs`、`plot_session/enum_readout.rs`、`plot_session/signal_keys.rs`、`gui/plot_enum*.py`、`plot_format.py`、`plot_view.py` 等；
+  - commits `891b700` + `4f53161`；
+  - 测试：`tests/test_dbc_enum_native.py`、`tests/test_dbc_enum_session.py`、`tests/test_dbc_enum_gui.py`、`tests/test_dbc_enum_exports.py`（含窗口 CSV `_text`、HTML 状态定义转义、无效 factor 不反查、真实帧不误用桶均值）。
+- [x] 1.3 导出界面点击“ƒ 编辑公式”无反应
+  - 排查信号槽连接/弹窗唤起路径，修复后正常打开公式编辑对话框并同步刷新导出列表。
+  - 实现：`gui/main.py` 接真实 `_open_computed_signal_dialog`；新模块 `gui/export_formula_panel.py`；`gui/i18n.py`、`packaging/FastBLFConverter.spec` 同步；
+  - commit `6b26498`；测试 `tests/test_export_formula.py`（真实 Qt 对话框、保存/取消、列表同步、真实 CSV 导出开关）。
+- [x] 1.4 已生成公式信号（如压差）缺少编辑入口
+  - 在已选信号列表/图例/曲线右键新增“编辑公式”“删除公式”，带入原表达式打开编辑器，保存后自动重算并刷新画布。
+  - 实现：把现有 `btn_legend` 放到默认可见全局工具栏（`gui/main.py`），复用已选面板真实右键 QAction；真实重算/删除由现有原生会话链路完成；
+  - commit `533202f`；测试 `tests/test_plot_formula_actions.py`（真实右键菜单：取消、改表达式重算、导出列表、删除、X-Y、切页不复活）。
+
+第一阶段最终验收（`main` = `533202f`）：
+Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selftest 全过；`main` ahead 7 未 push。
+
+---
+
+## 第二阶段：多信号 + 长时长渲染与交互性能优化（进行中）
+
+- [~] 2.0 基线压测（至少 20–30 信号、数百万帧；监控内存峰值；统计缩放/平移/移动游标三段耗时 ms 与 FPS 估算）
+  - [x] 2.0a 合成数据：24 信号、2,400,000 真实 CAN 帧、已知单帧电压/电流尖峰与黄金校验器
+    - `tests/make_plot_perf_fixture.py`、`tests/test_plot_perf_fixture.py`（未提交）
+    - 数据独立核验：6 ID × 400,000 帧、时长 ~3999.998s、raw ±30000（±300V/±30A）
+  - [x] 2.0b Rust 计时探针（未提交）：`perf_timing.rs` + `plot_session/mod.rs`；`FBLF_PLOT_PERF=1` 时 `view()` 返回 `_perf_ns.rust_query` / `_perf_ns.pyo3_transfer`；默认不影响 payload
+  - [ ] 2.0c GUI 基准驱动：**未通过/草稿** `tests/bench_plot_perf.py`（不能 monkeypatch 只读 `PlotSession.view`；引用不存在的 `session.raw_extrema`；未产出基线 JSON）；需重写并跑出真实 zoom/pan/cursor 三段耗时、RSS 峰值、FPS 估算、尖峰校验
+  - 三段统计口径：
+    1. Rust 侧 query/金字塔降采样耗时（`plot_session` / `pyramid.rs`）
+    2. Rust→Python 数据转换与传输耗时
+    3. Python/PySide6 路径构建与 QPainter 绘制耗时
+- [ ] 2.1 视口裁剪：滚动视口外不可见的泳道跳过查询与绘制
+- [ ] 2.2 像素封顶与缩放精化：概览/全量显示严格按当前画布像素宽度分桶，只取 min/max 极值包络（通常 <= 2*width 点）；放大后按当前时间窗拉更精细数据
+- [ ] 2.3 动静分离与防抖：移动十字/A-B 游标时底层波形复用离屏 QPixmap 缓存，仅重绘游标与读数叠加层；拖动/缩放先快速预览，停手 60–100ms 后异步拉高清数据并丢弃过期请求
+- [ ] 2.4 传输减负：尽量减少 Rust→Python 大批量 list/dict 分配和 Python 逐点循环
+- [ ] 2.5 优化后同口径重跑压测：对比优化前后耗时与内存峰值，无 OOM 泄漏，极值毛刺不丢失
+  - 每项独立 commit，并补自动化测试/离屏自检、全套通过。
+
+---
+
+## 第三阶段：UI 交互重设计与新增实用功能（9 项，待做）
+
+每项独立模块与 commit。
+
+- [ ] 3.1 全视图统一的数值/双游标/ΔY 实时读数面板
+  - 超越当前仅“车道”视图可见的限制；独立可停靠/可折叠轻量读数区（底部固定表格条或可拖动悬浮表）；
+  - 车道、同单位、叠加、单轴、X-Y 所有视图都能看到各信号当前值、游标 A 值、游标 B 值、ΔY（B-A）、Δt 及枚举文本。
+- [ ] 3.2 全视图通用曲线颜色修改入口
+  - 任意视图下点击图例色块、已选信号列表色块，或曲线/图例右键菜单打开取色器，所有视图实时同步。
+- [ ] 3.3 合并“视图”和“参考线”窗口并支持拖动与置顶
+  - 修复折叠坐标轴和视图时缩到中间、上下大片空白的排版问题；
+  - 融合为紧凑面板（分 Tab 或分区），支持自由拖动和“置顶显示（WindowStaysOnTopHint）”开关。
+- [ ] 3.4 自定义 Y 轴范围
+  - 任意 Y 轴坐标轴区域右键“设置 Y 轴范围…”与“恢复自动范围”；
+  - 手动输入 min/max（校验 min < max），锁定该轴直到手动重置或双击复位。
+- [ ] 3.5 信号列表搜索增强
+  - 模糊匹配：忽略大小写、乱序/子序列匹配；通配符 `*` 与 `?`（如 `Cell_*_V`、`*Temp*`）。
+- [ ] 3.6 导出配置保存为默认
+  - 导出界面增加“保存为默认配置”按钮；持久化导出格式、时间口径、重采样模式、输出目录规则等；下次打开自动恢复。
+- [ ] 3.7 一键复制波形高清图到剪贴板
+  - 工具栏或右键菜单增加“复制截图”，快捷键如 `Ctrl+Shift+C`；
+  - 主波形区（坐标轴、图例/信号名、单位、参考线、游标及读数；剔除按钮与留白）按高 DPI（2x 或当前设备像素比）渲染写入剪贴板；
+  - 成功后轻量非阻断提示（约 1.5 秒 toast“已复制到剪贴板”）。
+- [ ] 3.8 泳道高度按需拖拽调节 + 一键恢复等高
+  - 相邻泳道分隔线悬停显示上下拉伸光标并拖拽实时调高；合理最小高度（40–50px），防文字重叠或曲线被压没；
+  - “恢复等高”按钮或右键动作，一键重置所有泳道等高；记住相对高度比例，避免窗口缩放/移动游标/异步重绘跳回默认。
+- [ ] 3.9 双击泳道弹出独立大图窗口
+  - 双击任意泳道空白区或标题栏，弹出独立可缩放/可拖到副屏窗口（支持全屏、Esc 快速关闭；关闭不影响主界面原泳道排布）；
+  - 复用主画布现有底层会话与金字塔缓存，禁止重新解码或复制大数组，双击秒开；
+  - 默认同步时间范围、缩放和 A/B 游标；弹窗内提供“解除联动/同步主视图”开关。
+
+---
+
+## 第四阶段：面向 AI Agent 的低 Token 分析接口与配套（待做）
+
+**设计铁律**：重计算全部留在 Rust/Polars 及现有内置公式引擎内，绝不向 AI 倾倒原始百万行波形数组，只返回高度浓缩 JSON 摘要。
+
+- [ ] 4.1 无界面 CLI：`inspect`
+  - 统一紧凑 JSON，支持 `--help` 和清晰错误码；
+  - 文件元信息：起止时间、时长、帧数、通道、DBC 信号名/单位/枚举定义；支持按关键词过滤信号。
+- [ ] 4.2 无界面 CLI：`stats` / `eval`
+  - 支持传入内置公式表达式与时间范围；
+  - 只返回标量统计（min、max、mean、p95、极值发生时间戳、ΔY、积分/持续时长等）。
+- [ ] 4.3 无界面 CLI：`find-events`
+  - 按阈值与持续时间条件（如 `signal > 45` 且持续 `>= 10s`，或状态信号变化）返回紧凑事件时间窗清单 `[{start, end, duration, peak}]`；限制默认返回条数。
+- [ ] 4.4 无界面 CLI：`slice`
+  - 按指定窄时间窗返回降采样极值包络（默认封顶 60–100 个点），供 AI 查看局部形态。
+- [ ] 4.5 无界面 CLI：`export-report`
+  - 复用现有离线 HTML / Parquet / CSV 导出能力，支持写入 AI 传入的标题、文字结论和事件标注。
+- [ ] 4.6 通用 AI 配套 `SKILL.md`
+  - 放在仓库 `docs/` 或 `skills/`；教外部 Agent（DeepSeek、Claude Code、Codex 等）按
+    `inspect → stats/find-events → 必要时 slice → 最后 export-report` 的最省 Token 流程分析 BLF/INCA 数据。
+- [ ] 4.7 极薄 MCP Server 封装 + 文档 + 自动化测试
+  - 直接调用上述 CLI/核心函数，暴露同样的 5 个工具；附最小接入说明文档，供支持 MCP 的桌面端客户端接入；
+  - 为 CLI 的 5 个子命令及 MCP 工具定义编写合成数据自动化测试，确保输出 JSON 体积精简、格式稳定。
+
+---
+
+## 原需求中的执行与验证铁律（必须继续遵守）
+
+1. 严格遵守 `docs/CODING_AGENT.md`：新逻辑放独立子模块（禁止继续往 `plot_view.py` / `main.py` / `plot_session/mod.rs` 堆大段代码）；新增 Python 模块同步更新 `packaging/FastBLFConverter.spec`。
+2. 不破坏现有功能，不丢失电压/电流尖峰毛刺（保留 min/max 极值包络）。
+3. 动手前跑通完整基线测试（Rust + Pytest 回归 + 离屏 GUI 自检 `QT_QPA_PLATFORM=offscreen`）。
+4. 每修完 1 个 Bug、完成 1 个优化项或 1 项功能，立刻补对应自动化测试/离屏自检，跑通全套测试后单独做 1 次 `git commit`。
+5. 任一步连续 2 次修复仍测试失败或性能退化，立刻回滚该步并停下说明原因（当前口径：首次失败仅在有新证据时允许一次针对性重试，第二次失败停、留证据报告，不自动第三轮/不自动切付费 worker）。
+6. 全部完成后用简短通俗中文回答：
+   - 4 个 Bug 各自根因与修复结果；
+   - 性能最慢瓶颈与优化前后耗时（ms）/内存峰值对比；
+   - 新/重设计 UI 功能分别怎么操作；
+   - AI 接口（CLI/SKILL/MCP）新增文件、如何调用、全部测试是否通过。
+
+## 当前下一步（给接手的 Agent）
+
+1. 先读 `docs/HANDOFF.md` 和本文件，确认 worktree `/Users/wuzeqin/.hermes/cache/scratch/blf-review.ytQB08/tree` 的 5 个未提交文件（压测 fixture + Rust 计时 + 草稿 bench）。
+2. 修好 `tests/bench_plot_perf.py`（重写，不要 monkeypatch 只读 `PlotSession.view`，不要用不存在的 `raw_extrema`），跑 2.4M 帧真实 GUI 基线并保存 JSON。
+3. 完成 2.1–2.5 逐项优化与复测，每项独立 commit。
+4. 依次完成第三阶段 9 项、第四阶段 4.1–4.7，最终全套复验并更新本清单与 handoff。
