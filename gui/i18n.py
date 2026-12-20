@@ -425,6 +425,17 @@ ZH_TO_EN: dict[str, str] = {
     "附加枚举状态文本列 (_text)": "Append enum text column (_text)",
     "导出公式计算信号 (ƒ)": "Export computed signals (ƒ)",
     "ƒ 编辑公式": "ƒ Formulas",
+    "导出公式列表": "Export formulas",
+    "编辑": "Edit",
+    "+ 新建": "+ New",
+    "暂无导出公式 · 点击「ƒ 编辑公式」新建": "No export formulas · click “ƒ Formulas” to create one",
+    "将随导出写入": "Included in export",
+    "未导出（全局开关已关闭）": "Not exported (global switch off)",
+    "未包含在导出中": "Not included in export",
+    "公式无效，导出时跳过": "Invalid formula, skipped on export",
+    "编辑列表中选中的公式（保留原 key 与绑定的输入信号）": "Edit the selected formula (keeps its original key and input bindings)",
+    "新建计算信号公式": "Create a computed signal formula",
+    "单击选中公式，双击或点击「编辑」打开真实公式编辑器": "Click to select a formula; double-click or click Edit to open the formula editor",
     "全局设置栏已固定（可继续操作主界面）": "Settings panel pinned",
     "全局设置栏已取消固定（点击外部自动关闭）": "Settings panel unpinned",
     "左侧栏已取消固定：点击曲线区域将自动收起": "Sidebar unpinned: click canvas to auto-hide",
@@ -492,6 +503,10 @@ _PATTERN_RULES: tuple[tuple[re.Pattern[str], object], ...] = (
      lambda m: f"Version {m.group(1)}"),
     (re.compile(r"^(.+)（双击改名 · 拖动排序 · 右键复制/关闭）$"),
      lambda m: f"{tr(m.group(1))} (Double-click to rename · Drag to reorder · Right-click for menu)"),
+    (re.compile(r"^ƒ 公式 (\d+) 个 · 随导出$"),
+     lambda m: f"ƒ Formulas: {m.group(1)} · included"),
+    (re.compile(r"^ƒ 公式 (\d+) 个 · 全局导出关闭$"),
+     lambda m: f"ƒ Formulas: {m.group(1)} · export off"),
 )
 
 

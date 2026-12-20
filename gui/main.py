@@ -81,6 +81,7 @@ try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path �
         CheckStateDelegate, PLOT_COLOR_ROLE, PLOT_VIS_ROLE, RIGHT_FRAMES_ROLE, RIGHT_META_ROLE,
     )
     import computed_expr
+    import export_formula_panel
     import i18n
     import icons as ui_icons
     import palettes as color_palettes
@@ -207,6 +208,7 @@ except ImportError:  # 作为包导入（gui.main）时
         CheckStateDelegate, PLOT_COLOR_ROLE, PLOT_VIS_ROLE, RIGHT_FRAMES_ROLE, RIGHT_META_ROLE,
     )
     from gui import computed_expr
+    from gui import export_formula_panel
     from gui import i18n
     from gui import icons as ui_icons
     from gui import palettes as color_palettes
@@ -698,6 +700,7 @@ class MainWindow(QMainWindow):
         self._refresh_frequent_suggestions()
         self._sync_file_panel_meta()
         self._sync_convert_params_summary()
+        self.refresh_export_formula_panel(sync_estimate=False)
         self._refresh_action_state()
         self._progress_idle()
         self._refresh_theme_visuals()
@@ -1927,6 +1930,8 @@ class MainWindow(QMainWindow):
         self.btn_export_open_formula.setToolTip("新建或管理衍生计算公式（支持通配符聚合与 BMS 能量积分预设）")
         comp_row.addWidget(self.btn_export_open_formula, 0)
         enh_v.addLayout(comp_row)
+        self.export_formula_panel = export_formula_panel.ExportFormulaPanel(enh_box)
+        enh_v.addWidget(self.export_formula_panel)
         v.addWidget(enh_box)
 
         # 4) 导出预估摘要卡片
@@ -2540,6 +2545,7 @@ class MainWindow(QMainWindow):
         if already_here:
             self.mode_switch.set_current_key(normalized, animate=False, emit=False)
             self._sync_topbar_for_mode(normalized)
+            self.refresh_export_formula_panel(sync_estimate=False)
             return
 
         self._switching_workspace = True
@@ -2607,6 +2613,7 @@ class MainWindow(QMainWindow):
 
         if persist and not self.quiet_dialogs:
             theme_tokens.save_last_workspace(normalized)
+        self.refresh_export_formula_panel(sync_estimate=False)
         if normalized == "preview":
             self._sync_selected_panel()
             self._sync_preview_start_state()
@@ -2976,6 +2983,8 @@ class MainWindow(QMainWindow):
                 self.btn_convert.apply_theme()
             if hasattr(self, "convert_drawer") and self.convert_drawer.isVisible():
                 self.convert_drawer.apply_theme()
+            if hasattr(self, "export_formula_panel"):
+                self.export_formula_panel.apply_theme()
             if hasattr(self, "slice_timeline"):
                 self.slice_timeline.apply_theme()
             if hasattr(self, "settings_drawer"):
@@ -3276,8 +3285,11 @@ class MainWindow(QMainWindow):
         self.chk_decode_enum_text.toggled.connect(lambda _c: self._on_export_option_changed())
         self.chk_export_computed.toggled.connect(lambda _c: self._on_export_option_changed())
         self.btn_export_open_formula.clicked.connect(
-            lambda: self.preview_workspace._open_computed_dialog()
-            if hasattr(self, "preview_workspace") else None
+            lambda _checked=False: self._open_computed_signal_dialog(None)
+        )
+        self.export_formula_panel.edit_requested.connect(self._open_computed_signal_dialog)
+        self.export_formula_panel.new_requested.connect(
+            lambda: self._open_computed_signal_dialog(None)
         )
 
         # 全局设置抽屉
@@ -3570,6 +3582,15 @@ class MainWindow(QMainWindow):
                 lines.append(f"截取 {s_str} – {e_str} (Δ {t_end - t_start:.3f}s)")
             else:
                 lines.append(f"截取 {s_str} – {e_str}")
+        ws = getattr(self, "preview_workspace", None)
+        formula_count = len(ws.computed_specs()) if (ws is not None and hasattr(ws, "computed_specs")) else 0
+        if formula_count:
+            computed_on = bool(
+                hasattr(self, "chk_export_computed") and self.chk_export_computed.isChecked()
+            )
+            lines.append(
+                f"ƒ 公式 {formula_count} 个 · {'随导出' if computed_on else '全局导出关闭'}"
+            )
         i18n.set_text(self.lbl_export_estimate, "\n".join(lines))
 
     def set_language_mode(self, pref: str, *, persist: bool = True) -> None:
@@ -3600,6 +3621,8 @@ class MainWindow(QMainWindow):
         i18n.translate_widget_tree(self)
         if hasattr(self, "preview_workspace"):
             self.preview_workspace.apply_language()
+        if hasattr(self, "export_formula_panel"):
+            self.export_formula_panel.apply_language()
         self._sync_export_estimate()
         self._update_sidebar_compact_headers()
         if hasattr(self, "mode_switch"):
@@ -3841,6 +3864,7 @@ class MainWindow(QMainWindow):
     def _on_export_option_changed(self) -> None:
         if hasattr(self, "btn_convert") and self.btn_convert.state() == "done":
             self.btn_convert.set_idle("开始转换")
+        self.refresh_export_formula_panel(sync_estimate=False)
         self._sync_convert_params_summary()
 
     def _on_combo_time_format_changed(self, _index: int) -> None:
@@ -3951,6 +3975,7 @@ class MainWindow(QMainWindow):
         self._sync_file_panel_meta()
         self._refresh_slice_timeline_bounds()
         self._refresh_action_state()
+        self.refresh_export_formula_panel()
         return added
 
     def sort_blf_files(self, mode: str | None = None, *, notify: bool = False) -> None:
@@ -4036,6 +4061,7 @@ class MainWindow(QMainWindow):
         self._notify_preview_inputs_changed()
         self._sync_file_panel_meta()
         self._refresh_action_state()
+        self.refresh_export_formula_panel()
 
     def _remove_single_file(self, path: str) -> None:
         self._remove_files_by_paths([path])
@@ -4096,6 +4122,7 @@ class MainWindow(QMainWindow):
         self._notify_preview_inputs_changed()
         self._sync_file_panel_meta()
         self._refresh_action_state()
+        self.refresh_export_formula_panel()
 
     def _sync_session_label(self) -> None:
         if not hasattr(self, "lbl_session"):
@@ -4629,6 +4656,7 @@ class MainWindow(QMainWindow):
         self._sync_selected_panel()
         self._refresh_frequent_suggestions()
         self._refresh_action_state()
+        self.refresh_export_formula_panel()
         self._notify_preview_inputs_changed()
         self._notify(f"已清除全部 DBC（移除 {removed} 个 DBC 节点）", level="info", toast=True)
 
@@ -4725,6 +4753,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "chk_export_computed"):
             self.chk_export_computed.setChecked(bool(export.get("export_computed", True)))
         self._sync_fill_hint()
+        self.refresh_export_formula_panel(sync_estimate=False)
         self._sync_convert_params_summary()
 
     def apply_dbc_map(self, dbc_by_channel: dict | None) -> set[int]:
@@ -4829,6 +4858,7 @@ class MainWindow(QMainWindow):
                 self._pre_load_visible = dict(active.pre_load_visible)
                 if ws is not None:
                     ws.apply_plot_settings(active.plot_settings or preview_settings)
+                self.refresh_export_formula_panel()
                 return
 
         saved_order = preview_settings.get("selected_order") or preview_settings.get("order")
@@ -4843,6 +4873,7 @@ class MainWindow(QMainWindow):
                 self._pre_load_visible = {k: (k in vis_set) for k in self._selected_order}
         if ws is not None:
             ws.apply_plot_settings(preview_settings)
+        self.refresh_export_formula_panel()
 
     # ------------------------------------------------------- 多标签页视图管理 ----
     def view_tabs_list(self) -> list[view_tabs.ViewTabState]:
@@ -5166,6 +5197,7 @@ class MainWindow(QMainWindow):
             self._sync_plot_state_to_tree()
         self._sync_selected_panel()
         self._refresh_frequent_suggestions()
+        self.refresh_export_formula_panel()
 
     def _collect_quick_loaded_candidates(self) -> tuple[list[dict], list[tuple[int, str, int]]]:
         """收集当前共享 PlotSession 中已加载/缓存的候选信号与其它非空视图列表。"""
@@ -5384,6 +5416,7 @@ class MainWindow(QMainWindow):
             self._preview_settings_from_preset = False
         missing = self.apply_dbc_map(preset.dbc_by_channel)
         self.apply_export_policy(preset.export)
+        self.refresh_export_formula_panel()
         warn_suffix = (f"；参数已修正：{'；'.join(preset.warnings)}"
                        if getattr(preset, "warnings", None) else "")
         if KERNEL_READY and (self.entries or self.dbc_by_channel):
@@ -5447,6 +5480,7 @@ class MainWindow(QMainWindow):
             self.add_blf_paths(blf_paths)
         if dbc_map:
             self.apply_dbc_map(dbc_map)
+        self.refresh_export_formula_panel()
         if KERNEL_READY and (self.entries or self.dbc_by_channel):
             self._pending_restore = {
                 "name": self.current_preset_name or "上次工作区",
@@ -5656,6 +5690,7 @@ class MainWindow(QMainWindow):
         restored, missed = self._restore_selection(target_sel)
         if effective_ps and hasattr(self, "preview_workspace"):
             self.preview_workspace.apply_plot_settings(effective_ps)
+        self.refresh_export_formula_panel()
         # 若 DBC 先完成而 BLF/MDF 扫描仍在进行且有未匹配信号（如 MDF ch9999），挂起待扫描结束二次补全
         if not from_scan and missed > 0 and (self._is_blf_scanning() or (self.entries and not self._blf_scan_channels)):
             self._pending_scan_restore = {
@@ -6990,6 +7025,7 @@ class MainWindow(QMainWindow):
         self._sync_select_all_checkbox()
         self._refresh_action_state()
         self._sync_preview_after_batch_check(changed_keys=list(remove_set), checked=False)
+        self.refresh_export_formula_panel()
 
         def _undo_remove() -> None:
             self._checks_guard = True
@@ -7024,6 +7060,7 @@ class MainWindow(QMainWindow):
             self._sync_select_all_checkbox()
             self._refresh_action_state()
             self._sync_preview_after_batch_check(changed_keys=list(removed_ordered), checked=True)
+            self.refresh_export_formula_panel()
             self._notify("已撤销移出信号", level="info", toast=True, duration_ms=2500)
 
         if len(removed_ordered) == 1:
@@ -7077,6 +7114,45 @@ class MainWindow(QMainWindow):
                 if k not in ordered:
                     ordered.append(k)
             ws.reorder_keys(ordered)
+
+    def _collect_export_computed_entries(self, *, log_errors: bool = True) -> list[tuple[object, str]]:
+        """收集真实导出会写入的 (spec, payload) 对；start_convert 与列表快照共用同一口径。"""
+        ws = getattr(self, "preview_workspace", None)
+        specs = list(ws.computed_specs()) if (ws is not None and hasattr(ws, "computed_specs")) else []
+        export_enabled = bool(
+            hasattr(self, "chk_export_computed") and self.chk_export_computed.isChecked()
+        )
+        return export_formula_panel.collect_export_computed_entries(
+            specs,
+            self._catalog_signal_keys() if export_enabled else [],
+            export_enabled=export_enabled,
+            log_errors=log_errors,
+            log_warning=logger.warning,
+        )
+
+    def export_formula_snapshot(self) -> dict:
+        """当前工作区公式列表的纯数据快照（面板只消费此快照，不接触内部状态）。"""
+        ws = getattr(self, "preview_workspace", None)
+        specs = list(ws.computed_specs()) if (ws is not None and hasattr(ws, "computed_specs")) else []
+        export_enabled = bool(
+            hasattr(self, "chk_export_computed") and self.chk_export_computed.isChecked()
+        )
+        error_for_key = ws.computed_error if (ws is not None and hasattr(ws, "computed_error")) else None
+        return export_formula_panel.build_export_formula_snapshot(
+            specs,
+            export_enabled=export_enabled,
+            catalog_keys=self._catalog_signal_keys() if export_enabled else [],
+            error_for_key=error_for_key,
+        )
+
+    def refresh_export_formula_panel(self, *, sync_estimate: bool = True) -> None:
+        """刷新导出公式面板（Bug4 编辑/删除/画布入口的统一同步钩子）。"""
+        panel = getattr(self, "export_formula_panel", None)
+        if panel is None:
+            return
+        panel.set_snapshot(self.export_formula_snapshot())
+        if sync_estimate:
+            self._sync_export_estimate()
 
     def _available_signals_for_computed(self) -> list[dict]:
         """收集可供计算公式引用的信号列表（已选信号优先置顶，其次为当前 DBC 全部信号）。"""
@@ -7143,8 +7219,10 @@ class MainWindow(QMainWindow):
             self._selected_order.append(spec.key)
         self._pre_load_visible[spec.key] = True
         self._sync_selected_panel()
+        self.refresh_export_formula_panel()
         if ok:
-            self._notify(f"计算信号「ƒ {spec.name}」已添加", level="success", toast=True)
+            verb = "已更新" if existing is not None else "已添加"
+            self._notify(f"计算信号「ƒ {spec.name}」{verb}", level="success", toast=True)
         else:
             self._notify(f"计算信号「ƒ {spec.name}」已保存，但暂无法求值：{err}", level="warning", toast=True)
 
@@ -7157,6 +7235,7 @@ class MainWindow(QMainWindow):
         self._selected_order = [k for k in self._selected_order if k != key]
         self._pre_load_visible.pop(key, None)
         self._sync_selected_panel()
+        self.refresh_export_formula_panel()
         self._notify("已删除计算信号", level="info", toast=True)
 
     def _locate_signal_in_tree(self, key: str) -> None:
@@ -7655,22 +7734,9 @@ class MainWindow(QMainWindow):
                         f"截取结束时间（{time_end_s:.3f} s）必须大于起始时间（{time_start_s:.3f} s）。"
                     )
                 return
-        computed_payloads: list[str] = []
-        if (
-            hasattr(self, "chk_export_computed")
-            and self.chk_export_computed.isChecked()
-            and hasattr(self, "preview_workspace")
-            and hasattr(self.preview_workspace, "computed_specs")
-        ):
-            catalog_keys = self._catalog_signal_keys()
-            for spec in self.preview_workspace.computed_specs():
-                try:
-                    spec_json, _refs, _missing = computed_expr.build_rust_spec_json(
-                        spec, catalog_keys=catalog_keys
-                    )
-                    computed_payloads.append(spec_json)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("导出时跳过无效计算信号 %s：%s", spec.name, exc)
+        computed_payloads: list[str] = [
+            payload for _spec, payload in self._collect_export_computed_entries()
+        ]
         if out_dir is None:
             default_out = self._pref_dir("last_out_dir", str(Path(self.entries[0].path).parent))
             out_dir = QFileDialog.getExistingDirectory(self, "选择输出目录", default_out)
