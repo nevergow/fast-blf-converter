@@ -72,6 +72,7 @@ fast_blf_core.convert(config: dict, progress_cb: Callable[[dict], None] | None =
 | `temp_dir` | `str` | Parquet 分片临时目录（不存在则创建；结束前清空其内容） |
 | `excel_row_limit` | `int` | 默认 `1_000_000`；xlsx 模式超过即降级 |
 | `memory_budget_mb` | `int` | 默认 `1536`。**两处生效**：① phase 1 分片缓冲达到该值即 flush 落盘；② **phase 2 宽表重采样的分配预算闸门**（v0.4.1）：估算峰值超过预算即返回 `BAD_CONFIG`，消息里给出 `t0/t1/duration_s/hz/G/S/est_mb/budget_mb` 与「降到多少 Hz」的建议，**绝不 abort** |
+| `gui_decode_milestones` | `bool` | **可选**，默认 `false`；GUI 转换单个 BLF 时显式开启帧数里程碑（见 §2），对 MDF 和多文件无效 |
 | `log_path` | `str \| None` | **可选**，默认 `None`（= 不写日志文件，行为与旧版一致）。给出时内核把 phase 2 预检行（`export phase2 wide-resample t0=… G=… S=… est_mb=…`）、phase 2 错误行、以及 Rust `panic` 的 `location/message` 追加写进该文件 |
 | `ffill` | `bool` | **兼容别名**（Step 14 起，等价于 `fill_policy="hold"`），默认 `false`。仅在 `split_by_message == false` 且 `resample_hz == None`（保持原始时序）时生效：对 outer join 后的宽表做前向填充 |
 | `fill_policy` | `str` | 填充策略：`none`（不填充，留空）\| `hold`（阶梯保持/ZOH：把最近一次**真实采样**保持到下一拍，**不造新值**）\| `linear`（线性插值：**会在两个真实采样点之间造出从未采样过的数值**）。**未显式给出时按路径取默认**：重采样网格路径（`resample_hz != None`）= `hold`；保持原始时序的宽表 = `none`（即 `ffill=false` 的现状）。`ffill=true` 等价于显式指定 `hold`。拆表模式下不生效（同一报文内周期一致、不产生跨信号空值）；宽表-原时序与宽表-网格按上述默认生效。**状态/枚举/计数类信号必须用 `hold`**——线性插值会把档位 1→2 插成 1.5、把累加计数插成小数。`none` 在网格路径上无意义（网格点必须有值）→ 按 `hold` 处理并记 `warnings` |
@@ -248,10 +249,11 @@ sess = fast_blf_core.open_plot_session(config, progress_cb=None)   # -> PlotSess
 ```
 
 - 回调**必须**被 `py.detach()` 包裹的重活中调用；**允许来自 rayon 工作线程**，但必须满足：
-  - 用 `Mutex<Instant>`（或等价物）做节流：同一进程内相邻两次回调间隔 ≥ 50ms；
+  - 同一阶段的普通帧级回调默认以 50ms 限频；阶段首个事件和文件完成事件不受此限。
+  - GUI 转换单个 BLF 时可显式开启 `gui_decode_milestones`：按顺序归并解码结果后，从 64 Ki 帧起每翻倍跨一档，最多额外放行 8 次中间回调。单批跨多档只报告一次当前真实帧数，不补发、也不推进完成文件数。其余回调仍按原有限频；扫描、预览、MDF 和多文件转换不受影响。
   - 每次调用内部 `Python::attach` 取 GIL（GIL 会串行化，天然安全）；
   - 回调抛出的 Python 异常必须被吞掉并计入 `warnings`，**不得**导致进程崩溃或任务失败。
-- `frames_done` 每帧更新是廉价的（原子计数），**不要**每帧都回调 Python（只更新计数，回调仍按节流触发）。
+- **不要**每帧都回调 Python；只累计帧数，按上述规则触发回调。
 - GUI 侧禁止在回调里直接碰控件：必须 `Signal` 转发到主线程。
 
 ```

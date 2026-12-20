@@ -29,6 +29,8 @@ pub mod mdf3;
 pub mod plot_session;
 mod series;
 
+use decoder::progress::Dispatch;
+
 pub use bit_slice::{decode_physical, extract_bits, ByteOrder};
 pub use dbc_norm::{normalize_dbc_bytes, NormOutcome};
 pub use decoder::{
@@ -319,11 +321,15 @@ impl ProgressThrottle {
     /// 避免全局进度因节流而丢步；**每个文件的完成事件都无条件转发**（不再只有最后一个），
     /// 保证 GUI 能看到 `1/N、2/N …` 每一级台阶；帧级事件仍走 50ms 节流。
     pub fn emit_decode(&self, payload: Progress) -> bool {
+        self.emit_decode_with_dispatch(payload, Dispatch::Timed)
+    }
+
+    fn emit_decode_with_dispatch(&self, payload: Progress, dispatch: Dispatch) -> bool {
         // 在映射（会推进 files_done）之前判断：本事件是否为「单个文件完成」。
         let is_file_complete =
             payload.phase == 1 && payload.total > 0 && payload.done >= payload.total;
         let mapped = self.map_file_dimension(payload);
-        if is_file_complete {
+        if is_file_complete || dispatch == Dispatch::Milestone {
             self.force(mapped);
             return true;
         }
@@ -386,7 +392,7 @@ impl ProgressThrottle {
         true
     }
 
-    /// 无条件转发一次（用于"最后一个文件完成"这种必须到达 GUI 的事件）。
+    /// 无条件转发一次（文件完成或单 BLF 的解码里程碑）。
     fn force(&self, payload: Progress) {
         self.dispatch(&payload);
         self.last_phase.store(payload.phase, Ordering::SeqCst);
@@ -1197,6 +1203,7 @@ pub fn convert<'py>(
     let temp_dir: String = config_required(config, "temp_dir")?;
     let excel_row_limit: u64 = config_optional(config, "excel_row_limit", 1_000_000)?;
     let memory_budget_mb: u64 = config_optional(config, "memory_budget_mb", 1536)?;
+    let gui_decode_milestones: bool = config_optional(config, "gui_decode_milestones", false)?;
     // 新增可选字段：缺省 None → 不写任何日志，行为与旧版完全一致。
     let log_path_raw: Option<String> = config_optional(config, "log_path", None)?;
     configure_export_log(log_path_raw.as_deref());
@@ -1497,6 +1504,14 @@ pub fn convert<'py>(
     };
     let temp = PathBuf::from(temp_dir);
 
+    let decode_milestones = gui_decode_milestones
+        && progress_cb.is_some()
+        && paths.len() == 1
+        && paths[0]
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("blf"));
+
     // ---------------- 重活：并行解码落分片 → 合并导出 → 清理 ----------------
     let outcome: Result<ConvertOutcome, CoreError> = py.detach(|| {
         let sink = ShardSink::new(temp.clone())?;
@@ -1522,8 +1537,8 @@ pub fn convert<'py>(
                 let throttle = Arc::clone(&throttle);
                 let throttle_bytes = Arc::clone(&throttle);
                 let cancel_flag = Arc::clone(&cancel_flag);
-                let emit = move |payload: Progress| {
-                    throttle.emit_decode(payload);
+                let emit = move |payload, dispatch| {
+                    throttle.emit_decode_with_dispatch(payload, dispatch);
                 };
                 let on_bytes = move |delta: u64| {
                     throttle_bytes.add_bytes(delta);
@@ -1536,10 +1551,10 @@ pub fn convert<'py>(
                             &sink,
                             mem_budget,
                             &cancel_flag,
-                            &emit,
+                            &|payload| emit(payload, Dispatch::Timed),
                         )
                     } else {
-                        decoder::process_file_cancellable_with_bytes(
+                        decoder::process_file_with_progress_policy(
                             path,
                             &plan,
                             &sink,
@@ -1548,6 +1563,7 @@ pub fn convert<'py>(
                             &emit,
                             &on_bytes,
                             parallel_containers,
+                            decode_milestones,
                         )
                     }
                 })) {

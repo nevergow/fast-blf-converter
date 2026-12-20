@@ -96,7 +96,11 @@ class Worker(QThread):
             elif self.mode == "session":
                 report = self._open_plot_session()
             else:
-                report = core.convert(self.config, self._progress_bridge)
+                config = self.config
+                paths = config.get("blf_paths") or []
+                if self.mode == "convert" and len(paths) == 1 and str(paths[0]).lower().endswith(".blf"):
+                    config = {**config, "gui_decode_milestones": True}
+                report = core.convert(config, self._progress_bridge)
         except BaseException as exc:  # noqa: BLE001 - pyo3 PanicException 是 BaseException 子类
             # Step 22：``pyo3_runtime.PanicException`` 不走 ``Exception``，必须抓 BaseException，
             # 否则 QThread 里 panic 会静默吞掉（窗口化下连 stderr 都没有）。先落盘再按原路径上报。

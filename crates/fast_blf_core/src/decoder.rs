@@ -36,6 +36,9 @@ use crate::dbc_norm::normalize_dbc_bytes;
 use crate::error::CoreError;
 use crate::fast_blf;
 
+pub(crate) mod progress;
+use self::progress::{DecodeProgress, Dispatch};
+
 /// 绝对时间口径要求 BLF 文件头携带可用墙钟，但文件头无效（Step 7b）。
 pub const BAD_TIME_HEADER: &str = "BAD_TIME_HEADER";
 
@@ -1679,8 +1682,34 @@ pub fn process_file_cancellable_with_bytes(
     on_bytes: &(dyn Fn(u64) + Sync),
     parallel_containers: bool,
 ) -> Result<FileStat, CoreError> {
+    process_file_with_progress_policy(
+        path,
+        plan,
+        sink,
+        mem_budget,
+        cancel,
+        &|payload, _| progress(payload),
+        on_bytes,
+        parallel_containers,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn process_file_with_progress_policy(
+    path: &Path,
+    plan: &DecodePlan,
+    sink: &ShardSink,
+    mem_budget: usize,
+    cancel: &AtomicBool,
+    dispatch_progress: &dyn Fn(Progress, Dispatch),
+    on_bytes: &(dyn Fn(u64) + Sync),
+    parallel_containers: bool,
+    milestones: bool,
+) -> Result<FileStat, CoreError> {
     let path_str = path.to_string_lossy().to_string();
     let label = file_label(path);
+    let progress = |payload| dispatch_progress(payload, Dispatch::Timed);
 
     progress(Progress {
         phase: 1,
@@ -1797,11 +1826,9 @@ pub fn process_file_cancellable_with_bytes(
     };
 
     let mut buffers: HashMap<(u32, u32), TableBuffer> = HashMap::new();
-    let throttle = Duration::from_millis(50);
-    let mut last_emit = Instant::now();
+    let mut decode_progress = DecodeProgress::new(milestones);
     let mut rows: u64 = 0;
     let mut decode_errors: u64 = 0;
-    let mut emitted_first = false;
     let mut local_min = f64::INFINITY;
     let effective_budget = mem_budget.max(1);
     let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -1859,18 +1886,19 @@ pub fn process_file_cancellable_with_bytes(
                 }
             }
 
-            if !emitted_first || last_emit.elapsed() >= throttle {
-                emitted_first = true;
-                last_emit = Instant::now();
-                progress(Progress {
-                    phase: 1,
-                    stage: "decode".to_string(),
-                    done: 0,
-                    total: 1,
-                    file: Some(path_str.clone()),
-                    frames_done: rows,
-                    message: format!("解码中 {label}"),
-                });
+            if let Some(dispatch) = decode_progress.sample_chunk(rows, chunk.rows, Instant::now()) {
+                dispatch_progress(
+                    Progress {
+                        phase: 1,
+                        stage: "decode".to_string(),
+                        done: 0,
+                        total: 1,
+                        file: Some(path_str.clone()),
+                        frames_done: rows,
+                        message: format!("解码中 {label}"),
+                    },
+                    dispatch,
+                );
             }
             Ok(())
         },
