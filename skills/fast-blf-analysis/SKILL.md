@@ -134,11 +134,11 @@ python -m cli export-report \
 Every CLI command writes exactly one JSON object to stdout:
 
 - **Success (exit code `0`)**:
-  `{"ok":true,"schema_version":"1.0","command":"<cmd>","data":{...}}`
+  `{"ok":true,"schema_version":"1.0","command":"<cmd>",...}` (command fields appear at the top level)
 - **Failure (non-zero exit code)**:
   `{"ok":false,"schema_version":"1.0","command":"<cmd>","error":{"code":"<ERR_CODE>","message":"..."}}`
 
-Common error codes: `BAD_ARGS`, `FILE_NOT_FOUND`, `DBC_ERROR`, `SIGNAL_NOT_FOUND`, `AMBIGUOUS_SIGNAL`, `EXPR_ERROR`, `EXPORT_ERROR`, `INTERNAL_ERROR`.
+Common error codes: `BAD_ARGS`, `FILE_NOT_FOUND`, `DBC_ERROR`, `SIGNAL_NOT_FOUND`, `EXPR_ERROR`, `EXPORT_ERROR`, `INTERNAL_ERROR`.
 
 ---
 

@@ -143,6 +143,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--buckets", type=int, default=1200, help="Bucket count for offline HTML report (default 1200).")
     p_exp.add_argument("--resample-hz", type=float, default=None, help="Optional resampling rate (Hz) for CSV/Parquet export.")
     p_exp.add_argument("--merge-messages", action="store_true", help="Merge messages into one wide table (CSV/Parquet).")
+
+    sub.add_parser(
+        "mcp",
+        help="Start the stdlib JSON-RPC 2.0 MCP server over stdio.",
+    )
     return parser
 
 
@@ -154,6 +159,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return int(exc.code or 0)
 
     cmd = getattr(args, "command", None)
+    if cmd == "mcp":
+        from cli.mcp_server import serve_stdio
+
+        return serve_stdio()
     pretty = bool(getattr(args, "pretty", False))
     try:
         if cmd == "inspect":
