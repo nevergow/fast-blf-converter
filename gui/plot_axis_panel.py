@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 try:
+    import i18n  # type: ignore
     import icons as ui_icons  # type: ignore
     import palettes as color_palettes  # type: ignore
     import theme_tokens  # type: ignore
@@ -33,6 +34,7 @@ try:
         _fmt_num,
     )
 except ImportError:
+    from gui import i18n  # type: ignore
     from gui import icons as ui_icons  # type: ignore
     from gui import palettes as color_palettes  # type: ignore
     from gui import theme_tokens  # type: ignore
@@ -95,6 +97,8 @@ class AxisViewPanel(QFrame):
         self._collapsed: bool = False
         self._guard: bool = False
         self._x_mode: str = "time"
+        self._active_tab: str = "view"
+        self._ref_count: int = 0
         self._palette_id: str = color_palettes.DEFAULT_PALETTE_ID
         self._pending_palette_id: str | None = None
 
@@ -122,6 +126,33 @@ class AxisViewPanel(QFrame):
         h_row.addStretch(1)
         outer.addWidget(header, 0)
 
+        # 紧凑双 Tab 切换条：融合「视图与坐标轴」与「参考线」
+        self._tab_bar = QFrame(self)
+        self._tab_bar.setObjectName("axisTabBar")
+        tb_lay = QHBoxLayout(self._tab_bar)
+        tb_lay.setContentsMargins(10, 6, 10, 6)
+        tb_lay.setSpacing(0)
+        tab_seg = QFrame(self._tab_bar)
+        tab_seg.setObjectName("styleSegGroup")
+        ts_row = QHBoxLayout(tab_seg)
+        ts_row.setContentsMargins(2, 2, 2, 2)
+        ts_row.setSpacing(2)
+        self._tab_btns: dict[str, QToolButton] = {}
+        for tab_id, label in (("view", "视图与坐标轴"), ("ref_lines", "参考线")):
+            b = QToolButton(tab_seg)
+            b.setObjectName("styleSegBtn")
+            b.setText(i18n.tr(label))
+            b.setCheckable(True)
+            b.setChecked(tab_id == "view")
+            b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            b.setFixedHeight(24)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _c=False, t=tab_id: self.set_active_tab(t))
+            ts_row.addWidget(b, 1)
+            self._tab_btns[tab_id] = b
+        tb_lay.addWidget(tab_seg, 1)
+        outer.addWidget(self._tab_bar, 0)
+
         self._scroll = QScrollArea(self)
         self._scroll.setObjectName("axisViewScroll")
         self._scroll.setWidgetResizable(True)
@@ -133,8 +164,14 @@ class AxisViewPanel(QFrame):
         body.setObjectName("axisViewBody")
         body.setMinimumWidth(0)
         self._body = body
-        lay = QVBoxLayout(body)
-        lay.setContentsMargins(12, 10, 12, 14)
+        body_lay = QVBoxLayout(body)
+        body_lay.setContentsMargins(12, 8, 12, 12)
+        body_lay.setSpacing(8)
+
+        # Tab 1：视图与坐标轴容器
+        self._view_section = QWidget(body)
+        lay = QVBoxLayout(self._view_section)
+        lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(8)
 
         # ---- 1. X 轴 ----
@@ -336,18 +373,22 @@ class AxisViewPanel(QFrame):
         ap_lay.addWidget(btn_ap_new, 1)
         self._axis_pal_bar.setVisible(False)
         lay.addWidget(self._axis_pal_bar)
+        body_lay.addWidget(self._view_section, 0)
 
-        lay.addWidget(_make_divider(body))
+        # Tab 2：平行参考线容器（测试判定阈值线）
+        self._ref_section = QWidget(body)
+        ref_sec_lay = QVBoxLayout(self._ref_section)
+        ref_sec_lay.setContentsMargins(0, 0, 0, 0)
+        ref_sec_lay.setSpacing(8)
 
-        # ---- 3. 平行参考线（测试判定阈值线） ----
         ref_hdr = QHBoxLayout()
         ref_hdr.setContentsMargins(0, 0, 0, 0)
         ref_hdr.setSpacing(6)
-        sec_ref = QLabel("平行参考线", body)
+        sec_ref = QLabel("平行参考线", self._ref_section)
         sec_ref.setObjectName("drawerSectionTitle")
         ref_hdr.addWidget(sec_ref, 0)
         ref_hdr.addStretch(1)
-        self.btn_add_ref = QToolButton(body)
+        self.btn_add_ref = QToolButton(self._ref_section)
         self.btn_add_ref.setObjectName("styleCustomColorBtn")
         self.btn_add_ref.setText("+ 添加")
         self.btn_add_ref.setFixedHeight(22)
@@ -355,9 +396,9 @@ class AxisViewPanel(QFrame):
         self.btn_add_ref.setToolTip("为指定曲线窗口添加水平判定参考线（也可在画布右键快速添加）")
         self.btn_add_ref.clicked.connect(self.add_ref_line_requested.emit)
         ref_hdr.addWidget(self.btn_add_ref, 0)
-        lay.addLayout(ref_hdr)
+        ref_sec_lay.addLayout(ref_hdr)
 
-        self._ref_list_wrap = QWidget(body)
+        self._ref_list_wrap = QWidget(self._ref_section)
         self._ref_list_lay = QVBoxLayout(self._ref_list_wrap)
         self._ref_list_lay.setContentsMargins(0, 0, 0, 0)
         self._ref_list_lay.setSpacing(4)
@@ -365,10 +406,12 @@ class AxisViewPanel(QFrame):
         self._ref_empty.setObjectName("axisRefEmpty")
         self._ref_empty.setWordWrap(True)
         self._ref_list_lay.addWidget(self._ref_empty)
-        lay.addWidget(self._ref_list_wrap)
+        ref_sec_lay.addWidget(self._ref_list_wrap)
+        body_lay.addWidget(self._ref_section, 0)
 
-        lay.addStretch(1)
+        body_lay.addStretch(1)
         self._scroll.setWidget(body)
+        self.set_active_tab("view")
         self.apply_theme()
 
     def _populate_axis_palettes(self) -> None:
@@ -522,8 +565,26 @@ class AxisViewPanel(QFrame):
         finally:
             self._guard = False
 
+    def active_tab(self) -> str:
+        return self._active_tab
+
+    def set_active_tab(self, tab: str) -> None:
+        target = "ref_lines" if str(tab) == "ref_lines" else "view"
+        self._active_tab = target
+        for tid, btn in self._tab_btns.items():
+            btn.setChecked(tid == target)
+        self._view_section.setVisible(target == "view")
+        self._ref_section.setVisible(target == "ref_lines")
+
+    def _refresh_tab_labels(self) -> None:
+        self._tab_btns["view"].setText(i18n.tr("视图与坐标轴"))
+        ref_base = i18n.tr("参考线")
+        self._tab_btns["ref_lines"].setText(f"{ref_base} ({self._ref_count})" if self._ref_count > 0 else ref_base)
+
     def set_reference_lines(self, lines: list[dict]) -> None:
         """刷新参考线列表 UI。每项含 id/target_label/value/unit/label/color/pen_style/width/visible。"""
+        self._ref_count = len(lines or ())
+        self._refresh_tab_labels()
         while self._ref_list_lay.count() > 0:
             item = self._ref_list_lay.takeAt(0)
             w = item.widget()
@@ -611,7 +672,12 @@ class AxisViewPanel(QFrame):
         if flag == self._collapsed:
             return
         self._collapsed = flag
+        self._tab_bar.setVisible(not flag)
         self._scroll.setVisible(not flag)
+        self.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Fixed if flag else QSizePolicy.Policy.Preferred,
+        )
         self.btn_collapse.setIcon(
             ui_icons.icon("chevron-right" if flag else "chevron-down", size=15)
         )
@@ -659,11 +725,12 @@ class AxisViewPanel(QFrame):
 
     def apply_theme(self) -> None:
         pal = theme_tokens.current()
+        self._refresh_tab_labels()
         self.btn_collapse.setIcon(
             ui_icons.icon("chevron-right" if self._collapsed else "chevron-down", size=15)
         )
         self.setStyleSheet(
-            f"QFrame#axisViewPanel, QScrollArea#axisViewScroll, QWidget#axisViewBody "
+            f"QFrame#axisViewPanel, QFrame#axisTabBar, QScrollArea#axisViewScroll, QWidget#axisViewBody "
             f"{{ background: {pal.surface}; border: none; }}"
             f"QFrame#axisViewPanel {{ border-top: 1px solid {pal.border}; }}"
             f"QLabel#drawerSectionTitle {{ color: {pal.text_muted}; font-size: 11px; "

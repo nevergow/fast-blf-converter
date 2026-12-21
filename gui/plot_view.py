@@ -216,8 +216,8 @@ try:
         MinimapScrubber,
         PlotScrollArea,
         SignalChipStrip,
-        ViewStylePopover,
     )
+    from plot_view_panel_window import ViewRefFloatingWindow  # type: ignore
     from plot_pickers import (  # type: ignore
         AddSignalsWorker,
         ExportProgressDialog,
@@ -280,8 +280,8 @@ except ImportError:
         MinimapScrubber,
         PlotScrollArea,
         SignalChipStrip,
-        ViewStylePopover,
     )
+    from gui.plot_view_panel_window import ViewRefFloatingWindow  # type: ignore
     from gui.plot_pickers import (  # type: ignore
         AddSignalsWorker,
         ExportProgressDialog,
@@ -6719,8 +6719,8 @@ class PreviewWorkspace(QWidget):
 
         # 点击图例/泳道 ··· 弹出的轻量单曲线样式气泡浮层
         self.curve_popover = CurveStylePopover(self)
-        # 点击悬浮条「视图 / 参考线」弹出的轻量视图配置浮层
-        self.view_popover = ViewStylePopover(self)
+        # 点击悬浮条「视图 / 参考线」弹出的融合可拖动/可置顶配置窗口
+        self.view_popover = ViewRefFloatingWindow(self)
         self.view_popover.closed.connect(self._on_view_popover_closed)
 
         rp_lay.addWidget(self._right_splitter, 1)
@@ -6945,22 +6945,32 @@ class PreviewWorkspace(QWidget):
             self._right_splitter.insertWidget(1, self.axis_view_panel)
             self.axis_view_panel.setVisible(True)
 
-    def _open_view_popover(self, anchor_btn: QToolButton) -> None:
+    def _open_view_popover(self, anchor_btn: QToolButton, *, tab: str | None = None) -> None:
         self.axis_view_panel.set_collapsed(False, emit=False)
+        if tab is not None:
+            self.axis_view_panel.set_active_tab(tab)
         self.view_popover.host_widget(self.axis_view_panel)
         anchor = anchor_btn.mapToGlobal(QPoint(anchor_btn.width() // 2, 0))
         self.view_popover.show_above(anchor)
+        self._drawer_guard = True
+        try:
+            active_tab = self.axis_view_panel.active_tab()
+            self.btn_style.setChecked(active_tab == "view")
+            self.btn_ref_lines.setChecked(active_tab == "ref_lines")
+        finally:
+            self._drawer_guard = False
 
     def _on_ref_lines_btn_clicked(self) -> None:
         if self.is_legend_visible():
+            self.axis_view_panel.set_active_tab("ref_lines")
             self.axis_view_panel.set_collapsed(False, emit=False)
             self._sync_right_pane_layout()
             self.btn_ref_lines.setChecked(False)
             return
-        if self.view_popover.isVisible():
+        if self.view_popover.isVisible() and self.axis_view_panel.active_tab() == "ref_lines":
             self.view_popover.hide()
         else:
-            self._open_view_popover(self.btn_ref_lines)
+            self._open_view_popover(self.btn_ref_lines, tab="ref_lines")
 
     def _on_view_popover_closed(self) -> None:
         self._drawer_guard = True
@@ -7111,6 +7121,10 @@ class PreviewWorkspace(QWidget):
 
     def _sync_right_pane_layout(self) -> None:
         """同步右侧栏「图例 · 已选信号」与「坐标轴与视图」折叠/展开高度，全折叠时严格置顶。"""
+        if self.axis_view_panel.parentWidget() is self.view_popover:
+            self.view_popover.sync_hosted_size()
+            self._sync_drawer_buttons()
+            return
         header_h = 34
         sel_col = self.selected_panel.is_collapsed()
         axis_col = self.axis_view_panel.is_collapsed()
@@ -7176,12 +7190,14 @@ class PreviewWorkspace(QWidget):
         if self._drawer_guard:
             return
         if self.is_legend_visible():
+            if checked:
+                self.axis_view_panel.set_active_tab("view")
             self.axis_view_panel.set_collapsed(not bool(checked), emit=False)
             self._sync_right_pane_layout()
             return
         if checked:
-            self._open_view_popover(self.btn_style)
-        else:
+            self._open_view_popover(self.btn_style, tab="view")
+        elif self.view_popover.isVisible() and self.axis_view_panel.active_tab() == "view":
             self.view_popover.hide()
 
     def _on_legend_style_requested_at(self, key: str, global_pos: QPoint) -> None:
@@ -9881,6 +9897,7 @@ class PreviewWorkspace(QWidget):
             self.cursor_float_strip.apply_theme()
         self.selected_panel.apply_theme()
         self.axis_view_panel.apply_theme()
+        self.view_popover.apply_theme()
         self.style_drawer.apply_theme()
         self.cursor_drawer.apply_theme()
         self.live_readouts.apply_theme()
