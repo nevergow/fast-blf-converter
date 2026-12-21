@@ -2602,6 +2602,27 @@ impl PlotSession {
         analysis::rows_to_pylist(py, &rows)
     }
 
+    /// Headless AI analysis: scan threshold-duration or state-change events inside Rust.
+    #[pyo3(signature = (key, op, threshold=None, min_duration_s=0.0, t0=None, t1=None, max_events=50))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_events<'py>(
+        &self,
+        py: Python<'py>,
+        key: String,
+        op: String,
+        threshold: Option<f64>,
+        min_duration_s: f64,
+        t0: Option<f64>,
+        t1: Option<f64>,
+        max_events: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let inner = Arc::clone(&self.inner);
+        let result = py.detach(move || {
+            inner.find_events_impl(&key, &op, threshold, min_duration_s, t0, t1, max_events)
+        })?;
+        result.to_pydict(py)
+    }
+
     pub fn close(&self) {
         let inner = Arc::clone(&self.inner);
         let attempted = Python::try_attach(|py| {

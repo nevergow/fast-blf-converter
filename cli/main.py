@@ -5,10 +5,12 @@ import argparse
 import sys
 from typing import Sequence
 
+from cli.cmd_events import run_find_events
 from cli.cmd_inspect import run_inspect
 from cli.cmd_stats import run_stats_or_eval
 from cli.schema import (
     DEFAULT_INSPECT_LIMIT,
+    DEFAULT_MAX_EVENTS,
     ERR_BAD_ARGS,
     ERR_INTERNAL,
     CliError,
@@ -82,6 +84,22 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--time-format", default="relative_s", choices=["relative_s", "relative_ms", "unix_s"], help="Time axis unit.")
         p.add_argument("--name", default="eval", help="Display name for evaluated formula.")
         p.add_argument("--unit", default="", help="Display unit for evaluated formula.")
+
+    p_ev = sub.add_parser(
+        "find-events",
+        help="Find threshold-duration windows or discrete state-change transitions in Rust.",
+    )
+    _add_common_source_args(p_ev, dbc_required=True)
+    p_ev.add_argument("--signal", default="", help="Target signal key or unambiguous name.")
+    p_ev.add_argument("--condition", default="", help="Threshold expression, e.g. 'Temp > 45'.")
+    p_ev.add_argument("--op", default="", choices=["", ">", ">=", "<", "<=", "==", "!=", "change"], help="Comparison operator or 'change'.")
+    p_ev.add_argument("--threshold", type=float, default=None, help="Numeric threshold when using --op.")
+    p_ev.add_argument("--state-change", action="store_true", help="Detect discrete state transitions on --signal.")
+    p_ev.add_argument("--min-duration", type=float, default=0.0, help="Minimum event duration in seconds (default 0.0).")
+    p_ev.add_argument("--start", type=float, default=None, help="Window start time (inclusive).")
+    p_ev.add_argument("--end", type=float, default=None, help="Window end time (inclusive).")
+    p_ev.add_argument("--time-format", default="relative_s", choices=["relative_s", "relative_ms", "unix_s"], help="Time axis unit.")
+    p_ev.add_argument("--max-events", type=int, default=DEFAULT_MAX_EVENTS, help=f"Max events returned (default {DEFAULT_MAX_EVENTS}).")
     return parser
 
 
@@ -116,6 +134,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 time_format=args.time_format,
                 name=args.name,
                 unit=args.unit,
+            )
+        elif cmd == "find-events":
+            payload = run_find_events(
+                blf_paths=args.blf,
+                dbc_specs=args.dbc,
+                signal=args.signal,
+                condition=args.condition,
+                op=args.op,
+                threshold=args.threshold,
+                state_change=args.state_change,
+                min_duration_s=args.min_duration,
+                start_s=args.start,
+                end_s=args.end,
+                time_format=args.time_format,
+                max_events=args.max_events,
             )
         else:
             raise CliError(ERR_BAD_ARGS, f"Unknown command: {cmd}")
