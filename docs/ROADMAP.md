@@ -18,7 +18,7 @@
 | 第一阶段 | 4 个 Bug 修复 | [x] 已完成并提交（main `533202f`，未 push） |
 | 第二阶段 | 性能基线 + 4 项优化 + 复测 | [x] 2.0–2.5 全部验收并提交 |
 | 第三阶段 | 9 项 UI 交互升级/新功能 | [x] 3.1–3.9 全部验收并提交 |
-| 第四阶段 | AI CLI / SKILL / MCP / 测试 | [ ] 进行中（4.1–4.5 已完成，下一项 4.6） |
+| 第四阶段 | AI CLI / SKILL / MCP / 测试 | [ ] 进行中（4.1–4.6 已完成，下一项 4.7） |
 
 阶段总览：原需求共 **4 个阶段**；另加第 0 阶段临时修复（会话中 Neil 确认先修基线失败）。
 - 第一阶段：4 个 Bug
@@ -210,9 +210,10 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
   - 复用现有离线 HTML（`gui/report_html.py` + `core.series_for_plot`）与 Parquet / CSV（`core.convert`）导出能力，支持写入 AI 传入的标题（`--title`）、文字结论（`--conclusion`）与事件标注（`--annotation` / `--annotations-json`），HTML 内嵌结论摘要块与事件标注表且保持零外链完全自包含，Parquet/CSV 同步输出 `report_summary.json`。
   - 实现：`gui/report_html.py`、`cli/cmd_export.py`、`cli/main.py`；commit `b589c8c`；
   - 测试：`tests/test_ai_cli_export.py`（2/2）；全量门禁 `sol-45-cli-export/run-68o0z2z7`：Rust 201+4、Pytest 139/139、Acceptance 56/56、9 项离屏自检全部通过（Git guard 差异仅为外部并行的下一版本规范文档与图标资源变更，已原样保留不暂存）。
-- [ ] 4.6 通用 AI 配套 `SKILL.md`
-  - 放在仓库 `docs/` 或 `skills/`；教外部 Agent（DeepSeek、Claude Code、Codex 等）按
-    `inspect → stats/find-events → 必要时 slice → 最后 export-report` 的最省 Token 流程分析 BLF/INCA 数据。
+- [x] 4.6 通用 AI 配套 `SKILL.md`
+  - 新增 `skills/fast-blf-analysis/SKILL.md`（含标准 Agent Skill YAML frontmatter），完整指导外部 Agent（DeepSeek、Claude Code、Codex、Cursor 等）按 `inspect → stats/eval & find-events → 必要时 slice → export-report` 四步低 Token 漏斗调用 Rust 无界面 CLI 或等效 MCP 工具，并给出统一 JSON Schema v1.0 契约与错误码说明。
+  - 实现：`skills/fast-blf-analysis/SKILL.md`；commit `fd940a3`；
+  - 测试：`tests/test_ai_skill_doc.py`（2/2，自动校验 frontmatter、流程契约及全部文档参数与 `cli.main.build_parser()` 一致）；全量门禁 `sol-46-ai-skill/run-p891sflr`：Rust 201+4、Pytest 141/141、Acceptance 56/56、9 项离屏自检全部通过（Git guard 差异仅为外部并行提交 `38beb3a`，本项文件零漂移）。
 - [ ] 4.7 极薄 MCP Server 封装 + 文档 + 自动化测试
   - 直接调用上述 CLI/核心函数，暴露同样的 5 个工具；附最小接入说明文档，供支持 MCP 的桌面端客户端接入；
   - 为 CLI 的 5 个子命令及 MCP 工具定义编写合成数据自动化测试，确保输出 JSON 体积精简、格式稳定。
@@ -235,4 +236,4 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
 
 ## 当前执行入口（给接手的 Agent）
 
-第四阶段 4.1–4.5 已完成并提交（最新 `b589c8c`）。下一项 4.6（通用 AI 配套 `SKILL.md`），按执行协议持续推进。每项通过完整门禁后按用户授权同步 GitHub。
+第四阶段 4.1–4.6 已完成并提交（最新 `fd940a3`）。下一项 4.7（极薄 MCP Server 封装 + 文档 + 自动化测试），按执行协议持续推进。每项通过完整门禁后按用户授权同步 GitHub。
