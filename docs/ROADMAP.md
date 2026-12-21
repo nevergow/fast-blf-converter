@@ -174,8 +174,10 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
   - 复用原生 `PlotSession.view_keys` 金字塔降采样极值包络（保留单帧电压/电流尖峰），默认封顶 80 桶（硬上限 200 桶，绝不倾倒原始百万行数组），对混合桶枚举保持 `null` 不猜测。
   - 实现：`cli/cmd_slice.py`、`cli/main.py`；commit `7bc00a6`；
   - 测试：`tests/test_ai_cli_slice.py`（2/2）；全量门禁 `sol-44-cli-slice/run-9ynbmb21`：Rust 201+4、Pytest 137/137、Acceptance 56/56、9 项离屏自检全部通过（Git guard 差异仅为外部并行的图标资源变更，已原样保留不暂存）。
-- [ ] 4.5 无界面 CLI：`export-report`
-  - 复用现有离线 HTML / Parquet / CSV 导出能力，支持写入 AI 传入的标题、文字结论和事件标注。
+- [x] 4.5 无界面 CLI：`export-report`
+  - 复用现有离线 HTML（`gui/report_html.py` + `core.series_for_plot`）与 Parquet / CSV（`core.convert`）导出能力，支持写入 AI 传入的标题（`--title`）、文字结论（`--conclusion`）与事件标注（`--annotation` / `--annotations-json`），HTML 内嵌结论摘要块与事件标注表且保持零外链完全自包含，Parquet/CSV 同步输出 `report_summary.json`。
+  - 实现：`gui/report_html.py`、`cli/cmd_export.py`、`cli/main.py`；commit `b589c8c`；
+  - 测试：`tests/test_ai_cli_export.py`（2/2）；全量门禁 `sol-45-cli-export/run-68o0z2z7`：Rust 201+4、Pytest 139/139、Acceptance 56/56、9 项离屏自检全部通过（Git guard 差异仅为外部并行的下一版本规范文档与图标资源变更，已原样保留不暂存）。
 - [ ] 4.6 通用 AI 配套 `SKILL.md`
   - 放在仓库 `docs/` 或 `skills/`；教外部 Agent（DeepSeek、Claude Code、Codex 等）按
     `inspect → stats/find-events → 必要时 slice → 最后 export-report` 的最省 Token 流程分析 BLF/INCA 数据。
@@ -201,4 +203,4 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
 
 ## 当前执行入口（给接手的 Agent）
 
-第四阶段 4.1–4.4 已完成并提交（最新 `7bc00a6`）。下一项 4.5（CLI `export-report`），按执行协议持续推进。每项通过完整门禁后按用户授权同步 GitHub。
+第四阶段 4.1–4.5 已完成并提交（最新 `b589c8c`）。下一项 4.6（通用 AI 配套 `SKILL.md`），按执行协议持续推进。每项通过完整门禁后按用户授权同步 GitHub。

@@ -1,10 +1,10 @@
-# Fast BLF Converter — 当前交接（2026-12-21 10:51 CST）
+# Fast BLF Converter — 当前交接（2026-12-21 19:22 CST）
 
 执行协议见 `docs/EXECUTION_PROTOCOL.md`，任务清单与验收标准见 `docs/ROADMAP.md`，编码规范见 `docs/CODING_AGENT.md`。历史切片 `docs/tasks/step*.md` 不作为本轮 TODO。
 
 ## 1. 当前工作状态
 
-- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。已完成 0、1、2、3 阶段及 4.1–4.4；下一任务 4.5。最近功能提交 `7bc00a6`，HEAD / ahead 数以 `git status` 和 `git log` 为准。
+- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。已完成 0、1、2、3 阶段及 4.1–4.5；下一任务 4.6。最近功能提交 `b589c8c`，HEAD / ahead 数以 `git status` 和 `git log` 为准。
 - 2026-12-21 用户明确授权每项验收通过后本地提交并推送到 GitHub。同步更新本地 `docs/EXECUTION_PROTOCOL.md` 第 11 节旧 push 规则，保留其余原始内容及未跟踪状态；Roadmap 持久化新授权。
 - 旧 scratch worktree `/Users/wuzeqin/.hermes/cache/scratch/blf-review.ytQB08/tree`（detached `636d02e`）仍保留 5 个原始未提交文件。其备份 `.git/blf-perf-work-checkpoint.fAV8ob/` 已逐文件比较一致，2.0a/b 已从备份移至主仓继续开发。旧 worktree 未修改。
 - 完整 2.4M CAN 帧数据备份 `.git/blf-perf-fixture.rN4xmL/`，包括 BLF、DBC 和带 SHA256 的 manifest。可用 `tests/make_plot_perf_fixture.py --out-dir <dir>` 重建。压测数据不入 Git。
@@ -146,4 +146,5 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 - **4.1 无界面 CLI：`inspect`**（commit `36980b0`）：新增 `cli/` 包与统一 JSON Schema v1.0；`sol-41-cli-inspect/run-ig7rcowg` 通过。
 - **4.2 无界面 CLI：`stats` / `eval`**（commit `ce34ed1`）：Rust `window_stats` 与 `cli/cmd_stats.py`；`sol-42-cli-stats/run-peorpmn3` 通过。
 - **4.3 无界面 CLI：`find-events`**（commit `4470f22`）：Rust `PlotSession.find_events` + `cli/cmd_events.py`；`sol-43-cli-events/run-6dr24zb1` 通过。
-- **4.4 无界面 CLI：`slice`**（commit `7bc00a6`）：新增 `cli/cmd_slice.py`，复用 `PlotSession.view_keys` 返回受限（默认 80/上限 200 桶）极值包络，保留单帧尖峰且不猜测混合枚举桶。`tests/test_ai_cli_slice.py` 2/2；全量门禁 `sol-44-cli-slice/run-9ynbmb21` Rust 201+4、Pytest 137/137、Acceptance 56/56、9 项离屏自检全部通过。下一项 4.5 无界面 CLI `export-report`。
+- **4.4 无界面 CLI：`slice`**（commit `7bc00a6`）：`cli/cmd_slice.py`；`sol-44-cli-slice/run-9ynbmb21` 通过。
+- **4.5 无界面 CLI：`export-report`**（commit `b589c8c`）：扩展 `gui/report_html.py` 支持 AI 结论与事件标注，新增 `cli/cmd_export.py`（HTML/CSV/Parquet 导出与 `report_summary.json`）。`tests/test_ai_cli_export.py` 2/2；全量门禁 `sol-45-cli-export/run-68o0z2z7` Rust 201+4、Pytest 139/139、Acceptance 56/56、9 项离屏自检全部通过。下一项 4.6 通用 AI 配套 `SKILL.md`。

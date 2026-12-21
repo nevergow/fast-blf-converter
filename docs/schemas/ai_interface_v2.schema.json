@@ -1,0 +1,3746 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Fast BLF Converter AI interface v2.0",
+  "description": "Versioned request or response. Validate per operation via $defs or use Request/Response. Semantic rules and byte caps are defined in docs/AI_INTERFACE_SPEC.md.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/Request"
+    },
+    {
+      "$ref": "#/$defs/Response"
+    }
+  ],
+  "$defs": {
+    "Source": {
+      "type": "object",
+      "properties": {
+        "blf_paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "maxItems": 32
+        },
+        "dbc_by_channel": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^(?:[1-9]|[1-5][0-9]|6[0-4])$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "maxProperties": 64,
+          "default": {}
+        }
+      },
+      "required": [
+        "blf_paths"
+      ],
+      "additionalProperties": false
+    },
+    "ContextRef": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "id",
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "Window": {
+      "type": "object",
+      "properties": {
+        "time_format": {
+          "enum": [
+            "relative_s",
+            "relative_ms",
+            "unix_s",
+            "absolute"
+          ],
+          "default": "relative_s"
+        },
+        "start": {
+          "anyOf": [
+            {
+              "type": [
+                "number",
+                "string"
+              ],
+              "maxLength": 40
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "end": {
+          "anyOf": [
+            {
+              "type": [
+                "number",
+                "string"
+              ],
+              "maxLength": 40
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "time_format": {
+                "const": "absolute"
+              }
+            },
+            "required": [
+              "time_format"
+            ]
+          },
+          "then": {
+            "properties": {
+              "start": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 40
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "end": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 40
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "start": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "end": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "Context": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/Source"
+        },
+        "ref": {
+          "$ref": "#/$defs/ContextRef"
+        },
+        "window": {
+          "$ref": "#/$defs/Window"
+        }
+      },
+      "required": [],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "source"
+          ]
+        },
+        {
+          "required": [
+            "ref"
+          ]
+        }
+      ]
+    },
+    "TimeOrigin": {
+      "type": "object",
+      "properties": {
+        "unix_s": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "has_wall_clock": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "unix_s",
+        "has_wall_clock"
+      ],
+      "additionalProperties": false
+    },
+    "SelectionWindow": {
+      "type": "object",
+      "properties": {
+        "start": {
+          "type": "number",
+          "minimum": 0
+        },
+        "end": {
+          "type": "number",
+          "minimum": 0
+        },
+        "duration": {
+          "type": "number",
+          "minimum": 0
+        },
+        "end_inclusive": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "start",
+        "end",
+        "duration",
+        "end_inclusive"
+      ],
+      "additionalProperties": false
+    },
+    "Alignment": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "const": "union"
+            },
+            "max_gap_s": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "const": "trigger"
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "max_gap_s": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "mode",
+            "key"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "const": "fixed"
+            },
+            "hz": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 10000
+            },
+            "max_gap_s": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "mode",
+            "hz"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Fn": {
+      "enum": [
+        "add",
+        "sub",
+        "mul",
+        "div",
+        "mod",
+        "neg",
+        "eq",
+        "ne",
+        "lt",
+        "le",
+        "gt",
+        "ge",
+        "and",
+        "or",
+        "not",
+        "abs",
+        "sqrt",
+        "pow",
+        "log",
+        "exp",
+        "round",
+        "clip",
+        "sign",
+        "if",
+        "ifs",
+        "fillna",
+        "is_nan",
+        "shift",
+        "diff",
+        "dt",
+        "rate",
+        "cumsum",
+        "cumtrapz",
+        "rolling_mean",
+        "rolling_median",
+        "rolling_min",
+        "rolling_max",
+        "rolling_std",
+        "row_min",
+        "row_max",
+        "row_mean",
+        "row_std",
+        "row_sum",
+        "lowpass",
+        "delay",
+        "log10",
+        "sin",
+        "cos",
+        "tan",
+        "asin",
+        "acos",
+        "atan",
+        "floor",
+        "ceil",
+        "atan2",
+        "spread"
+      ]
+    },
+    "Ast": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "const": "const"
+            },
+            "value": {
+              "type": [
+                "number",
+                "boolean",
+                "string",
+                "null"
+              ],
+              "maxLength": 512
+            }
+          },
+          "required": [
+            "op",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "const": "var"
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          },
+          "required": [
+            "op",
+            "key"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "const": "glob"
+            },
+            "pattern": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          },
+          "required": [
+            "op",
+            "pattern"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "op": {
+              "const": "call"
+            },
+            "fn": {
+              "$ref": "#/$defs/Fn"
+            },
+            "args": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Ast"
+              },
+              "minItems": 0,
+              "maxItems": 256
+            }
+          },
+          "required": [
+            "op",
+            "fn",
+            "args"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Artifact": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "media_type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "rows": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "path",
+        "media_type",
+        "bytes"
+      ],
+      "additionalProperties": false
+    },
+    "Warnings": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512
+      },
+      "minItems": 0,
+      "maxItems": 10
+    },
+    "ErrorCode": {
+      "enum": [
+        "BAD_ARGS",
+        "FILE_NOT_FOUND",
+        "DBC_ERROR",
+        "SIGNAL_NOT_FOUND",
+        "EXPR_ERROR",
+        "EXPORT_ERROR",
+        "INTERNAL_ERROR",
+        "LIMIT_EXCEEDED",
+        "STALE_CONTEXT",
+        "CANCELLED",
+        "UNSUPPORTED",
+        "DEPENDENCY_ERROR"
+      ]
+    },
+    "ErrorResponse": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "schema_version": {
+          "const": "2.0"
+        },
+        "command": {
+          "enum": [
+            "inspect",
+            "filter",
+            "derive",
+            "aggregate",
+            "detect",
+            "render",
+            "export",
+            "run",
+            null
+          ]
+        },
+        "error": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "$ref": "#/$defs/ErrorCode"
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "details": {
+              "type": "object",
+              "maxProperties": 16
+            }
+          },
+          "required": [
+            "code",
+            "message"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "ok",
+        "schema_version",
+        "command",
+        "error"
+      ],
+      "additionalProperties": false
+    },
+    "InspectParams": {
+      "type": "object",
+      "properties": {
+        "has_data": {
+          "type": "boolean",
+          "default": false
+        },
+        "regex": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "glob": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "name",
+              "unit",
+              "message",
+              "channel",
+              "frame_id",
+              "has_data",
+              "comment",
+              "enum_values"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "default": [
+            "name",
+            "unit",
+            "message"
+          ],
+          "maxItems": 8
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "default": 30
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "SignalRow": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "channel": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "frame_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "has_data": {
+          "type": "boolean"
+        },
+        "comment": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 512
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "enum_values": {
+          "type": "object",
+          "maxProperties": 64,
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 0,
+            "maxLength": 128
+          }
+        },
+        "enum_truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "key"
+      ],
+      "additionalProperties": false
+    },
+    "DirectoryRow": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "group"
+            },
+            "template": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "count": {
+              "type": "integer",
+              "minimum": 3
+            },
+            "unit": {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 64
+            },
+            "message_count": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "number_ranges": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "position": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "min": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32,
+                    "pattern": "^[0-9]+$"
+                  },
+                  "max": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32,
+                    "pattern": "^[0-9]+$"
+                  }
+                },
+                "required": [
+                  "position",
+                  "min",
+                  "max"
+                ],
+                "additionalProperties": false
+              },
+              "minItems": 1,
+              "maxItems": 32
+            },
+            "example": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "example_key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          },
+          "required": [
+            "kind",
+            "template",
+            "count",
+            "unit",
+            "message_count",
+            "number_ranges",
+            "example",
+            "example_key"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "signal"
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "unit": {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 64
+            }
+          },
+          "required": [
+            "kind",
+            "key",
+            "name",
+            "message",
+            "unit"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "InspectData": {
+      "type": "object",
+      "properties": {
+        "overview": {
+          "type": "object",
+          "properties": {
+            "file_count": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "start": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "end": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "duration_s": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "total_frames": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "channels": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4294967295
+              },
+              "minItems": 0,
+              "uniqueItems": true,
+              "maxItems": 128
+            },
+            "total_signals": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "active_signals": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "file_count",
+            "start",
+            "end",
+            "duration_s",
+            "total_frames",
+            "channels",
+            "total_signals",
+            "active_signals"
+          ],
+          "additionalProperties": false
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              },
+              "start": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "end": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "duration_s": {
+                "anyOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "size_bytes": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "path",
+              "start",
+              "end",
+              "duration_s",
+              "size_bytes"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 0,
+          "maxItems": 32
+        },
+        "mode": {
+          "enum": [
+            "directory",
+            "signals"
+          ]
+        },
+        "directory_total_entries": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "directory": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DirectoryRow"
+          },
+          "minItems": 0,
+          "maxItems": 200
+        },
+        "signals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SignalRow"
+          },
+          "minItems": 0,
+          "maxItems": 200
+        }
+      },
+      "required": [
+        "overview",
+        "files",
+        "mode"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "mode": {
+              "const": "directory"
+            }
+          },
+          "required": [
+            "directory",
+            "directory_total_entries"
+          ],
+          "not": {
+            "required": [
+              "signals"
+            ]
+          }
+        },
+        {
+          "properties": {
+            "mode": {
+              "const": "signals"
+            }
+          },
+          "required": [
+            "signals"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "directory"
+                ]
+              },
+              {
+                "required": [
+                  "directory_total_entries"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "FilterParams": {
+      "type": "object",
+      "properties": {
+        "condition": {
+          "$ref": "#/$defs/Ast"
+        },
+        "signals": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "maxItems": 32
+        },
+        "alignment": {
+          "$ref": "#/$defs/Alignment"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "default": 50
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "FilterData": {
+      "type": "object",
+      "properties": {
+        "segments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SelectionWindow"
+          },
+          "minItems": 0,
+          "maxItems": 200
+        },
+        "matched_rows": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "context_ref": {
+          "$ref": "#/$defs/ContextRef"
+        }
+      },
+      "required": [
+        "segments",
+        "matched_rows",
+        "context_ref"
+      ],
+      "additionalProperties": false
+    },
+    "Definition": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "ast": {
+          "$ref": "#/$defs/Ast"
+        },
+        "alignment": {
+          "$ref": "#/$defs/Alignment"
+        }
+      },
+      "required": [
+        "id",
+        "ast",
+        "unit"
+      ],
+      "additionalProperties": false
+    },
+    "DeriveParams": {
+      "type": "object",
+      "properties": {
+        "definitions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Definition"
+          },
+          "minItems": 1,
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "definitions"
+      ],
+      "additionalProperties": false
+    },
+    "DeriveData": {
+      "type": "object",
+      "properties": {
+        "signals": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "unit": {
+                "type": "string",
+                "minLength": 0,
+                "maxLength": 64
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "valid_count": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "key",
+              "name",
+              "unit",
+              "count",
+              "valid_count"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 0,
+          "maxItems": 32
+        },
+        "context_ref": {
+          "$ref": "#/$defs/ContextRef"
+        }
+      },
+      "required": [
+        "signals",
+        "context_ref"
+      ],
+      "additionalProperties": false
+    },
+    "Metric": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
+        "op": {
+          "enum": [
+            "min",
+            "max",
+            "mean",
+            "std",
+            "quantile",
+            "trapz",
+            "duration_where",
+            "argmin",
+            "argmax"
+          ]
+        },
+        "q": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "condition": {
+          "$ref": "#/$defs/Ast"
+        }
+      },
+      "required": [
+        "id",
+        "op"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "quantile"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "q"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "q"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "const": "duration_where"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "condition"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "condition"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "GroupBy": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "const": "time_bucket"
+            },
+            "width": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 24,
+              "pattern": "^[1-9][0-9]*(?:ms|s|m|h)$"
+            }
+          },
+          "required": [
+            "mode",
+            "width"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "const": "enum"
+            },
+            "signal": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          },
+          "required": [
+            "mode",
+            "signal"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Group": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "const": "all"
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "const": "time_bucket"
+            },
+            "start": {
+              "type": "number"
+            },
+            "end": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "mode",
+            "start",
+            "end"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "const": "enum"
+            },
+            "signal": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "raw": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "label": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 0,
+                  "maxLength": 128
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "mode",
+            "signal",
+            "raw",
+            "label"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "AggregateRow": {
+      "type": "object",
+      "properties": {
+        "signal": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "group": {
+          "$ref": "#/$defs/Group"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "valid_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "values": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          },
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "maxProperties": 12
+        }
+      },
+      "required": [
+        "signal",
+        "unit",
+        "group",
+        "count",
+        "valid_count",
+        "values"
+      ],
+      "additionalProperties": false
+    },
+    "AggregateParams": {
+      "type": "object",
+      "properties": {
+        "signals": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "maxItems": 32
+        },
+        "metrics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Metric"
+          },
+          "minItems": 1,
+          "maxItems": 12
+        },
+        "group_by": {
+          "$ref": "#/$defs/GroupBy"
+        },
+        "alignment": {
+          "$ref": "#/$defs/Alignment"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "default": 50
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "required": [
+        "signals",
+        "metrics"
+      ],
+      "additionalProperties": false
+    },
+    "AggregateData": {
+      "type": "object",
+      "properties": {
+        "rows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AggregateRow"
+          },
+          "minItems": 0,
+          "maxItems": 200
+        }
+      },
+      "required": [
+        "rows"
+      ],
+      "additionalProperties": false
+    },
+    "DetectParams": {
+      "type": "object",
+      "properties": {
+        "signal": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "mode": {
+          "enum": [
+            "threshold",
+            "state_change",
+            "edge"
+          ]
+        },
+        "op": {
+          "enum": [
+            "gt",
+            "ge",
+            "lt",
+            "le",
+            "eq",
+            "ne"
+          ]
+        },
+        "threshold": {
+          "type": "number"
+        },
+        "direction": {
+          "enum": [
+            "rise",
+            "fall",
+            "either"
+          ]
+        },
+        "slope_threshold": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "min_duration": {
+          "type": "number",
+          "minimum": 0,
+          "default": 0
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "default": 50
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "required": [
+        "signal",
+        "mode"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "threshold"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "op",
+              "threshold"
+            ]
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "op"
+                  ]
+                },
+                {
+                  "required": [
+                    "threshold"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "edge"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "direction",
+              "slope_threshold"
+            ]
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "direction"
+                  ]
+                },
+                {
+                  "required": [
+                    "slope_threshold"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "Event": {
+      "type": "object",
+      "properties": {
+        "start": {
+          "type": "number",
+          "minimum": 0
+        },
+        "end": {
+          "type": "number",
+          "minimum": 0
+        },
+        "duration": {
+          "type": "number",
+          "minimum": 0
+        },
+        "peak": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "detail": {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "enum": [
+                "threshold",
+                "state_change",
+                "edge"
+              ]
+            },
+            "signal": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "samples": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "peak_time": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "peak_unit": {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 64
+            },
+            "from_raw": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "to_raw": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "from_label": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 0,
+                  "maxLength": 128
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "to_label": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 0,
+                  "maxLength": 128
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "mode",
+            "signal",
+            "samples",
+            "peak_time",
+            "peak_unit"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "start",
+        "end",
+        "duration",
+        "peak",
+        "detail"
+      ],
+      "additionalProperties": false
+    },
+    "DetectData": {
+      "type": "object",
+      "properties": {
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Event"
+          },
+          "minItems": 0,
+          "maxItems": 200
+        }
+      },
+      "required": [
+        "events"
+      ],
+      "additionalProperties": false
+    },
+    "Annotation": {
+      "type": "object",
+      "properties": {
+        "start": {
+          "type": "number",
+          "minimum": 0
+        },
+        "end": {
+          "type": "number",
+          "minimum": 0
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "note": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 512
+        }
+      },
+      "required": [
+        "start",
+        "end",
+        "label"
+      ],
+      "additionalProperties": false
+    },
+    "ReferenceLine": {
+      "type": "object",
+      "properties": {
+        "signal": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "value": {
+          "type": "number"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "signal",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "RenderParams": {
+      "type": "object",
+      "properties": {
+        "signals": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "maxItems": 16
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 320,
+          "maximum": 2400,
+          "default": 1200
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 240,
+          "maximum": 1600,
+          "default": 600
+        },
+        "reference_lines": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReferenceLine"
+          },
+          "minItems": 0,
+          "maxItems": 16
+        },
+        "annotations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Annotation"
+          },
+          "minItems": 0,
+          "maxItems": 100
+        },
+        "output": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "signals"
+      ],
+      "additionalProperties": false
+    },
+    "RenderData": {
+      "type": "object",
+      "properties": {
+        "artifact": {
+          "$ref": "#/$defs/Artifact"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 320,
+          "maximum": 2400
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 240,
+          "maximum": 1600
+        },
+        "signals": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "minItems": 1,
+          "maxItems": 16
+        },
+        "start": {
+          "type": "number"
+        },
+        "end": {
+          "type": "number"
+        },
+        "unit_by_signal": {
+          "type": "object",
+          "maxProperties": 16,
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 0,
+            "maxLength": 64
+          }
+        },
+        "buckets": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2400
+        }
+      },
+      "required": [
+        "artifact",
+        "width",
+        "height",
+        "signals",
+        "start",
+        "end",
+        "unit_by_signal",
+        "buckets"
+      ],
+      "additionalProperties": false
+    },
+    "EnvelopeSeries": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "buckets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "t": {
+                "type": "number"
+              },
+              "min": {
+                "type": "number"
+              },
+              "max": {
+                "type": "number"
+              },
+              "mean": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "t",
+              "min",
+              "max",
+              "mean"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 0,
+          "maxItems": 200
+        }
+      },
+      "required": [
+        "key",
+        "unit",
+        "count",
+        "buckets"
+      ],
+      "additionalProperties": false
+    },
+    "ExportParams": {
+      "type": "object",
+      "properties": {
+        "format": {
+          "enum": [
+            "summary",
+            "envelope",
+            "parquet",
+            "csv",
+            "html"
+          ]
+        },
+        "signals": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "maxItems": 32
+        },
+        "max_points": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "default": 80
+        },
+        "output": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "max_rows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20000000,
+          "default": 1000000
+        },
+        "resample_hz": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 10000
+        },
+        "split_by_message": {
+          "type": "boolean",
+          "default": true
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "conclusion": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 4096
+        },
+        "annotations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Annotation"
+          },
+          "minItems": 0,
+          "maxItems": 100
+        }
+      },
+      "required": [
+        "format",
+        "signals"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "enum": [
+                  "parquet",
+                  "csv",
+                  "html"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "output"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "output"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "ExportData": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "format": {
+              "const": "summary"
+            },
+            "rows": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/AggregateRow"
+              },
+              "minItems": 0,
+              "maxItems": 32
+            }
+          },
+          "required": [
+            "format",
+            "rows"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "format": {
+              "const": "envelope"
+            },
+            "series": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/EnvelopeSeries"
+              },
+              "minItems": 1,
+              "maxItems": 32
+            },
+            "max_points": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            },
+            "start": {
+              "type": "number"
+            },
+            "end": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "format",
+            "series",
+            "max_points",
+            "start",
+            "end"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "format": {
+              "enum": [
+                "parquet",
+                "csv",
+                "html"
+              ]
+            },
+            "artifacts": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Artifact"
+              },
+              "minItems": 1,
+              "maxItems": 64
+            },
+            "total_rows": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "total_bytes": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "format",
+            "artifacts",
+            "total_rows",
+            "total_bytes"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "InspectRequest": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": "2.0"
+        },
+        "command": {
+          "const": "inspect"
+        },
+        "context": {
+          "$ref": "#/$defs/Context"
+        },
+        "params": {
+          "$ref": "#/$defs/InspectParams"
+        },
+        "workspace": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "context",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "InspectResponse": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "const": true
+            },
+            "schema_version": {
+              "const": "2.0"
+            },
+            "command": {
+              "const": "inspect"
+            },
+            "origin": {
+              "$ref": "#/$defs/TimeOrigin"
+            },
+            "data": {
+              "$ref": "#/$defs/InspectData"
+            },
+            "total_matched": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "returned": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "truncated": {
+              "type": "boolean"
+            },
+            "warnings": {
+              "$ref": "#/$defs/Warnings"
+            }
+          },
+          "required": [
+            "ok",
+            "schema_version",
+            "command",
+            "origin",
+            "data",
+            "total_matched",
+            "returned",
+            "truncated",
+            "warnings"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/ErrorResponse"
+            },
+            {
+              "properties": {
+                "command": {
+                  "const": "inspect"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "InspectSuccess": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "schema_version": {
+          "const": "2.0"
+        },
+        "command": {
+          "const": "inspect"
+        },
+        "origin": {
+          "$ref": "#/$defs/TimeOrigin"
+        },
+        "data": {
+          "$ref": "#/$defs/InspectData"
+        },
+        "total_matched": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "returned": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "warnings": {
+          "$ref": "#/$defs/Warnings"
+        }
+      },
+      "required": [
+        "ok",
+        "schema_version",
+        "command",
+        "origin",
+        "data",
+        "total_matched",
+        "returned",
+        "truncated",
+        "warnings"
+      ],
+      "additionalProperties": false
+    },
+    "FilterRequest": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": "2.0"
+        },
+        "command": {
+          "const": "filter"
+        },
+        "context": {
+          "$ref": "#/$defs/Context"
+        },
+        "params": {
+          "$ref": "#/$defs/FilterParams"
+        },
+        "workspace": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "context",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "FilterResponse": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "const": true
+            },
+            "schema_version": {
+              "const": "2.0"
+            },
+            "command": {
+              "const": "filter"
+            },
+            "origin": {
+              "$ref": "#/$defs/TimeOrigin"
+            },
+            "data": {
+              "$ref": "#/$defs/FilterData"
+            },
+            "total_matched": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "returned": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "truncated": {
+              "type": "boolean"
+            },
+            "warnings": {
+              "$ref": "#/$defs/Warnings"
+            }
+          },
+          "required": [
+            "ok",
+            "schema_version",
+            "command",
+            "origin",
+            "data",
+            "total_matched",
+            "returned",
+            "truncated",
+            "warnings"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/ErrorResponse"
+            },
+            {
+              "properties": {
+                "command": {
+                  "const": "filter"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "FilterSuccess": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "schema_version": {
+          "const": "2.0"
+        },
+        "command": {
+          "const": "filter"
+        },
+        "origin": {
+          "$ref": "#/$defs/TimeOrigin"
+        },
+        "data": {
+          "$ref": "#/$defs/FilterData"
+        },
+        "total_matched": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "returned": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "warnings": {
+          "$ref": "#/$defs/Warnings"
+        }
+      },
+      "required": [
+        "ok",
+        "schema_version",
+        "command",
+        "origin",
+        "data",
+        "total_matched",
+        "returned",
+        "truncated",
+        "warnings"
+      ],
+      "additionalProperties": false
+    },
+    "DeriveRequest": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": "2.0"
+        },
+        "command": {
+          "const": "derive"
+        },
+        "context": {
+          "$ref": "#/$defs/Context"
+        },
+        "params": {
+          "$ref": "#/$defs/DeriveParams"
+        },
+        "workspace": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "context",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "DeriveResponse": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "const": true
+            },
+            "schema_version": {
+              "const": "2.0"
+            },
+            "command": {
+              "const": "derive"
+            },
+            "origin": {
+              "$ref": "#/$defs/TimeOrigin"
+            },
+            "data": {
+              "$ref": "#/$defs/DeriveData"
+            },
+            "total_matched": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "returned": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "truncated": {
+              "type": "boolean"
+            },
+            "warnings": {
+              "$ref": "#/$defs/Warnings"
+            }
+          },
+          "required": [
+            "ok",
+            "schema_version",
+            "command",
+            "origin",
+            "data",
+            "total_matched",
+            "returned",
+            "truncated",
+            "warnings"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/ErrorResponse"
+            },
+            {
+              "properties": {
+                "command": {
+                  "const": "derive"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "DeriveSuccess": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "schema_version": {
+          "const": "2.0"
+        },
+        "command": {
+          "const": "derive"
+        },
+        "origin": {
+          "$ref": "#/$defs/TimeOrigin"
+        },
+        "data": {
+          "$ref": "#/$defs/DeriveData"
+        },
+        "total_matched": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "returned": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "warnings": {
+          "$ref": "#/$defs/Warnings"
+        }
+      },
+      "required": [
+        "ok",
+        "schema_version",
+        "command",
+        "origin",
+        "data",
+        "total_matched",
+        "returned",
+        "truncated",
+        "warnings"
+      ],
+      "additionalProperties": false
+    },
+    "AggregateRequest": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": "2.0"
+        },
+        "command": {
+          "const": "aggregate"
+        },
+        "context": {
+          "$ref": "#/$defs/Context"
+        },
+        "params": {
+          "$ref": "#/$defs/AggregateParams"
+        },
+        "workspace": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "context",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "AggregateResponse": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "const": true
+            },
+            "schema_version": {
+              "const": "2.0"
+            },
+            "command": {
+              "const": "aggregate"
+            },
+            "origin": {
+              "$ref": "#/$defs/TimeOrigin"
+            },
+            "data": {
+              "$ref": "#/$defs/AggregateData"
+            },
+            "total_matched": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "returned": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "truncated": {
+              "type": "boolean"
+            },
+            "warnings": {
+              "$ref": "#/$defs/Warnings"
+            }
+          },
+          "required": [
+            "ok",
+            "schema_version",
+            "command",
+            "origin",
+            "data",
+            "total_matched",
+            "returned",
+            "truncated",
+            "warnings"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/ErrorResponse"
+            },
+            {
+              "properties": {
+                "command": {
+                  "const": "aggregate"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "AggregateSuccess": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "schema_version": {
+          "const": "2.0"
+        },
+        "command": {
+          "const": "aggregate"
+        },
+        "origin": {
+          "$ref": "#/$defs/TimeOrigin"
+        },
+        "data": {
+          "$ref": "#/$defs/AggregateData"
+        },
+        "total_matched": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "returned": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "warnings": {
+          "$ref": "#/$defs/Warnings"
+        }
+      },
+      "required": [
+        "ok",
+        "schema_version",
+        "command",
+        "origin",
+        "data",
+        "total_matched",
+        "returned",
+        "truncated",
+        "warnings"
+      ],
+      "additionalProperties": false
+    },
+    "DetectRequest": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": "2.0"
+        },
+        "command": {
+          "const": "detect"
+        },
+        "context": {
+          "$ref": "#/$defs/Context"
+        },
+        "params": {
+          "$ref": "#/$defs/DetectParams"
+        },
+        "workspace": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "context",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "DetectResponse": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "const": true
+            },
+            "schema_version": {
+              "const": "2.0"
+            },
+            "command": {
+              "const": "detect"
+            },
+            "origin": {
+              "$ref": "#/$defs/TimeOrigin"
+            },
+            "data": {
+              "$ref": "#/$defs/DetectData"
+            },
+            "total_matched": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "returned": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "truncated": {
+              "type": "boolean"
+            },
+            "warnings": {
+              "$ref": "#/$defs/Warnings"
+            }
+          },
+          "required": [
+            "ok",
+            "schema_version",
+            "command",
+            "origin",
+            "data",
+            "total_matched",
+            "returned",
+            "truncated",
+            "warnings"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/ErrorResponse"
+            },
+            {
+              "properties": {
+                "command": {
+                  "const": "detect"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "DetectSuccess": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "schema_version": {
+          "const": "2.0"
+        },
+        "command": {
+          "const": "detect"
+        },
+        "origin": {
+          "$ref": "#/$defs/TimeOrigin"
+        },
+        "data": {
+          "$ref": "#/$defs/DetectData"
+        },
+        "total_matched": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "returned": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "warnings": {
+          "$ref": "#/$defs/Warnings"
+        }
+      },
+      "required": [
+        "ok",
+        "schema_version",
+        "command",
+        "origin",
+        "data",
+        "total_matched",
+        "returned",
+        "truncated",
+        "warnings"
+      ],
+      "additionalProperties": false
+    },
+    "RenderRequest": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": "2.0"
+        },
+        "command": {
+          "const": "render"
+        },
+        "context": {
+          "$ref": "#/$defs/Context"
+        },
+        "params": {
+          "$ref": "#/$defs/RenderParams"
+        },
+        "workspace": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "context",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "RenderResponse": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "const": true
+            },
+            "schema_version": {
+              "const": "2.0"
+            },
+            "command": {
+              "const": "render"
+            },
+            "origin": {
+              "$ref": "#/$defs/TimeOrigin"
+            },
+            "data": {
+              "$ref": "#/$defs/RenderData"
+            },
+            "total_matched": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "returned": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "truncated": {
+              "type": "boolean"
+            },
+            "warnings": {
+              "$ref": "#/$defs/Warnings"
+            }
+          },
+          "required": [
+            "ok",
+            "schema_version",
+            "command",
+            "origin",
+            "data",
+            "total_matched",
+            "returned",
+            "truncated",
+            "warnings"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/ErrorResponse"
+            },
+            {
+              "properties": {
+                "command": {
+                  "const": "render"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "RenderSuccess": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "schema_version": {
+          "const": "2.0"
+        },
+        "command": {
+          "const": "render"
+        },
+        "origin": {
+          "$ref": "#/$defs/TimeOrigin"
+        },
+        "data": {
+          "$ref": "#/$defs/RenderData"
+        },
+        "total_matched": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "returned": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "warnings": {
+          "$ref": "#/$defs/Warnings"
+        }
+      },
+      "required": [
+        "ok",
+        "schema_version",
+        "command",
+        "origin",
+        "data",
+        "total_matched",
+        "returned",
+        "truncated",
+        "warnings"
+      ],
+      "additionalProperties": false
+    },
+    "ExportRequest": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": "2.0"
+        },
+        "command": {
+          "const": "export"
+        },
+        "context": {
+          "$ref": "#/$defs/Context"
+        },
+        "params": {
+          "$ref": "#/$defs/ExportParams"
+        },
+        "workspace": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "context",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "ExportResponse": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "const": true
+            },
+            "schema_version": {
+              "const": "2.0"
+            },
+            "command": {
+              "const": "export"
+            },
+            "origin": {
+              "$ref": "#/$defs/TimeOrigin"
+            },
+            "data": {
+              "$ref": "#/$defs/ExportData"
+            },
+            "total_matched": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "returned": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "truncated": {
+              "type": "boolean"
+            },
+            "warnings": {
+              "$ref": "#/$defs/Warnings"
+            }
+          },
+          "required": [
+            "ok",
+            "schema_version",
+            "command",
+            "origin",
+            "data",
+            "total_matched",
+            "returned",
+            "truncated",
+            "warnings"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/ErrorResponse"
+            },
+            {
+              "properties": {
+                "command": {
+                  "const": "export"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "ExportSuccess": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "schema_version": {
+          "const": "2.0"
+        },
+        "command": {
+          "const": "export"
+        },
+        "origin": {
+          "$ref": "#/$defs/TimeOrigin"
+        },
+        "data": {
+          "$ref": "#/$defs/ExportData"
+        },
+        "total_matched": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "returned": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "warnings": {
+          "$ref": "#/$defs/Warnings"
+        }
+      },
+      "required": [
+        "ok",
+        "schema_version",
+        "command",
+        "origin",
+        "data",
+        "total_matched",
+        "returned",
+        "truncated",
+        "warnings"
+      ],
+      "additionalProperties": false
+    },
+    "Step": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "op": {
+              "const": "inspect"
+            },
+            "params": {
+              "$ref": "#/$defs/InspectParams"
+            },
+            "input_from": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            }
+          },
+          "required": [
+            "id",
+            "op",
+            "params"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "op": {
+              "const": "filter"
+            },
+            "params": {
+              "$ref": "#/$defs/FilterParams"
+            },
+            "input_from": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            }
+          },
+          "required": [
+            "id",
+            "op",
+            "params"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "op": {
+              "const": "derive"
+            },
+            "params": {
+              "$ref": "#/$defs/DeriveParams"
+            },
+            "input_from": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            }
+          },
+          "required": [
+            "id",
+            "op",
+            "params"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "op": {
+              "const": "aggregate"
+            },
+            "params": {
+              "$ref": "#/$defs/AggregateParams"
+            },
+            "input_from": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            }
+          },
+          "required": [
+            "id",
+            "op",
+            "params"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "op": {
+              "const": "detect"
+            },
+            "params": {
+              "$ref": "#/$defs/DetectParams"
+            },
+            "input_from": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            }
+          },
+          "required": [
+            "id",
+            "op",
+            "params"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "op": {
+              "const": "render"
+            },
+            "params": {
+              "$ref": "#/$defs/RenderParams"
+            },
+            "input_from": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "annotations_from": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            }
+          },
+          "required": [
+            "id",
+            "op",
+            "params"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "op": {
+              "const": "export"
+            },
+            "params": {
+              "$ref": "#/$defs/ExportParams"
+            },
+            "input_from": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "annotations_from": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "summary_from": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            }
+          },
+          "required": [
+            "id",
+            "op",
+            "params"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "RunParams": {
+      "type": "object",
+      "properties": {
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Step"
+          },
+          "minItems": 1,
+          "maxItems": 16
+        },
+        "return_steps": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          },
+          "minItems": 1,
+          "uniqueItems": true,
+          "maxItems": 16
+        }
+      },
+      "required": [
+        "steps"
+      ],
+      "additionalProperties": false
+    },
+    "RunData": {
+      "type": "object",
+      "properties": {
+        "completed_steps": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          },
+          "minItems": 0,
+          "uniqueItems": true,
+          "maxItems": 16
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+              },
+              "result": {
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/InspectSuccess"
+                  },
+                  {
+                    "$ref": "#/$defs/FilterSuccess"
+                  },
+                  {
+                    "$ref": "#/$defs/DeriveSuccess"
+                  },
+                  {
+                    "$ref": "#/$defs/AggregateSuccess"
+                  },
+                  {
+                    "$ref": "#/$defs/DetectSuccess"
+                  },
+                  {
+                    "$ref": "#/$defs/RenderSuccess"
+                  },
+                  {
+                    "$ref": "#/$defs/ExportSuccess"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "result"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 0,
+          "maxItems": 16
+        }
+      },
+      "required": [
+        "completed_steps",
+        "results"
+      ],
+      "additionalProperties": false
+    },
+    "RunRequest": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": "2.0"
+        },
+        "command": {
+          "const": "run"
+        },
+        "context": {
+          "$ref": "#/$defs/Context"
+        },
+        "params": {
+          "$ref": "#/$defs/RunParams"
+        },
+        "workspace": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "schema_version",
+        "command",
+        "context",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "RunSuccess": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "schema_version": {
+          "const": "2.0"
+        },
+        "command": {
+          "const": "run"
+        },
+        "origin": {
+          "$ref": "#/$defs/TimeOrigin"
+        },
+        "data": {
+          "$ref": "#/$defs/RunData"
+        },
+        "total_matched": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "returned": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "warnings": {
+          "$ref": "#/$defs/Warnings"
+        }
+      },
+      "required": [
+        "ok",
+        "schema_version",
+        "command",
+        "origin",
+        "data",
+        "total_matched",
+        "returned",
+        "truncated",
+        "warnings"
+      ],
+      "additionalProperties": false
+    },
+    "RunResponse": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/RunSuccess"
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/ErrorResponse"
+            },
+            {
+              "properties": {
+                "command": {
+                  "const": "run"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "Request": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/InspectRequest"
+        },
+        {
+          "$ref": "#/$defs/FilterRequest"
+        },
+        {
+          "$ref": "#/$defs/DeriveRequest"
+        },
+        {
+          "$ref": "#/$defs/AggregateRequest"
+        },
+        {
+          "$ref": "#/$defs/DetectRequest"
+        },
+        {
+          "$ref": "#/$defs/RenderRequest"
+        },
+        {
+          "$ref": "#/$defs/ExportRequest"
+        },
+        {
+          "$ref": "#/$defs/RunRequest"
+        }
+      ]
+    },
+    "Response": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/InspectSuccess"
+        },
+        {
+          "$ref": "#/$defs/FilterSuccess"
+        },
+        {
+          "$ref": "#/$defs/DeriveSuccess"
+        },
+        {
+          "$ref": "#/$defs/AggregateSuccess"
+        },
+        {
+          "$ref": "#/$defs/DetectSuccess"
+        },
+        {
+          "$ref": "#/$defs/RenderSuccess"
+        },
+        {
+          "$ref": "#/$defs/ExportSuccess"
+        },
+        {
+          "$ref": "#/$defs/RunSuccess"
+        },
+        {
+          "$ref": "#/$defs/ErrorResponse"
+        }
+      ]
+    },
+    "ContextManifest": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "source": {
+          "$ref": "#/$defs/Source"
+        },
+        "source_identity": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "origin": {
+          "$ref": "#/$defs/TimeOrigin"
+        },
+        "window": {
+          "$ref": "#/$defs/Window"
+        },
+        "segments": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Artifact"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "derived": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "definition": {
+                "$ref": "#/$defs/Definition"
+              }
+            },
+            "required": [
+              "key",
+              "definition"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "schema_version",
+        "id",
+        "source",
+        "source_identity",
+        "origin",
+        "segments",
+        "derived"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

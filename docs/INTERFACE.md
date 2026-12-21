@@ -5,6 +5,15 @@
 
 项目根：`/Users/wuzeqin/Projects/fast_blf_converter`
 
+## 对外接口与二次开发索引（下一版本）
+
+- [AI / CLI / MCP 对外接口规范 v2.0](AI_INTERFACE_SPEC.md) · 七个正交原语、组合管线、统一错误与限额、公式 AST、兼容性与安全基线。配套 [AI JSON Schema](schemas/ai_interface_v2.schema.json)。
+- [Toolbox 二次开发规范 v1.0](TOOLBOX_DEV.md) · 标准信号角色、DBC 身份与 mapping.json、纯计算算子及结果/波形导航协议。配套 [Toolbox JSON Schema](schemas/toolbox_v1.schema.json)。
+- [计算信号公式编辑器改版与计算变量](tasks/formula_editor_redesign.md) · GUI 交互及变量、模板管理需求，[带图 PDF 阅读版](tasks/formula_editor_redesign.pdf)。
+- [下一版本 Roadmap](ROADMAP.md#下一版本规划) · 依赖、实施顺序与验收门槛。
+
+本文后续各节的 PyO3/Rust 内核签名、现有错误码及数据口径继续适用于已有调用者。新增对外 v2 服务使用独立版本的 Schema 及错误适配层，涉及现有内核签名或语义的变动先更新相应契约并增加兼容测试。外部 v2 错误码的完整映射见 AI 规范 §2.4。
+
 ---
 
 ## 0. 环境事实（已实测，不要猜）
