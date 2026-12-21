@@ -63,6 +63,7 @@ try:
     import plot_render_buffer  # type: ignore
     import plot_clipboard  # type: ignore
     import plot_color_actions  # type: ignore
+    import plot_lane_heights  # type: ignore
     import plot_resolution  # type: ignore
     import plot_transport  # type: ignore
     import plot_viewport  # type: ignore
@@ -82,6 +83,7 @@ except ImportError:
     from gui import plot_render_buffer  # type: ignore
     from gui import plot_clipboard  # type: ignore
     from gui import plot_color_actions  # type: ignore
+    from gui import plot_lane_heights  # type: ignore
     from gui import plot_resolution  # type: ignore
     from gui import plot_transport  # type: ignore
     from gui import plot_viewport  # type: ignore
@@ -380,6 +382,7 @@ class PlotCanvas(QWidget):
     lane_hide_requested = Signal(str)
     lane_style_requested = Signal(str, QPoint)
     lane_color_requested = Signal(str)
+    lane_heights_changed = Signal()
 
     def __init__(self, parent: QWidget | None = None, *,
                  time_format: str = "relative_s") -> None:
@@ -454,6 +457,9 @@ class PlotCanvas(QWidget):
         self._last_context_pos: QPointF | None = None
         self._lane_group_rects_cache: tuple[int, list[tuple[str, list[str], QRectF, bool]]] | None = None
         self._lane_action_rects: list[tuple[str, str, QRectF]] = []
+        self._lane_heights = plot_lane_heights.LaneHeightState()
+        self._unit_lane_heights = plot_lane_heights.LaneHeightState()
+        self._dragging_lane_sep: tuple[str, int, float, list[str], list[float]] | None = None
         # E：读数条最后一次光标时间（鼠标离开后保留）。
         self._readout_t: float | None = None
         self._readout_extras: tuple[str, ...] = ()
@@ -605,6 +611,9 @@ class PlotCanvas(QWidget):
         self._ab_next_is_a = True
         self._dragging_cursor = None
         self._hovered_cursor = None
+        self._dragging_lane_sep = None
+        self._lane_heights.reset_equal()
+        self._unit_lane_heights.reset_equal()
         self._streaming_active = False
         self._hover_t = None
         self._hover_pos = None
@@ -952,6 +961,9 @@ class PlotCanvas(QWidget):
         self._cursor_b = None
         self._dragging_cursor = None
         self._hovered_cursor = None
+        self._dragging_lane_sep = None
+        self._lane_heights.reset_equal()
+        self._unit_lane_heights.reset_equal()
         self._set_initial_window()
 
     def _set_initial_window(self) -> None:
@@ -2563,14 +2575,16 @@ class PlotCanvas(QWidget):
             self._lane_group_rects_cache = (self._layout_version, [])
             return []
         top, bottom = PLOT_TOP, max(PLOT_TOP + 10.0, self.height() - PLOT_BOTTOM)
-        height = (bottom - top) / len(groups)
-        gap = min(3.0, max(1.0, height * 0.08))
+        lane_ids = [label for label, _keys, _is_grp in groups]
+        heights = self._lane_heights.heights_for(lane_ids, bottom - top)
         left = LANE_LEFT
         width = max(10.0, self.width() - left - 16.0)
-        rects = [
-            (label, keys, QRectF(left, top + index * height, width, max(8.0, height - gap)), is_grp)
-            for index, (label, keys, is_grp) in enumerate(groups)
-        ]
+        rects: list[tuple[str, list[str], QRectF, bool]] = []
+        cur_y = float(top)
+        for (label, keys, is_grp), h in zip(groups, heights):
+            gap = min(3.0, max(1.0, h * 0.08))
+            rects.append((label, keys, QRectF(left, cur_y, width, max(8.0, h - gap)), is_grp))
+            cur_y += h
         self._lane_group_rects_cache = (self._layout_version, rects)
         return rects
 
@@ -2583,16 +2597,59 @@ class PlotCanvas(QWidget):
             self._unit_lane_rects_cache = (self._layout_version, [])
             return []
         top, bottom = PLOT_TOP, max(PLOT_TOP + 10.0, self.height() - PLOT_BOTTOM)
-        height = (bottom - top) / len(groups)
-        gap = min(4.0, max(1.0, height * 0.06))
+        lane_ids = [unit for unit, _keys in groups]
+        heights = self._unit_lane_heights.heights_for(lane_ids, bottom - top)
         left = LANE_LEFT
         width = max(10.0, self.width() - left - 16.0)
-        rects = [
-            (unit, keys, QRectF(left, top + index * height, width, max(10.0, height - gap)))
-            for index, (unit, keys) in enumerate(groups)
-        ]
+        rects: list[tuple[str, list[str], QRectF]] = []
+        cur_y = float(top)
+        for (unit, keys), h in zip(groups, heights):
+            gap = min(4.0, max(1.0, h * 0.06))
+            rects.append((unit, keys, QRectF(left, cur_y, width, max(10.0, h - gap))))
+            cur_y += h
         self._unit_lane_rects_cache = (self._layout_version, rects)
         return rects
+
+    def has_custom_lane_heights(self) -> bool:
+        if self._mode == "lanes":
+            lane_ids = [lbl for lbl, _ks, _g in self._lane_groups()]
+            return self._lane_heights.has_custom(lane_ids)
+        if self._mode == "unit_lanes":
+            lane_ids = [u for u, _ks in self._unit_groups()]
+            return self._unit_lane_heights.has_custom(lane_ids)
+        return False
+
+    def reset_lane_heights(self) -> None:
+        c1 = self._lane_heights.reset_equal()
+        c2 = self._unit_lane_heights.reset_equal()
+        if c1 or c2:
+            self._invalidate_layout()
+            self.lane_heights_changed.emit()
+
+    def _hit_lane_separator(self, position: QPointF) -> tuple[str, int, list[str], list[float]] | None:
+        if self._mode == "lanes":
+            entries = self._lane_group_rects()
+            if len(entries) < 2:
+                return None
+            rects = [r for _l, _ks, r, _g in entries]
+            idx = plot_lane_heights.hit_separator(rects, position.y())
+            if idx is None:
+                return None
+            lane_ids = [l for l, _ks, _r, _g in entries]
+            top, bottom = PLOT_TOP, max(PLOT_TOP + 10.0, self.height() - PLOT_BOTTOM)
+            return "lanes", idx, lane_ids, self._lane_heights.heights_for(lane_ids, bottom - top)
+        if self._mode == "unit_lanes":
+            entries = self._unit_lane_rects()
+            if len(entries) < 2:
+                return None
+            rects = [r for _u, _ks, r in entries]
+            idx = plot_lane_heights.hit_separator(rects, position.y())
+            if idx is None:
+                return None
+            lane_ids = [u for u, _ks, _r in entries]
+            top, bottom = PLOT_TOP, max(PLOT_TOP + 10.0, self.height() - PLOT_BOTTOM)
+            return "unit_lanes", idx, lane_ids, self._unit_lane_heights.heights_for(lane_ids, bottom - top)
+        return None
 
     def _time_rect(self) -> QRectF:
         if self._is_stacked_mode():
@@ -4630,6 +4687,13 @@ class PlotCanvas(QWidget):
                 self.update()
                 event.accept()
                 return
+            hit_sep = self._hit_lane_separator(position)
+            if hit_sep is not None:
+                mode_tag, sep_idx, lane_ids, orig_heights = hit_sep
+                self._dragging_lane_sep = (mode_tag, sep_idx, float(position.y()), lane_ids, orig_heights)
+                self.setCursor(Qt.CursorShape.SplitVCursor)
+                event.accept()
+                return
         shift_left = (event.button() == Qt.MouseButton.LeftButton
                       and bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
         if shift_left or event.button() == Qt.MouseButton.RightButton:
@@ -4653,6 +4717,14 @@ class PlotCanvas(QWidget):
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         position = event.position()
+        if self._dragging_lane_sep is not None:
+            mode_tag, sep_idx, start_y, lane_ids, orig_heights = self._dragging_lane_sep
+            state = self._lane_heights if mode_tag == "lanes" else self._unit_lane_heights
+            state.apply_drag(lane_ids, orig_heights, sep_idx, float(position.y()) - start_y)
+            self._invalidate_layout()
+            self.update()
+            event.accept()
+            return
         if self._dragging_cursor is not None:
             rect = self._time_rect()
             if rect.width() > 1:
@@ -4696,11 +4768,14 @@ class PlotCanvas(QWidget):
             return
         hit_cursor = self._hit_test_cursor(position)
         hit_act = self._hit_lane_action(position) if hit_cursor is None else None
-        hit_pill = self._hit_unit_pill_key(position) if (hit_cursor is None and hit_act is None) else None
+        hit_sep = self._hit_lane_separator(position) if (hit_cursor is None and hit_act is None) else None
+        hit_pill = self._hit_unit_pill_key(position) if (hit_cursor is None and hit_act is None and hit_sep is None) else None
         if hit_cursor != self._hovered_cursor:
             self._hovered_cursor = hit_cursor
         if hit_cursor is not None:
             self.setCursor(Qt.CursorShape.SplitHCursor)
+        elif hit_sep is not None:
+            self.setCursor(Qt.CursorShape.SplitVCursor)
         elif hit_act is not None or hit_pill is not None:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
         else:
@@ -4723,6 +4798,16 @@ class PlotCanvas(QWidget):
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         release = event.button()
+        if self._dragging_lane_sep is not None and release == Qt.MouseButton.LeftButton:
+            self._dragging_lane_sep = None
+            hit_sep = self._hit_lane_separator(event.position())
+            self.setCursor(
+                Qt.CursorShape.SplitVCursor if hit_sep is not None
+                else Qt.CursorShape.ArrowCursor
+            )
+            self.lane_heights_changed.emit()
+            event.accept()
+            return
         if self._dragging_cursor is not None and release == Qt.MouseButton.LeftButton:
             self._dragging_cursor = None
             hit = self._hit_test_cursor(event.position())
@@ -6334,6 +6419,16 @@ class PreviewWorkspace(QWidget):
         self.btn_ref_lines.clicked.connect(self._on_ref_lines_btn_clicked)
         bar.addWidget(self.btn_ref_lines)
 
+        self.btn_equal_lanes = QToolButton(self.local_bar)
+        self.btn_equal_lanes.setObjectName("plotToolBtn")
+        self.btn_equal_lanes.setText(i18n.tr("恢复等高"))
+        self.btn_equal_lanes.setFixedHeight(26)
+        self.btn_equal_lanes.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_equal_lanes.setToolTip(i18n.tr("将所有泳道一键恢复为等高排布"))
+        self.btn_equal_lanes.clicked.connect(self._on_reset_lane_heights)
+        self.btn_equal_lanes.setVisible(False)
+        bar.addWidget(self.btn_equal_lanes)
+
         self.btn_style = QToolButton(self.local_bar)
         self.btn_style.setObjectName("hudViewBtn")
         self.btn_style.setText("视图")
@@ -6699,8 +6794,8 @@ class PreviewWorkspace(QWidget):
             hud_row.addWidget(w, 0)
         hud_row.addWidget(self._make_vsep(self.floating_hud))
 
-        # 组 3：测量（游尺 | 双游标 | 参考线）
-        for w in (self.btn_single_cursor, self.btn_ab, self.btn_ref_lines):
+        # 组 3：测量（游尺 | 双游标 | 参考线 | 恢复等高）
+        for w in (self.btn_single_cursor, self.btn_ab, self.btn_ref_lines, self.btn_equal_lanes):
             w.setParent(self.floating_hud)
             hud_row.addWidget(w, 0)
         hud_row.addWidget(self._make_vsep(self.floating_hud))
@@ -6804,6 +6899,7 @@ class PreviewWorkspace(QWidget):
         self.canvas.lane_hide_requested.connect(self._on_lane_hide_requested)
         self.canvas.lane_style_requested.connect(self._on_lane_style_requested)
         self.canvas.lane_color_requested.connect(self._on_lane_color_requested)
+        self.canvas.lane_heights_changed.connect(self._sync_equal_lanes_button)
 
         self.selected_panel.style_requested_at.connect(self._on_legend_style_requested_at)
         self.selected_panel.style_requested.connect(self._on_legend_style_requested)
@@ -7054,6 +7150,18 @@ class PreviewWorkspace(QWidget):
         self.canvas.set_key_visible(key, bool(visible))
         self._sync_signal_chips()
         self._emit_plot_state()
+
+    def _on_reset_lane_heights(self) -> None:
+        self.canvas.reset_lane_heights()
+        self._sync_equal_lanes_button()
+        self._emit_settings()
+
+    def _sync_equal_lanes_button(self) -> None:
+        if hasattr(self, "btn_equal_lanes"):
+            show = bool(self.has_data() and self._x_mode == "time" and self.canvas.has_custom_lane_heights())
+            if self.btn_equal_lanes.isVisible() != show:
+                self.btn_equal_lanes.setVisible(show)
+                self._position_floating_overlays()
 
     def _on_lane_color_requested(self, key: str) -> None:
         if not key:
@@ -7739,6 +7847,10 @@ class PreviewWorkspace(QWidget):
         act_fit_all = menu.addAction(ui_icons.icon("fit-all", size=13), "全量复位 (R)")
         act_fit_x = menu.addAction(ui_icons.icon("fit-x", size=13), "适配时间轴 (X)")
         act_fit_y = menu.addAction(ui_icons.icon("fit-y", size=13), "适配当前窗口 Y 轴")
+        act_equal_lanes = None
+        if self._x_mode == "time" and self.canvas.mode in ("lanes", "unit_lanes"):
+            act_equal_lanes = menu.addAction(ui_icons.icon("sliders-h", size=13), i18n.tr("恢复等高"))
+            act_equal_lanes.setEnabled(self.canvas.has_custom_lane_heights())
         menu.addSeparator()
         act_undo = menu.addAction(ui_icons.icon("undo", size=13), "撤销缩放 (Ctrl+Z)")
         act_redo = menu.addAction(ui_icons.icon("redo", size=13), "重做缩放 (Ctrl+Y)")
@@ -7823,6 +7935,8 @@ class PreviewWorkspace(QWidget):
             self.canvas.fit_x()
         elif chosen is act_fit_y:
             self.canvas.fit_y()
+        elif chosen is not None and chosen is act_equal_lanes:
+            self._on_reset_lane_heights()
         elif chosen is act_undo:
             self.canvas.undo_view()
         elif chosen is act_redo:
@@ -8989,6 +9103,7 @@ class PreviewWorkspace(QWidget):
                 self._btn_xy_mode.setChecked(is_xy)
             finally:
                 self._btn_xy_mode.blockSignals(False)
+        self._sync_equal_lanes_button()
 
     def apply_mode(self, mode: str) -> None:
         """纯布局切换模式（0 次 view() 取数）；若当前在 X-Y 模式则同步切回时间轴模式。"""

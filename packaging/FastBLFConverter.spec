@@ -85,6 +85,7 @@ a = Analysis(
         "plot_view_panel_window",
         "plot_y_range",
         "plot_clipboard",
+        "plot_lane_heights",
         "plot_readout_panels",
         "plot_signal_panel",
         "plot_axis_panel",

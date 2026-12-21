@@ -252,6 +252,8 @@ ZH_TO_EN: dict[str, str] = {
     "已保存为默认导出配置": "Saved as default export configuration",
     "复制截图": "Copy Screenshot",
     "已复制到剪贴板": "Copied to clipboard",
+    "恢复等高": "Reset Equal Heights",
+    "将所有泳道一键恢复为等高排布": "Reset all lanes to equal height",
     "参考线": "Ref Lines",
     "视图": "View",
     "+ 信号": "+ Signals",
