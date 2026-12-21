@@ -16,7 +16,7 @@
 | 第 0 阶段（追加） | 进度回调里程碑、转换独立取消 | [x] 已完成并提交 |
 | 第一阶段 | 4 个 Bug 修复 | [x] 已完成并提交（main `533202f`，未 push） |
 | 第二阶段 | 性能基线 + 4 项优化 + 复测 | [x] 2.0–2.5 全部验收并提交 |
-| 第三阶段 | 9 项 UI 交互升级/新功能 | [ ] 进行中（3.1–3.2 已完成，下一项 3.3） |
+| 第三阶段 | 9 项 UI 交互升级/新功能 | [ ] 进行中（3.1–3.3 已完成，下一项 3.4） |
 | 第四阶段 | AI CLI / SKILL / MCP / 测试 | [ ] 未开始 |
 
 阶段总览：原需求共 **4 个阶段**；另加第 0 阶段临时修复（会话中 Neil 确认先修基线失败）。
@@ -116,9 +116,11 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
   - 任意视图（车道、同单位、叠加、单轴、X-Y）下支持点击图例/胶囊/同单位胶囊/实时读数色块，以及已选信号列表/顶部胶囊/读数表/画布右键菜单打开统一取色器，所有视图与 X-Y 零重解码实时同步。
   - 实现：`gui/plot_color_actions.py`、`gui/plot_view.py`、`gui/plot_selected_panel.py`、`gui/plot_minimap.py`、`gui/plot_live_readouts.py`、`gui/plot_xy.py`、`gui/i18n.py`、`packaging/FastBLFConverter.spec`；commit `2f1250d`；
   - 测试：`tests/test_plot_color_sync.py`（2/2）；全量门禁 `sol-32-color-sync/run-0p_x63eu`：Rust 198+4、Pytest 117/117、Acceptance 56/56、9 项离屏自检、Git guard 全通过。
-- [ ] 3.3 合并“视图”和“参考线”窗口并支持拖动与置顶
-  - 修复折叠坐标轴和视图时缩到中间、上下大片空白的排版问题；
-  - 融合为紧凑面板（分 Tab 或分区），支持自由拖动和“置顶显示（WindowStaysOnTopHint）”开关。
+- [x] 3.3 合并“视图”和“参考线”窗口并支持拖动与置顶
+  - 修复折叠坐标轴和视图时缩到中间、上下大片空白的排版问题（浮窗与右侧停靠栏均紧贴高度且置顶对齐）；
+  - 融合为紧凑双 Tab 面板（“视图与坐标轴” / “参考线”），独立工具窗支持标题栏自由拖动与“置顶（WindowStaysOnTopHint）”开关。
+  - 实现：`gui/plot_view_panel_window.py`、`gui/plot_axis_panel.py`、`gui/plot_view.py`、`gui/i18n.py`、`packaging/FastBLFConverter.spec`；commit `9b21443`；
+  - 测试：`tests/test_plot_view_ref_window.py`（1/1）；全量门禁 `sol-33-view-ref-window/run-tyqmm_jv`：Rust 198+4、Pytest 118/118、Acceptance 56/56、9 项离屏自检、Git guard 全通过。
 - [ ] 3.4 自定义 Y 轴范围
   - 任意 Y 轴坐标轴区域右键“设置 Y 轴范围…”与“恢复自动范围”；
   - 手动输入 min/max（校验 min < max），锁定该轴直到手动重置或双击复位。
@@ -181,4 +183,4 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
 
 ## 当前执行入口（给接手的 Agent）
 
-第三阶段 3.1–3.2 已完成并提交（最新 `2f1250d`）。下一项 3.3 合并“视图”和“参考线”窗口并支持拖动与置顶，按执行协议持续推进。每项通过完整门禁后按用户授权同步 GitHub。
+第三阶段 3.1–3.3 已完成并提交（最新 `9b21443`）。下一项 3.4 自定义 Y 轴范围，按执行协议持续推进。每项通过完整门禁后按用户授权同步 GitHub。
