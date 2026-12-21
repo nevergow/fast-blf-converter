@@ -64,6 +64,7 @@ class XyPlotCanvas(QWidget):
         self._full_y: list[float] = [0.0, 1.0]
         self._view_x: list[float] = [0.0, 1.0]
         self._view_y: list[float] = [0.0, 1.0]
+        self._y_locked: tuple[float, float] | None = None
         self._empty_msg: str = "请在右侧「坐标轴与视图 → X 轴」选择 X 轴信号，并确保至少还有 1 条可见 Y 信号"
         self._hover_pos: QPointF | None = None
         self._drag_anchor: QPointF | None = None
@@ -111,7 +112,7 @@ class XyPlotCanvas(QWidget):
             self._full_y = [0.0, 1.0]
         if reset_view:
             self._view_x = list(self._full_x)
-            self._view_y = list(self._full_y)
+            self._view_y = list(self._y_locked) if self._y_locked is not None else list(self._full_y)
         self.update()
 
     def set_draw_style(self, style: str) -> None:
@@ -140,7 +141,24 @@ class XyPlotCanvas(QWidget):
         self._last_sample_time = None
         self._hover_pos = None
 
+    def set_y_override(self, lo: float | None, hi: float | None) -> None:
+        if lo is None or hi is None:
+            self._y_locked = None
+            self._view_y = list(self._full_y)
+            self.update()
+            return
+        lo_f, hi_f = float(lo), float(hi)
+        if not (_finite(lo_f) and _finite(hi_f)) or hi_f <= lo_f:
+            return
+        self._y_locked = (lo_f, hi_f)
+        self._view_y = [lo_f, hi_f]
+        self.update()
+
+    def y_override(self) -> tuple[float, float] | None:
+        return self._y_locked
+
     def fit_all(self) -> None:
+        self._y_locked = None
         self._view_x = list(self._full_x)
         self._view_y = list(self._full_y)
         self.update()
@@ -150,6 +168,7 @@ class XyPlotCanvas(QWidget):
         self.update()
 
     def fit_y(self) -> None:
+        self._y_locked = None
         self._view_y = list(self._full_y)
         self.update()
 
@@ -468,7 +487,12 @@ class XyPlotCanvas(QWidget):
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
-            self.fit_all()
+            pos = event.position()
+            rect = self._plot_area()
+            if QRectF(0.0, rect.top(), rect.left(), rect.height()).contains(pos):
+                self.fit_y()
+            else:
+                self.fit_all()
             event.accept()
             return
         super().mouseDoubleClickEvent(event)

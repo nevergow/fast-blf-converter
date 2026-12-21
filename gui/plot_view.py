@@ -65,6 +65,7 @@ try:
     import plot_resolution  # type: ignore
     import plot_transport  # type: ignore
     import plot_viewport  # type: ignore
+    import plot_y_range  # type: ignore
     from plot_live_readouts import LiveReadoutPanel  # type: ignore
     from plot_enum_query import EnumSampleQuery  # type: ignore
     import theme_tokens  # type: ignore
@@ -82,6 +83,7 @@ except ImportError:
     from gui import plot_resolution  # type: ignore
     from gui import plot_transport  # type: ignore
     from gui import plot_viewport  # type: ignore
+    from gui import plot_y_range  # type: ignore
     from gui.plot_live_readouts import LiveReadoutPanel  # type: ignore
     from gui.plot_enum_query import EnumSampleQuery  # type: ignore
     from gui import theme_tokens  # type: ignore
@@ -1624,6 +1626,33 @@ class PlotCanvas(QWidget):
         if not (math.isfinite(lo_f) and math.isfinite(hi_f)) or hi_f <= lo_f:
             return
         self._y_override[key] = (lo_f, hi_f)
+        self._invalidate_layout()
+        self._publish_readout()
+
+    def set_y_override_keys(self, keys: list[str], lo: float | None, hi: float | None) -> None:
+        """批量设置或恢复同一坐标轴组下全部信号的 Y 轴范围（支持撤销）。"""
+        valid = [k for k in keys if k]
+        if not valid:
+            return
+        if lo is None or hi is None:
+            changed = any(k in self._y_override for k in valid)
+            if not changed:
+                return
+            self._push_undo()
+            for k in valid:
+                self._y_override.pop(k, None)
+            self._invalidate_layout()
+            self._publish_readout()
+            return
+        try:
+            lo_f, hi_f = float(lo), float(hi)
+        except (TypeError, ValueError):
+            return
+        if not (math.isfinite(lo_f) and math.isfinite(hi_f)) or hi_f <= lo_f:
+            return
+        self._push_undo()
+        for k in valid:
+            self._y_override[k] = (lo_f, hi_f)
         self._invalidate_layout()
         self._publish_readout()
 
@@ -4804,6 +4833,13 @@ class PlotCanvas(QWidget):
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         if event.button() == Qt.MouseButton.LeftButton:
             pos = event.position()
+            y_hit = plot_y_range.hit_y_axis(self, pos)
+            if y_hit is not None:
+                _label, hit_keys, _bounds, is_locked = y_hit
+                if is_locked:
+                    self.set_y_override_keys(hit_keys, None, None)
+                    event.accept()
+                    return
             if self._single_cursor_enabled:
                 rect = self._time_rect()
                 if rect.width() > 1 and rect.left() <= pos.x() <= rect.right():
@@ -7671,6 +7707,24 @@ class PreviewWorkspace(QWidget):
         if not self.has_data():
             return
         menu = QMenu(self)
+        y_axis_hit = (
+            None
+            if self._x_mode == "xy"
+            else plot_y_range.hit_y_axis(self.canvas, self.canvas._last_context_pos)  # noqa: SLF001
+        )
+        xy_y_hit = (
+            plot_y_range.hit_xy_y_axis(self.xy_canvas, self.xy_canvas._last_context_pos)  # noqa: SLF001
+            if self._x_mode == "xy"
+            else None
+        )
+        act_set_yrange = None
+        act_auto_yrange = None
+        if y_axis_hit is not None or xy_y_hit is not None:
+            is_locked = y_axis_hit[3] if y_axis_hit is not None else xy_y_hit[2]
+            act_set_yrange = menu.addAction(ui_icons.icon("fit-y", size=13), i18n.tr("设置 Y 轴范围…"))
+            act_auto_yrange = menu.addAction(ui_icons.icon("undo", size=13), i18n.tr("恢复自动范围"))
+            act_auto_yrange.setEnabled(bool(is_locked))
+            menu.addSeparator()
         act_fit_all = menu.addAction(ui_icons.icon("fit-all", size=13), "全量复位 (R)")
         act_fit_x = menu.addAction(ui_icons.icon("fit-x", size=13), "适配时间轴 (X)")
         act_fit_y = menu.addAction(ui_icons.icon("fit-y", size=13), "适配当前窗口 Y 轴")
@@ -7719,7 +7773,37 @@ class PreviewWorkspace(QWidget):
         act_png = menu.addAction(ui_icons.icon("image", size=14), "保存波形截图 (PNG)…")
         act_csv = menu.addAction(ui_icons.icon("table", size=14), "导出当前时间窗口 (CSV)…")
         chosen = menu.exec(global_pos)
-        if chosen in color_actions:
+        if chosen is not None and chosen is act_set_yrange:
+            if y_axis_hit is not None:
+                axis_label, y_keys, (cur_lo, cur_hi), is_locked = y_axis_hit
+                action, rng = plot_y_range.YAxisRangeDialog.prompt(
+                    self, axis_label=axis_label, current_lo=cur_lo, current_hi=cur_hi, is_locked=is_locked
+                )
+                if action == "set" and rng is not None:
+                    self.canvas.set_y_override_keys(y_keys, rng[0], rng[1])
+                    self._sync_style_drawer()
+                    self._emit_settings()
+                elif action == "auto":
+                    self.canvas.set_y_override_keys(y_keys, None, None)
+                    self._sync_style_drawer()
+                    self._emit_settings()
+            elif xy_y_hit is not None:
+                axis_label, (cur_lo, cur_hi), is_locked = xy_y_hit
+                action, rng = plot_y_range.YAxisRangeDialog.prompt(
+                    self, axis_label=axis_label, current_lo=cur_lo, current_hi=cur_hi, is_locked=is_locked
+                )
+                if action == "set" and rng is not None:
+                    self.xy_canvas.set_y_override(rng[0], rng[1])
+                elif action == "auto":
+                    self.xy_canvas.set_y_override(None, None)
+        elif chosen is not None and chosen is act_auto_yrange:
+            if y_axis_hit is not None:
+                self.canvas.set_y_override_keys(y_axis_hit[1], None, None)
+                self._sync_style_drawer()
+                self._emit_settings()
+            elif xy_y_hit is not None:
+                self.xy_canvas.set_y_override(None, None)
+        elif chosen in color_actions:
             self._on_lane_color_requested(color_actions[chosen])
         elif chosen is act_fit_all:
             self.canvas.fit_all()
