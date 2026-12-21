@@ -16,7 +16,7 @@
 | 第 0 阶段（追加） | 进度回调里程碑、转换独立取消 | [x] 已完成并提交 |
 | 第一阶段 | 4 个 Bug 修复 | [x] 已完成并提交（main `533202f`，未 push） |
 | 第二阶段 | 性能基线 + 4 项优化 + 复测 | [x] 2.0–2.5 全部验收并提交 |
-| 第三阶段 | 9 项 UI 交互升级/新功能 | [ ] 进行中（3.1–3.5 已完成，下一项 3.6） |
+| 第三阶段 | 9 项 UI 交互升级/新功能 | [ ] 进行中（3.1–3.6 已完成，下一项 3.7） |
 | 第四阶段 | AI CLI / SKILL / MCP / 测试 | [ ] 未开始 |
 
 阶段总览：原需求共 **4 个阶段**；另加第 0 阶段临时修复（会话中 Neil 确认先修基线失败）。
@@ -130,8 +130,10 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
   - 模糊匹配：忽略大小写、多词乱序 AND（支持跨报文/CAN ID 与信号名组合）、单字段子序列匹配；通配符 `*` 与 `?`（如 `Cell_*_V`、`Cell_?_V`、`*Temp*`）；统一应用于主信号树、侧边信号面板与已加载快速选择器。
   - 实现：`gui/signal_search.py`、`gui/signal_tree.py`、`gui/plot_signal_panel.py`、`gui/plot_pickers.py`、`packaging/FastBLFConverter.spec`；commit `2d34d2d`；
   - 测试：`tests/test_signal_search.py`（3/3）；全量门禁 `sol-35-signal-search/run-5przkr29`：Rust 198+4、Pytest 124/124、Acceptance 56/56、9 项离屏自检、Git guard 全通过。
-- [ ] 3.6 导出配置保存为默认
-  - 导出界面增加“保存为默认配置”按钮；持久化导出格式、时间口径、重采样模式、输出目录规则等；下次打开自动恢复。
+- [x] 3.6 导出配置保存为默认
+  - 导出配置面板增加“保存为默认配置”按钮及“输出目录规则”设置（每次询问 / 与源文件同目录 / 固定目录），原子持久化至 `<config_dir>/export_defaults.v1`（不污染 `*.json` 预设与原预设 schema），下次启动自动恢复并在导出时按规则解析输出目录。
+  - 实现：`gui/export_defaults.py`、`gui/main.py`、`gui/i18n.py`、`packaging/FastBLFConverter.spec`；commit `96a0348`；
+  - 测试：`tests/test_export_defaults.py`（2/2）；全量门禁 `sol-36-export-defaults-retry/run-dfdftjmx`：Rust 198+4、Pytest 126/126、Acceptance 56/56、9 项离屏自检、Git guard 全通过。
 - [ ] 3.7 一键复制波形高清图到剪贴板
   - 工具栏或右键菜单增加“复制截图”，快捷键如 `Ctrl+Shift+C`；
   - 主波形区（坐标轴、图例/信号名、单位、参考线、游标及读数；剔除按钮与留白）按高 DPI（2x 或当前设备像素比）渲染写入剪贴板；
@@ -187,4 +189,4 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
 
 ## 当前执行入口（给接手的 Agent）
 
-第三阶段 3.1–3.5 已完成并提交（最新 `2d34d2d`）。下一项 3.6 导出配置保存为默认，按执行协议持续推进。每项通过完整门禁后按用户授权同步 GitHub。
+第三阶段 3.1–3.6 已完成并提交（最新 `96a0348`）。下一项 3.7 一键复制波形高清图到剪贴板，按执行协议持续推进。每项通过完整门禁后按用户授权同步 GitHub。

@@ -4,7 +4,7 @@
 
 ## 1. 当前工作状态
 
-- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。已完成 0、1、2 阶段及 3.1–3.5；下一任务 3.6。最近功能提交 `2d34d2d`，HEAD / ahead 数以 `git status` 和 `git log` 为准。
+- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。已完成 0、1、2 阶段及 3.1–3.6；下一任务 3.7。最近功能提交 `96a0348`，HEAD / ahead 数以 `git status` 和 `git log` 为准。
 - 2026-12-21 用户明确授权每项验收通过后本地提交并推送到 GitHub。同步更新本地 `docs/EXECUTION_PROTOCOL.md` 第 11 节旧 push 规则，保留其余原始内容及未跟踪状态；Roadmap 持久化新授权。
 - 旧 scratch worktree `/Users/wuzeqin/.hermes/cache/scratch/blf-review.ytQB08/tree`（detached `636d02e`）仍保留 5 个原始未提交文件。其备份 `.git/blf-perf-work-checkpoint.fAV8ob/` 已逐文件比较一致，2.0a/b 已从备份移至主仓继续开发。旧 worktree 未修改。
 - 完整 2.4M CAN 帧数据备份 `.git/blf-perf-fixture.rN4xmL/`，包括 BLF、DBC 和带 SHA256 的 manifest。可用 `tests/make_plot_perf_fixture.py --out-dir <dir>` 重建。压测数据不入 Git。
@@ -134,4 +134,5 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 - **3.2 全视图通用曲线颜色修改入口**（commit `2f1250d`）：新增 `gui/plot_color_actions.py`，全视图改色与实时同步；`sol-32-color-sync/run-0p_x63eu` 通过。
 - **3.3 合并“视图”和“参考线”窗口并支持拖动与置顶**（commit `9b21443`）：新增 `gui/plot_view_panel_window.py`，双 Tab 合并、自由拖动、置顶开关与折叠排版修复；`sol-33-view-ref-window/run-tyqmm_jv` 通过。
 - **3.4 自定义 Y 轴范围**（commit `b9ee9e4`）：新增 `gui/plot_y_range.py`，全视图 Y 轴右键设范围/自动恢复、锁定与双击复位；`sol-34-y-range/run-m98knv6u` 通过。
-- **3.5 信号列表搜索增强**（commit `2d34d2d`）：新增 `gui/signal_search.py`，支持忽略大小写、多词乱序（含跨报文/ID）、单段子序列模糊匹配及 `*`/`?` 通配符，统一接入信号树、信号面板与快速选择器。`tests/test_signal_search.py` 3/3；全量门禁 `sol-35-signal-search/run-5przkr29` Rust 198+4、Pytest 124/124、Acceptance 56/56、9 项离屏自检与 Git guard 全通过。下一项 3.6 导出配置保存为默认。
+- **3.5 信号列表搜索增强**（commit `2d34d2d`）：新增 `gui/signal_search.py`，模糊匹配与 `*`/`?` 通配符；`sol-35-signal-search/run-5przkr29` 通过。
+- **3.6 导出配置保存为默认**（commit `96a0348`）：新增 `gui/export_defaults.py`，支持“保存为默认配置”与输出目录规则持久化、启动自动恢复且保持预设 11 键 schema 兼容。`tests/test_export_defaults.py` 2/2；全量门禁 `sol-36-export-defaults-retry/run-dfdftjmx` Rust 198+4、Pytest 126/126、Acceptance 56/56、9 项离屏自检与 Git guard 全通过。下一项 3.7 一键复制波形高清图到剪贴板。
