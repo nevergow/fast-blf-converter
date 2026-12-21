@@ -1,0 +1,37 @@
+{
+  "environment": {
+    "platform": "macOS-26.5.2-arm64-arm-64bit",
+    "logical_cpus": 10,
+    "python": "3.12.7",
+    "core_version": "1.0.2"
+  },
+  "input": {
+    "files": 77,
+    "bytes": 15101241232,
+    "frames": 314314000,
+    "duration_s": 154000,
+    "fixture": "bench_huge.blf",
+    "generation": "repeated payload with consecutive wall-clock headers"
+  },
+  "scan_seconds": 3.0812075829599053,
+  "preview": {
+    "selected_signal": "ch1/MSG_100/Sig0",
+    "selected_samples": 15400000,
+    "cache_budget_mib": 1024,
+    "cache_bytes": 261817274,
+    "cache_seconds": 4.198863832978532,
+    "first_preview_seconds": 0.08351337490603328,
+    "activation_seconds": 0.2854278340237215,
+    "overview_query_ms": 6.198332994244993,
+    "overview_min": 0.0,
+    "overview_max": 127.5
+  },
+  "export": {
+    "format": "parquet",
+    "selected_signal": "ch1/MSG_100/Sig0",
+    "verified_rows": 15400000,
+    "wall_seconds": 4.285846541984938,
+    "output_bytes": 16919400
+  },
+  "process_peak_rss_bytes": 3132227584
+}

@@ -38,7 +38,7 @@ Fast BLF Converter started as a solution to batch conversion of vehicle test log
 ## Features
 
 - **Waveform analysis** — Combine recordings in chronological order, decode multiple CAN channels with DBC files, zoom into signals, measure with A/B cursors, create calculated signals, and plot X-Y relationships.
-- **Large log files** — Decoding and calculations run in Rust. When you zoom out, the plot retains the minimum and maximum values within each displayed interval, so short spikes remain visible.
+- **Large log files** — Stream large multi-file datasets. v1.0.2 was tested with 77 BLF files totaling over 14 GiB. When you zoom out, the plot retains the minimum and maximum values within each displayed interval, so short spikes remain visible.
 - **Flexible export** — Export selected signals, messages, or time ranges. Resample signals with different sampling rates onto a common time axis when needed.
 - **Offline reports** — Share interactive HTML reports that colleagues can open in a browser to explore waveforms and statistics.
 - **AI and automation** — Use the CLI, Agent Skill, or MCP. Even with millions of samples in a log, an AI assistant can query the peak value, when an event occurred, and how long it lasted. Calculations run locally, saving tokens by keeping raw log data out of the model's context.
@@ -47,7 +47,25 @@ Fast BLF Converter started as a solution to batch conversion of vehicle test log
 
 ## Performance benchmarks
 
-### 1. How much can be exported in one operation?
+### 1. Can it handle over 14 GiB of logs?
+
+The project has supported streaming previews of large multi-file BLF datasets since v0.9.0. We retested this capability with v1.0.2 using 77 BLF segments with sequential recording times, representing about 42.8 hours of CAN data.
+
+**The input totals 15.10 GB (14.06 GiB) and 314 million frames.**
+
+| Operation | v1.0.2 benchmark |
+| --- | --- |
+| Scan all 77 BLF files | **3.08 s**, with the total frame count verified |
+| Return the first waveform preview data | **84 ms**, with one selected signal |
+| Build the disk cache for the selected signal | **4.20 s**, with around 250 MiB of cached data |
+| Query a cached full-recording waveform | **6.20 ms**, requesting extrema across 1,000 time intervals |
+| Export the selected signal to Parquet | **4.29 s**, with 15.4 million rows |
+
+Large recordings can be streamed from disk and analyzed by selecting the signals you need. The benchmark simulates rolling logs with repeated synthetic frame payloads and consecutive recording timestamps. APFS file clones were used to prepare the input files on macOS. The benchmark calls the Rust core directly to scan, preview, and export in sequence, selecting one signal for preview and export and verifying its 15.4 million samples and waveform extrema. Peak process memory usage across the test was about 2.92 GiB. Preparation time was excluded from the measured operations.
+
+[v1.0.2 large log benchmark](docs/performance/large-v1.0.2.json) · [v0.9.0 release notes for 14 GB+ streaming previews](docs/releases/v0.9.0.md)
+
+### 2. How much can be exported in one operation?
 
 We tested v1.0.2 on an Apple Silicon Mac (10 logical CPUs) with a synthetic **187 MiB BLF containing 4.082 million frames**. The test selected all 160 signals on CAN channel 1 (20 messages with 8 signals each), preserving the original samples and exporting one table per message.
 
@@ -62,7 +80,7 @@ The benchmark uses the same background worker as the desktop app. In the offscre
 
 [Raw CSV benchmark](docs/performance/export-csv-v1.0.2.json) · [Raw Parquet benchmark](docs/performance/export-parquet-v1.0.2.json)
 
-### 2. How much faster is decoding and exporting?
+### 3. How much faster is decoding and exporting?
 
 When the earlier serial BLF reader was upgraded to parallel decompression, decoding, and streaming writes, the v0.10.1 compressed BLF benchmark (8.3:1 compression ratio) measured the following improvements.
 
@@ -74,7 +92,7 @@ When the earlier serial BLF reader was upgraded to parallel decompression, decod
 
 These are measurements of the project's own engine before and after optimization. Throughput is measured in input log megabytes processed per second. [v0.10.1 performance release notes](docs/releases/v0.10.1.md)
 
-### 3. How responsive is the waveform view with large logs?
+### 4. How responsive is the waveform view with large logs?
 
 The waveform benchmark uses a synthetic recording of **2.4 million frames and 24 signals** (9.6 million original signal values), representing about 67 minutes of CAN data. With the same data and window settings, median interaction latency improved as follows.
 
@@ -90,7 +108,7 @@ A fresh v1.0.2 run with the new readout panel and all 24 signals loaded measured
 
 [Baseline benchmark](docs/performance/baseline.json) · [Optimized benchmark](docs/performance/final.json) · [v1.0.2 benchmark](docs/performance/waveform-v1.0.2.json)
 
-### 4. Does zooming out hide short spikes?
+### 5. Does zooming out hide short spikes?
 
 A voltage drop or current overshoot can last for a single sample. The overview preserves the actual minimum and maximum values in each displayed interval, which keeps extrema visible even when zoomed out across the entire recording.
 
@@ -106,6 +124,7 @@ After [building from source](#build-from-source), run these commands with Python
 ```bash
 python -m pip install pyarrow
 FBLF_BENCH_OUT=bench_huge.blf FBLF_BENCH_DURATION=2000 FBLF_BENCH_COMPRESSION=0 python tests/make_bench_blf.py
+python tests/bench_large_logs.py --output tmp/large-logs.json
 python tests/bench_export_capacity.py --format csv --output tmp/export-csv.json
 python tests/bench_export_capacity.py --format parquet --output tmp/export-parquet.json
 python tests/make_plot_perf_fixture.py --out-dir tmp/waveform-fixture
