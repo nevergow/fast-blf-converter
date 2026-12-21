@@ -21,11 +21,13 @@ try:
     from check_delegate import CheckStateDelegate, PLOT_VIS_ROLE  # type: ignore
     from dbc_filter import DbcFilterMode
     from plot_format import SIGNAL_DRAG_MIME  # type: ignore
+    from signal_search import SignalQuery  # type: ignore
 except ImportError:
     from gui.blf_widgets import _is_log_file  # type: ignore
     from gui.check_delegate import CheckStateDelegate, PLOT_VIS_ROLE  # type: ignore
     from gui.dbc_filter import DbcFilterMode
     from gui.plot_format import SIGNAL_DRAG_MIME  # type: ignore
+    from gui.signal_search import SignalQuery  # type: ignore
 
 NODE_ROLE = Qt.ItemDataRole.UserRole + 1
 TEXT_ROLE = Qt.ItemDataRole.UserRole + 2
@@ -51,6 +53,7 @@ class SignalFilterProxy(QSortFilterProxyModel):
         self.setRecursiveFilteringEnabled(False)
         self._keyword = ""
         self._terms: list[str] = []
+        self._query = SignalQuery("")
         self._filter_mode = DbcFilterMode.ALL
 
     def _refilter(self) -> None:
@@ -64,6 +67,7 @@ class SignalFilterProxy(QSortFilterProxyModel):
         cleaned = (text or "").strip().lower()
         self._keyword = cleaned
         self._terms = [term for term in cleaned.split() if term]
+        self._query = SignalQuery(cleaned)
         self._refilter()
 
     def keyword(self) -> str:
@@ -100,13 +104,29 @@ class SignalFilterProxy(QSortFilterProxyModel):
         return bool(self._terms) or self._filter_mode is not DbcFilterMode.ALL
 
     def _matches_text(self, index: QModelIndex) -> bool:
-        if not self._terms:
+        if not self._query:
             return True
-        hay = str(index.data(TEXT_ROLE) or "").lower()
-        return all(term in hay for term in self._terms)
+        hay = str(index.data(TEXT_ROLE) or "")
+        return self._query.matches(hay)
+
+    def _matches_with_ancestors(self, index: QModelIndex) -> bool:
+        if not self._query:
+            return True
+        if self._matches_text(index):
+            return True
+        parts = [str(index.data(TEXT_ROLE) or "")]
+        parent = index.parent()
+        while parent.isValid():
+            p_text = str(parent.data(TEXT_ROLE) or "")
+            if self._query.matches(p_text):
+                return True
+            if p_text:
+                parts.append(p_text)
+            parent = parent.parent()
+        return self._query.matches(" ".join(parts))
 
     def _ancestor_matches_text(self, index: QModelIndex) -> bool:
-        if not self._terms:
+        if not self._query:
             return False
         parent = index.parent()
         while parent.isValid():
@@ -145,9 +165,9 @@ class SignalFilterProxy(QSortFilterProxyModel):
         row_count = model.rowCount(index)
         # 叶子节点（信号，或无子信号的报文）
         if kind == NODE_SIGNAL or (kind == NODE_MESSAGE and row_count == 0):
-            if not self._terms:
+            if not self._query:
                 return True
-            return self._matches_text(index) or self._ancestor_matches_text(index)
+            return self._matches_with_ancestors(index)
         # 非叶子节点：有可见子节点即保留
         if any(self.filterAcceptsRow(row, index) for row in range(row_count)):
             return True

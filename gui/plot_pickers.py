@@ -29,9 +29,11 @@ from PySide6.QtWidgets import (
 try:
     import theme_tokens  # type: ignore
     from plot_format import format_tick_time  # type: ignore
+    from signal_search import SignalQuery  # type: ignore
 except ImportError:
     from gui import theme_tokens  # type: ignore
     from gui.plot_format import format_tick_time  # type: ignore
+    from gui.signal_search import SignalQuery  # type: ignore
 
 
 class AddSignalsWorker(QThread):
@@ -384,7 +386,7 @@ class LoadedSignalsQuickPicker(QWidget):
         self._rebuild_list("")
 
     def _rebuild_list(self, query: str) -> None:
-        needle = str(query or "").strip().lower()
+        parsed = SignalQuery(query)
         self._guard = True
         try:
             self.list_widget.clear()
@@ -394,8 +396,8 @@ class LoadedSignalsQuickPicker(QWidget):
                 msg = str(entry.get("message") or "")
                 unit = str(entry.get("unit") or "").strip()
                 in_other = bool(entry.get("in_other_tabs"))
-                hay = f"{sig} {msg} {unit} {key}".lower()
-                if needle and needle not in hay:
+                hay = f"{sig} {msg} {unit} {key}"
+                if parsed and not parsed.matches(hay):
                     continue
                 unit_txt = f" [{unit}]" if unit else ""
                 meta_parts = [p for p in (msg, "已在其他视图" if in_other else "已缓存") if p]

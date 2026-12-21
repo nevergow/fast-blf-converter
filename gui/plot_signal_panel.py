@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 try:
     import icons as ui_icons  # type: ignore
     import theme_tokens  # type: ignore
+    from signal_search import SignalQuery  # type: ignore
     from plot_format import (  # type: ignore
         LINE_STYLES,
         LINE_STYLE_LABELS,
@@ -38,6 +39,7 @@ try:
 except ImportError:
     from gui import icons as ui_icons  # type: ignore
     from gui import theme_tokens  # type: ignore
+    from gui.signal_search import SignalQuery  # type: ignore
     from gui.plot_format import (  # type: ignore
         LINE_STYLES,
         LINE_STYLE_LABELS,
@@ -399,12 +401,12 @@ class SignalPanel(QWidget):
                            key in self._normalized)
 
     def _apply_filter(self, text: str) -> None:
-        keyword = (text or "").strip().lower()
+        query = SignalQuery(text)
         for key, item in self._items.items():
             signal = self._rows[key]._signal
             haystack = " ".join(str(signal.get(name) or "") for name in
-                                ("signal", "message", "unit", "channel")).lower()
-            item.setHidden(bool(keyword) and keyword not in haystack)
+                                ("signal", "message", "unit", "channel"))
+            item.setHidden(bool(query) and not query.matches(haystack))
 
     def _pick_color(self, key: str) -> None:
         row = self._rows.get(key)
