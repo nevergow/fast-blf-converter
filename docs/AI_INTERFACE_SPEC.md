@@ -282,6 +282,6 @@ MCP 只为七个原语和 `run` 声明同版本工具 schema，名称采用 `ins
 | `cli/session_core.py` 使用临时会话，对信号操作强制 DBC，部分旧路径可能全量解码 | 引入明确的 source/context manifest、按依赖选择解码、管线会话共享，支持 MDF 内嵌目录及独立身份。 |
 | Rust `serde_json` 当前锁定 1.0.154 | 在对外 v2 服务前提升直接依赖及锁文件至 ≥1.0.157 并审计。 |
 
-按依赖先完成安全基线、共享 v2 服务/schema 校验及桥接，再实现 inspect、filter/derive/aggregate/detect、render/export、run，最后接 MCP、SKILL 与 Toolbox。自 `65ec141` 起，Roadmap 中 4.1–4.7 已全部验收，v1 CLI、SKILL 和 stdio MCP 均已交付。阶段 A 实施 N1–N7 的 v2 共享底座，阶段 B 接入 Toolbox、v2 SKILL/MCP 并完成独立发布。阶段 C 将进一步加入 Excel/CSV 外部数据源与 `.fbc` 工程会话，实施前需更新源身份、时间对齐与上下文交接的版本化 Schema。阶段 D 完成公式编辑器交互及专业 Toolbox 插件。
+按依赖先完成安全基线、共享 v2 服务/schema 校验及桥接，再实现 inspect、filter/derive/aggregate/detect、render/export、run，最后接 MCP、SKILL 与 Toolbox。自 `65ec141` 起，Roadmap 中 4.1–4.7 已全部验收，v1 CLI、SKILL 和 stdio MCP 均已交付。阶段 A 实施 N1–N7 的 v2 共享底座，阶段 B 优先完成公式编辑器改版，随后接入 Toolbox、v2 SKILL/MCP 并完成独立发布。阶段 C 将进一步加入 Excel/CSV 外部数据源与 `.fbc` 工程会话，实施前需更新源身份、时间对齐与上下文交接的版本化 Schema。阶段 D 完成专业 Toolbox 插件。
 
 开发验收须基于同一合成日志与 DBC 黄金数据（含尖峰、同名信号、多个报文、枚举、零观测/缺失、非均匀采样及分离时间片段）。同一个 v2 请求经 CLI、MCP 与 Toolbox 的共享业务接口返回相同数据和错误，不同渲染/传输入口只差展示/内容块。逐原语验证入出参 Schema、函数和时间语义、截断/分页、源身份及过期引用、边界/失败/循环、管线依赖、跨入口一致性与无 GUI 运行。render 图内时间、图例、单位和尖峰必须可读；Parquet/CSV 的实际样本数、字段和时间窗进行原生验证，不依赖人工目测。保留 v1 CLI 与现有 GUI/内核的全量回归、离屏自检及目标平台打包门禁，依 [ROADMAP](ROADMAP.md) 按可验收切片提交。
