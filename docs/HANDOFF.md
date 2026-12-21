@@ -1,10 +1,10 @@
-# Fast BLF Converter — 当前交接（2026-12-21 10:24 CST）
+# Fast BLF Converter — 当前交接（2026-12-21 10:51 CST）
 
 执行协议见 `docs/EXECUTION_PROTOCOL.md`，任务清单与验收标准见 `docs/ROADMAP.md`，编码规范见 `docs/CODING_AGENT.md`。历史切片 `docs/tasks/step*.md` 不作为本轮 TODO。
 
 ## 1. 当前工作状态
 
-- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。已完成 0、1 阶段及 2.0–2.4；下一任务 2.5。最近功能提交 `778cc17`，HEAD / ahead 数以 `git status` 和 `git log` 为准。
+- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。已完成 0、1、2 阶段；下一任务 3.1。最近性能验收提交 `44fc3a0`，HEAD / ahead 数以 `git status` 和 `git log` 为准。
 - 2026-12-21 用户明确授权每项验收通过后本地提交并推送到 GitHub。同步更新本地 `docs/EXECUTION_PROTOCOL.md` 第 11 节旧 push 规则，保留其余原始内容及未跟踪状态；Roadmap 持久化新授权。
 - 旧 scratch worktree `/Users/wuzeqin/.hermes/cache/scratch/blf-review.ytQB08/tree`（detached `636d02e`）仍保留 5 个原始未提交文件。其备份 `.git/blf-perf-work-checkpoint.fAV8ob/` 已逐文件比较一致，2.0a/b 已从备份移至主仓继续开发。旧 worktree 未修改。
 - 完整 2.4M CAN 帧数据备份 `.git/blf-perf-fixture.rN4xmL/`，包括 BLF、DBC 和带 SHA256 的 manifest。可用 `tests/make_plot_perf_fixture.py --out-dir <dir>` 重建。压测数据不入 Git。
@@ -110,4 +110,20 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 - `sol-packed-resume/targeted.log` 29/29 通过，原生 4 种时间格式、空 scope、零宽、NaN/锚点位级等值、只读列共享及旧测试通过；同口径 `docs/performance/transport.json` 24/24 尖峰、40/40 高清精化应用、过期丢弃 1/1，所有实测查询采用 packed 编码。
 - 相比 2.3，每交互 PyO3 Transfer P50（ms）Zoom 0.632→0.069，Pan 0.648→0.072，Hover 0.048→0.031，A 0.042→0.031，B 0.044→0.031。整体交互完成延迟 P50（ms）Zoom 305.0→299.5，Pan 303.3→299.6，Hover 31.5→30.6，A 30.5→30.9，B 31.4→31.4；B P99 33.8→41.4ms，其他尾部波动完整记录在 JSON。RSS 339.7→346.1 MiB。
 - `sol-packed-resume-acceptance/run-ewq0mali` Release/Debug 构建、Rust 198+4、Pytest 112/112、Acceptance 56/56、9 项离屏自检、Git guard 全通过，退出 0。
-- 下一项 2.5：同口径最终重跑，自动比较 2.0 基线与最终 JSON，增加重复交互和关闭释放稳定性验证，并形成阶段 Checkpoint。
+
+## 11. Checkpoint — 第二阶段性能优化与最终复测全部通过
+
+- `44fc3a0` 持久化 `docs/performance/final.json`、`comparison.json` 及可复现基准/比较器。命令：`.venv/bin/python tests/bench_plot_perf.py --fixture-dir .git/blf-perf-fixture.rN4xmL --output docs/performance/final.json --repeat 20 --stability-cycles 4`，然后 `.venv/bin/python tests/compare_plot_perf.py docs/performance/baseline.json docs/performance/final.json --output docs/performance/comparison.json`。数据 SHA、窗口/DPR、环境、交互数、高精度查询时间范围逐项相同。
+- 主压测 P50（ms，Rust/PyO3/Qt 为单次样本，完成延迟为单次交互）对比：
+
+| 交互 | Rust Query 原→终 | PyO3 Transfer 原→终 | Qt paintEvent 原→终 | 交互完成原→终 |
+|---|---:|---:|---:|---:|
+| Zoom | 38.933→7.644 | 0.629→0.038 | 518.912→48.266 | 1677.236→300.031 |
+| Pan | 65.429→7.923 | 0.768→0.044 | 1336.523→51.732 | 1418.523→302.551 |
+| Hover | —→0.541 | —→0.034 | 1288.677→7.302 | 1300.039→32.870 |
+| Cursor A | —→0.491 | —→0.029 | 142.909→5.695 | 1354.930→28.165 |
+| Cursor B | —→0.434 | —→0.025 | 62.514→5.619 | 1351.337→29.419 |
+
+- 全部交互的完成延迟 P50/P95/P99 显著下降，100 次 Hover/A/B 绘制静态层全命中。主压测 RSS 峰值 338.0→353.8 MiB，当前数据只代表统一 Qt offscreen 环境；FPS 为绘制时间倒数估算，完整结果见 JSON。
+- 额外 3 轮 × 4 个循环，每循环 12 次交互（144 次），另有 1 个预热循环。48/48 高清精化成功，24/24 黄金尖峰再校验通过。金字塔 20.343 MiB、波形/标签/几何缓存 8/15/8、backing 3.494 MiB 完全稳定。RSS 当前值预热 354.06、三轮 358.03/358.06/358.45 MiB；Python live heap 0.590→0.666 MiB。正常 `clear_session()` 后金字塔、活动信号、波形/标签/几何/backing 全部归零，Python live heap 0.187 MiB；RSS 仍约 358.45 MiB（进程分配器/Qt 驻留内存），未观察到持续明显增长或 OOM；本次测试范围为上述固定循环。
+- `sol-final-perf/targeted.log` smoke 1/1，比较器测试 1/1；`sol-final-perf-acceptance/run-t99doxgg` Rust 198+4、Pytest 113/113、Acceptance 56/56、9 项离屏自检、Git guard 全通过。下一项 3.1 全视图统一实时读数面板。
