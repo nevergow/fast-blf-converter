@@ -1,10 +1,10 @@
-# Fast BLF Converter — 当前交接（2026-12-21 08:53 CST）
+# Fast BLF Converter — 当前交接（2026-12-21 09:25 CST）
 
 执行协议见 `docs/EXECUTION_PROTOCOL.md`，任务清单与验收标准见 `docs/ROADMAP.md`，编码规范见 `docs/CODING_AGENT.md`。历史切片 `docs/tasks/step*.md` 不作为本轮 TODO。
 
 ## 1. 当前工作状态
 
-- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。已完成 0、1 阶段及 2.0–2.2；下一任务 2.3。最近功能提交 `e46ac51`，HEAD / ahead 数以 `git status` 和 `git log` 为准。所有本地提交均未 push。
+- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。已完成 0、1 阶段及 2.0–2.3；下一任务 2.4。最近功能提交 `1f9016c`，HEAD / ahead 数以 `git status` 和 `git log` 为准。所有本地提交均未 push。
 - 接手时已存在的未跟踪文件 `docs/EXECUTION_PROTOCOL.md` 保留原样，不属于本次提交。
 - 旧 scratch worktree `/Users/wuzeqin/.hermes/cache/scratch/blf-review.ytQB08/tree`（detached `636d02e`）仍保留 5 个原始未提交文件。其备份 `.git/blf-perf-work-checkpoint.fAV8ob/` 已逐文件比较一致，2.0a/b 已从备份移至主仓继续开发。旧 worktree 未修改。
 - 完整 2.4M CAN 帧数据备份 `.git/blf-perf-fixture.rN4xmL/`，包括 BLF、DBC 和带 SHA256 的 manifest。可用 `tests/make_plot_perf_fixture.py --out-dir <dir>` 重建。压测数据不入 Git。
@@ -88,4 +88,11 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 - 提交 `e46ac51`。`gui/plot_resolution.py` 统一原生查询和缓存渲染的物理像素预算，概览/缩放精化均按实际绘图区宽度，密集缓存/静态数据每像素保留 min/max，散点绘制至多 2 个极值点。保留左右锚点、源缓存及读数/导出语义；静态合并的可选 mean 描线采用源桶均值等权计算。
 - `sol-pixel-resolution/targeted.log` 17/17 通过；`docs/performance/resolution.json` 记载同口径 24/24 黄金尖峰通过，高清查询 1109→1025 桶。相比 2.1，P50 完成延迟（ms）Zoom 1499.3→1422.5，Pan 1292.9→1256.5，Hover 1272.8→1238.1，A 1325.8→1286.4，B 1322.3→1288.2；所有 P95 均下降，Zoom/B P99 各有约 0.7% 波动，RSS 341.2→332.2 MiB。
 - `sol-pixel-resolution-acceptance/run-l6leynb5`：Rust 198+4、Pytest 106/106、Acceptance 56/56、9 项离屏 GUI 自检、Git guard 全通过，退出 0。
-- 下一项 2.3 动静分离与异步精化：以实际滚动视口大小构建静态 QPixmap，动态泳道读数和游标叠加绘制；高清请求通过 latest-only 异步队列，保留 60–100ms 停手窗口、过期响应丢弃和完整导出。
+
+## 8. Checkpoint — 2.3 动静分离及异步精化通过
+
+- 提交 `1f9016c`。`plot_render_buffer.py` 静态波形层仅覆盖实际滚动视口；动态泳道顶条、十字及游标复用底图。`plot_refinement.py` 以不可变请求、80ms 防抖、后台单飞 latest-only 队列精化，按版本、会话、时间范围、口径和信号范围校验结果；完整导出仍使用当前有效窗口缓存。
+- `sol-async-refinement/targeted.log` 初测 24 通过/1 失败，单桶枚举 CSV 被误改为高清桶，修复后 25/25。第一轮全量性能测量 `refinement.json` 的 Pan 完成延迟 P50 增加 32.8%，原因是新增粗预览的 joined QPainterPath 栅格化成本。独立 `raster-profile.log` 1025 桶 joined 107.1ms、同线段批量 3.5ms。定向修复只加速不透明实线，保留透明/虚线的原描线语义，实测像素端点与间断校验通过。`targeted-perf-retry.log` 26/26。
+- 最终同口径证据 `docs/performance/refinement.json`、本地 `refinement-retry.json`，24/24 黄金尖峰、正常 40/40 高清请求应用、特意阻塞的旧请求丢弃 1/1；Hover/A/B 共计 100 次 paintEvent 均命中 backing 缓存，0 次重建。P50 完成延迟较 2.2（ms）：Zoom 1422.5→305.0，Pan 1256.5→303.3，Hover 1238.1→31.5，A 1286.4→30.5，B 1288.2→31.4。Zoom Rust 每交互累计 12.1→16.3ms，屏外点查尾部有 <2.5ms 波动，整体交互延迟各 P50/P95/P99 显著下降；RSS 332.2→339.7 MiB。
+- `sol-async-refinement-acceptance/run-6geggl97`：Release/Debug 核心加载、Rust 198+4、Pytest 109/109、Acceptance 56/56、9 项离屏自检与 Git guard 全通过，退出 0。
+- 下一项 2.4：优先保留现有 `view`/`view_keys` 兼容接口，探索有界的 packed f64 buffers 与只读 Python 视图，减少 PyO3 对象化与复制，保证所有读数/导出及黄金尖峰。
