@@ -4,7 +4,7 @@
 
 ## 1. 当前工作状态
 
-- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。已完成 0、1、2、3 阶段全部任务；下一任务 4.1（进入第四阶段）。最近功能提交 `9861269`，HEAD / ahead 数以 `git status` 和 `git log` 为准。
+- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。已完成 0、1、2、3 阶段及 4.1；下一任务 4.2。最近功能提交 `36980b0`，HEAD / ahead 数以 `git status` 和 `git log` 为准。
 - 2026-12-21 用户明确授权每项验收通过后本地提交并推送到 GitHub。同步更新本地 `docs/EXECUTION_PROTOCOL.md` 第 11 节旧 push 规则，保留其余原始内容及未跟踪状态；Roadmap 持久化新授权。
 - 旧 scratch worktree `/Users/wuzeqin/.hermes/cache/scratch/blf-review.ytQB08/tree`（detached `636d02e`）仍保留 5 个原始未提交文件。其备份 `.git/blf-perf-work-checkpoint.fAV8ob/` 已逐文件比较一致，2.0a/b 已从备份移至主仓继续开发。旧 worktree 未修改。
 - 完整 2.4M CAN 帧数据备份 `.git/blf-perf-fixture.rN4xmL/`，包括 BLF、DBC 和带 SHA256 的 manifest。可用 `tests/make_plot_perf_fixture.py --out-dir <dir>` 重建。压测数据不入 Git。
@@ -140,3 +140,7 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 - **3.8 泳道高度按需拖拽调节 + 一键恢复等高**（commit `7cc19b2`）：新增 `gui/plot_lane_heights.py`，分隔线拖拽、48px 最小高度、相对比例记忆与一键等高；`sol-38-lane-heights/run-agtz23fr` 通过。
 - **3.9 双击泳道弹出独立大图窗口**（commit `9861269`）：新增 `gui/plot_lane_popup.py`，直接复用主画布 `PlotSession` 与金字塔缓存（零重解码/零数组复制），默认双向同步时间窗与 A/B 游标，支持“同步主视图/解除联动”开关、全屏与 `Esc` 关闭。`tests/test_plot_lane_popup.py` 1/1；全量门禁 `sol-39-lane-popup/run-9bltaxuu` Rust 198+4、Pytest 130/130、Acceptance 56/56、9 项离屏自检全部通过（Git guard 仅因外部新增未跟踪设计附件，工作区 diff 一致）。
 - **Checkpoint — 第三阶段全部 9 项 UI 功能完成**，进入第四阶段 4.1–4.7（面向 AI Agent 的低 Token CLI / SKILL / MCP）。
+
+## 13. 第四阶段进度
+
+- **4.1 无界面 CLI：`inspect`**（commit `36980b0`）：新增 `cli/` 包（`schema.py` 统一 JSON Schema v1.0 与结构化错误码、`session_core.py` 原生桥接、`cmd_inspect.py`、`main.py`、`__main__.py`），复用 `fast_blf_core.scan()` 与 `gui/signal_search.py` 实现零 GUI 依赖的元信息/通道/DBC 信号/枚举检索与关键词/活跃/条数限制。`tests/test_ai_cli_inspect.py` 2/2；全量门禁 `sol-41-cli-inspect/run-ig7rcowg` Rust 198+4、Pytest 132/132、Acceptance 56/56、9 项离屏自检与 Git guard 全通过。下一项 4.2 无界面 CLI `stats` / `eval`。
