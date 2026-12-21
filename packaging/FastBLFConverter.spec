@@ -71,6 +71,8 @@ a = Analysis(
         "plot_dialogs",
         "plot_pickers",
         "plot_minimap",
+        "plot_refinement",
+        "plot_render_buffer",
         "plot_resolution",
         "plot_viewport",
         "plot_xy",

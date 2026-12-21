@@ -199,8 +199,12 @@ def run_selftest_plot() -> int:
         preview.show()
         app.processEvents()
         # 让「窗口变化 → 实际宽度精化」那一拍落地，再开始统计 view() 次数。
-        time.sleep(0.08)
-        app.processEvents()
+        deadline = time.monotonic() + 5.0
+        while preview.canvas.refinement_pending() and time.monotonic() < deadline:
+            time.sleep(0.01)
+            app.processEvents()
+        if preview.canvas.refinement_pending():
+            raise AssertionError("初始高清视图精化超时")
         if preview.canvas.visible_count() > 3:
             raise AssertionError(f"首屏可见 {preview.canvas.visible_count()} 条 > 3")
 

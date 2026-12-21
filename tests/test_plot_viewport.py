@@ -77,6 +77,7 @@ def test_scrolling_queries_and_paints_only_exposed_lanes_and_exports_all(app, tm
         painted = []
         draw = canvas._draw_series
         canvas._draw_series = lambda painter, key: (painted.append(key), draw(painter, key))[1]
+        canvas._backing_pixmap = None  # inspect the static rebuild, not a cached blit
         canvas.update()
         _wait(app, lambda: bool(painted), 5, "paint")
         assert set(painted).issubset(initial)
@@ -105,6 +106,7 @@ def test_scrolling_queries_and_paints_only_exposed_lanes_and_exports_all(app, tm
         assert any(scope == scrolled and width > 9 for width, scope in session.scopes)
         app.processEvents()
         painted.clear()
+        canvas._backing_pixmap = None
         canvas.update()
         _wait(app, lambda: bool(painted), 5, "scrolled paint")
         assert set(painted).issubset(scrolled)

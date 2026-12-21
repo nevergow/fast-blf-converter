@@ -60,7 +60,7 @@ def test_native_query_uses_actual_plot_width_and_refines_zoom(app, tmp_path):
         start = len(session.scopes)
         canvas.wheel_at(canvas._time_rect().center(), 120)
         assert session.scopes[start][0] == min(plot_view.COARSE_WIDTH, budget)
-        _wait(app, lambda: not canvas._refine_timer.isActive() and len(session.scopes) > start + 1,
+        _wait(app, lambda: not canvas.refinement_pending() and len(session.scopes) > start + 1,
               5, "native zoom refinement")
         assert session.scopes[-1][0] == budget
         assert canvas._view[1] - canvas._view[0] < full_span

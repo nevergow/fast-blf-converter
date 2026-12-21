@@ -59,6 +59,8 @@ try:
     import palettes as color_palettes  # type: ignore
     import plot_enum  # type: ignore
     import plot_format  # type: ignore
+    from plot_refinement import LatestViewRefiner  # type: ignore
+    import plot_render_buffer  # type: ignore
     import plot_resolution  # type: ignore
     import plot_viewport  # type: ignore
     from plot_enum_query import EnumSampleQuery  # type: ignore
@@ -71,6 +73,8 @@ except ImportError:
     from gui import palettes as color_palettes  # type: ignore
     from gui import plot_enum  # type: ignore
     from gui import plot_format  # type: ignore
+    from gui.plot_refinement import LatestViewRefiner  # type: ignore
+    from gui import plot_render_buffer  # type: ignore
     from gui import plot_resolution  # type: ignore
     from gui import plot_viewport  # type: ignore
     from gui.plot_enum_query import EnumSampleQuery  # type: ignore
@@ -463,6 +467,8 @@ class PlotCanvas(QWidget):
         self._unit_lane_rects_cache: tuple[int, list[tuple[str, list[str], QRectF]]] | None = None
         self._backing_pixmap: QPixmap | None = None
         self._backing_key: tuple | None = None
+        self._backing_builds = 0
+        self._backing_hits = 0
         self._data_version = 0
         self._layout_version = 0
         self._last_canvas_width: int = 0
@@ -478,6 +484,8 @@ class PlotCanvas(QWidget):
         self._refine_timer = QTimer(self)
         self._refine_timer.setSingleShot(True)
         self._refine_timer.timeout.connect(self._refine_now)
+        self._refiner = LatestViewRefiner(self)
+        self._refiner.ready.connect(self._on_refined_view)
         self._coarse = False
 
         self._unsuppress_resize_timer = QTimer(self)
@@ -495,7 +503,7 @@ class PlotCanvas(QWidget):
     @property
     def view_call_count(self) -> int:
         """``session.view()`` 调用次数（自检用来证明切模式 / 切口径不取数）。"""
-        return self._view_call_count
+        return self._view_call_count + self._refiner.started
 
     @property
     def session(self):
@@ -645,6 +653,7 @@ class PlotCanvas(QWidget):
                     settings: dict | None = None,
                     max_initial: int | None = 3) -> None:
         """注入 ``PlotSession`` 并完成首次取数（只在打开会话时调用）。"""
+        self._cancel_refinement()
         self._session = session
         self._enum_query.set_source(getattr(session, "enum_samples", None))
         self._enum_buckets.set_data(None)
@@ -695,6 +704,7 @@ class PlotCanvas(QWidget):
                         settings: dict | None = None,
                         *, max_initial: int | None = 3) -> None:
         """静态回退通道（"不建缓存继续"）：一份一次性抽稀数据，不持有会话。"""
+        self._cancel_refinement()
         self._session = None
         self._enum_query.set_source(None)
         self._point_readouts.set_source(None)
@@ -783,6 +793,7 @@ class PlotCanvas(QWidget):
             return
         first_chunk = (not self._streaming_active) or (not self._keys)
         self._streaming_active = True
+        self._cancel_refinement()
         self._session = None
         self._enum_query.set_source(None)
         self._point_readouts.set_source(None)
@@ -867,6 +878,7 @@ class PlotCanvas(QWidget):
     def close_session(self) -> None:
         """关闭会话句柄（缓存文件保留，供下次 ``open_plot_session`` 命中）。"""
         session = self._session
+        self._cancel_refinement()
         self._session = None
         self._enum_query.set_source(None)
         self._point_readouts.set_source(None)
@@ -1024,6 +1036,7 @@ class PlotCanvas(QWidget):
         if self._session is None:
             self.request_view(coarse=False)
             return
+        self._cancel_refinement()
         width_px = max(1, int(self._actual_width()))
         vis_active = self._waveform_query_keys()
         if not vis_active:
@@ -1068,6 +1081,10 @@ class PlotCanvas(QWidget):
 
     def _request_view(self, width_px: int, *, force: bool = False) -> None:
         width_px = max(1, int(width_px))
+        self._refiner.invalidate()
+        if width_px >= self._actual_width():
+            self._refine_timer.stop()
+            self._coarse = False
         self._last_fetch_width = width_px
         if self._session is not None:
             t0, t1 = self._display_range()
@@ -1079,26 +1096,35 @@ class PlotCanvas(QWidget):
                 self._last_error = f"{type(exc).__name__}: {exc}"
                 result = {}
             self._view_call_count += 1
-            self._cache = self._cache_from_view(result)
-            self._viewport_requested = set(keys) if result else set()
-            self._reset_point_readouts()
-            vp_sig = self._view_cache_sig(width_px)
-            for k in keys:
-                self._tab_cache_store[k] = (vp_sig, self._cache.get(k))
-            for k, sc in self._cache.items():
-                self._tab_cache_store[k] = (vp_sig, sc)
-            if len(self._tab_cache_store) > 512:
-                active_set = set(self._cache.keys()) | set(self._active_keys)
-                for k in list(self._tab_cache_store.keys()):
-                    if k not in active_set:
-                        self._tab_cache_store.pop(k, None)
-                        if len(self._tab_cache_store) <= 384:
-                            break
+            self._apply_session_view(result, width_px, keys)
+            return
         elif self._static_data is not None:
             self._enum_buckets.set_data(self._static_data)
             self._cache = self._cache_from_static()
         else:
             self._cache = {}
+        self._view_data_changed()
+
+    def _apply_session_view(self, result: dict, width_px: int, keys) -> None:
+        self._last_fetch_width = width_px
+        self._cache = self._cache_from_view(result)
+        self._viewport_requested = set(keys) if result else set()
+        self._reset_point_readouts()
+        vp_sig = self._view_cache_sig(width_px)
+        for k in keys:
+            self._tab_cache_store[k] = (vp_sig, self._cache.get(k))
+        for k, sc in self._cache.items():
+            self._tab_cache_store[k] = (vp_sig, sc)
+        if len(self._tab_cache_store) > 512:
+            active_set = set(self._cache.keys()) | set(self._active_keys)
+            for k in list(self._tab_cache_store.keys()):
+                if k not in active_set:
+                    self._tab_cache_store.pop(k, None)
+                    if len(self._tab_cache_store) <= 384:
+                        break
+        self._view_data_changed()
+
+    def _view_data_changed(self) -> None:
         self._data_version += 1
         self._geometry.clear()
         self._layout_version += 1
@@ -1150,7 +1176,11 @@ class PlotCanvas(QWidget):
         cached = [self._cache[key] for key in keys if key in self._cache]
         aligned = not cached or all(row.times is cached[0].times or row.times == cached[0].times
                                     for row in cached)
-        if self._session is None or (set(keys).issubset(self._viewport_requested) and aligned):
+        signature = self._view_cache_sig(self._last_fetch_width)
+        cached_signatures = [self._tab_cache_store.get(key, (None,))[0] for key in keys]
+        same_window = all(sig is not None and sig[:2] == signature[:2] and sig[3] == signature[3]
+                          for sig in cached_signatures)
+        if self._session is None or (set(keys).issubset(self._viewport_requested) and aligned and same_window):
             return self._cache
         t0, t1 = self._display_range()
         result = plot_viewport.query_view(self._session, t0, t1, self._actual_width(), keys)
@@ -1262,18 +1292,53 @@ class PlotCanvas(QWidget):
             )
         return cache
 
-    def _schedule_refine(self, delay_ms: int = 120) -> None:
+    def _cancel_refinement(self) -> None:
+        self._refine_timer.stop()
+        self._pan_timer.stop()
+        self._pending_coarse_fetch = False
+        self._refiner.invalidate()
+        self._coarse = False
+
+    def refinement_pending(self) -> bool:
+        return self._refine_timer.isActive() or self._refiner.busy
+
+    def refinement_counts(self) -> dict[str, int]:
+        return {name: getattr(self._refiner, name) for name in ("started", "applied", "discarded", "failed")}
+
+    def _schedule_refine(self, delay_ms: int = 80) -> None:
         if self._session is None:
             return
+        self._refiner.invalidate()
         self._coarse = True
         self._refine_timer.start(max(1, int(delay_ms)))
 
     def _refine_now(self) -> None:
-        self._coarse = False
         if self._session is not None:
-            self._request_view(self._actual_width(), force=True)
+            keys = self._waveform_query_keys()
+            scope = keys if set(keys) != self._active_keys else None
+            self._refiner.request(self._session, self._display_range(), self._actual_width(),
+                                  keys, scope, self._time_format)
+
+    def _on_refined_view(self, request, result, error) -> None:
+        keys = tuple(self._waveform_query_keys())
+        scope = keys if set(keys) != self._active_keys else None
+        if (request.session is not self._session or request.bounds != self._display_range()
+                or request.width != self._actual_width() or request.keys != keys
+                or request.scope != scope or request.time_format != self._time_format):
+            self._refiner.discarded += 1
+            if self._coarse and not self._refine_timer.isActive():
+                self._schedule_refine()
+            return
+        self._coarse = False
+        if error is not None:
+            self._last_error = error
+            self._refiner.failed += 1
+            return
+        self._refiner.applied += 1
+        self._apply_session_view(result, request.width, request.keys)
 
     def _schedule_coarse_fetch(self) -> None:
+        self._refiner.invalidate()
         self._pending_coarse_fetch = True
         if not self._pan_timer.isActive():
             self._pan_timer.start()
@@ -1484,7 +1549,7 @@ class PlotCanvas(QWidget):
         self._prune_view()
         if coarse:
             self._schedule_coarse_fetch()
-            self._schedule_refine(120)
+            self._schedule_refine()
         else:
             self._pan_timer.stop()
             self._pending_coarse_fetch = False
@@ -1540,6 +1605,7 @@ class PlotCanvas(QWidget):
             if coarse:
                 self._schedule_refine()
         else:
+            self._cancel_refinement()
             self.update()
 
     def pan_pixels(self, delta_px: float, *, fetch: bool = True,
@@ -1558,6 +1624,7 @@ class PlotCanvas(QWidget):
             if coarse:
                 self._schedule_refine()
         else:
+            self._cancel_refinement()
             self.update()
 
     def reset_view(self, *, fetch: bool = True) -> None:
@@ -1566,6 +1633,7 @@ class PlotCanvas(QWidget):
         if fetch:
             self._request_view(self._actual_width(), force=True)
         else:
+            self._cancel_refinement()
             self.update()
 
     # ------------------------------------------------- FIT / Y 覆盖 ----
@@ -1747,6 +1815,10 @@ class PlotCanvas(QWidget):
                 self._last_error = f"{type(exc).__name__}: {exc}"
                 return (time.perf_counter() - started) * 1000.0
         self._time_format = time_format
+        if self._coarse:
+            self._schedule_refine()
+        else:
+            self._refiner.invalidate()
         # A：口径变了，Y 覆盖的时间窗口语义随之失效。
         self._enum_query.invalidate()
         self._reset_point_readouts()
@@ -2729,6 +2801,7 @@ class PlotCanvas(QWidget):
         entry = self._geometry.get(key)
         if (entry is not None and entry.get("data") == self._data_version
                 and entry.get("layout") == self._layout_version
+                and entry.get("view") == tuple(self._view)
                 and entry.get("style") == active_style):
             return entry
         lo, hi = _safe_range(*self._y_range(key))
@@ -2876,6 +2949,7 @@ class PlotCanvas(QWidget):
         entry = {
             "data": self._data_version,
             "layout": self._layout_version,
+            "view": tuple(self._view),
             "style": active_style,
             "path": path,
             "mean": mean,
@@ -2886,10 +2960,9 @@ class PlotCanvas(QWidget):
         return entry
 
     # ----------------------------------------------------------- 绘制 ----
-    def _can_use_backing_buffer(self) -> bool:
-        """静态波形离屏缓冲：画布高度不大时启用，十字线/框选/A-B 游标零重绘波形。"""
-        w, h = self.width(), self.height()
-        return 16 <= w <= 4096 and 16 <= h <= 2400
+    def backing_counts(self) -> tuple[int, int]:
+        """Static layer builds and hits, for diagnostics and performance tests."""
+        return self._backing_builds, self._backing_hits
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         pal = theme_tokens.current()
@@ -2901,38 +2974,38 @@ class PlotCanvas(QWidget):
             self._draw_center_message(painter, self._empty_message)
             painter.end()
             return
-        if self._can_use_backing_buffer() and not self._is_stacked_mode():
-            dpr = max(1.0, float(self.devicePixelRatioF()))
-            key = (self.width(), self.height(), round(dpr, 2),
+        stacked = self._is_stacked_mode()
+        viewport = (plot_viewport.viewport_rect(self, self._find_scroll_area())
+                    if stacked and not self._full_render else QRectF(self.rect()))
+        viewport = QRectF(viewport.toAlignedRect())
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        if not self._full_render and plot_render_buffer.can_buffer(viewport, dpr):
+            key = (viewport.getRect(), self.width(), self.height(), dpr, self._mode, tuple(self._view),
                    self._data_version, self._layout_version, self._ref_lines_version,
-                   pal.mode, self._show_mean, self._highlight_key, self._selected_key)
+                   pal.mode, self.font().key(), self._show_mean, self._highlight_key, self._selected_key)
             if self._backing_pixmap is None or self._backing_key != key:
-                pm = QPixmap(int(round(self.width() * dpr)), int(round(self.height() * dpr)))
-                pm.setDevicePixelRatio(dpr)
-                pm.fill(QColor(pal.plot_bg))
-                bp = QPainter(pm)
-                bp.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-                bp.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-                self._paint_overlay(bp)
-                bp.end()
-                self._backing_pixmap = pm
+                self._backing_pixmap = plot_render_buffer.render_buffer(
+                    viewport, dpr, QColor(pal.plot_bg), self._static_layer(viewport),
+                )
                 self._backing_key = key
-            painter.drawPixmap(0, 0, self._backing_pixmap)
-        elif self._mode == "lanes":
-            painter.fillRect(self.rect(), QColor(pal.plot_bg))
-            clip = QRectF(event.rect())
-            if not self._full_render:
-                clip = clip.intersected(plot_viewport.viewport_rect(self, self._find_scroll_area()))
-            self._paint_lanes(painter, clip)
-        elif self._mode == "unit_lanes":
-            painter.fillRect(self.rect(), QColor(pal.plot_bg))
-            clip = QRectF(event.rect())
-            if not self._full_render:
-                clip = clip.intersected(plot_viewport.viewport_rect(self, self._find_scroll_area()))
-            self._paint_unit_lanes(painter, clip)
+                self._backing_builds += 1
+            else:
+                self._backing_hits += 1
+            if not self._backing_pixmap.isNull():
+                painter.drawPixmap(viewport.topLeft(), self._backing_pixmap)
+            else:
+                self._backing_pixmap = None
+                painter.fillRect(viewport, QColor(pal.plot_bg))
+                self._static_layer(viewport)(painter)
         else:
-            painter.fillRect(self.rect(), QColor(pal.plot_bg))
-            self._paint_overlay(painter)
+            painter.fillRect(viewport, QColor(pal.plot_bg))
+            self._static_layer(viewport.intersected(QRectF(event.rect())))(painter)
+
+        self._lane_action_rects = []
+        if stacked:
+            if self._mode == "lanes":
+                self._paint_dynamic_lane_headers(painter, viewport)
+            self._paint_sticky_axis(painter)
 
         time_rect = self._time_rect()
         if (self._single_cursor_enabled or self._cursor_c is not None
@@ -2944,6 +3017,13 @@ class PlotCanvas(QWidget):
         if self._select_anchor is not None and self._select_pos is not None:
             self._draw_selection(painter)
         painter.end()
+
+    def _static_layer(self, clip: QRectF):
+        if self._mode == "lanes":
+            return lambda painter: self._paint_lanes(painter, clip)
+        if self._mode == "unit_lanes":
+            return lambda painter: self._paint_unit_lanes(painter, clip)
+        return self._paint_overlay
 
     def _paint_overlay(self, painter: QPainter) -> None:
         pal = theme_tokens.current()
@@ -2981,7 +3061,6 @@ class PlotCanvas(QWidget):
 
     def _paint_lanes(self, painter: QPainter, clip: QRectF) -> None:
         pal = theme_tokens.current()
-        self._lane_action_rects = []
         lanes = self._lane_group_rects()
         if not lanes:
             return
@@ -3023,11 +3102,20 @@ class PlotCanvas(QWidget):
             if is_group:
                 self._draw_unit_lane_header_bg(painter, rect, selected=selected)
                 self._draw_unit_lane_pills(painter, label, keys, rect)
-            else:
-                self._draw_lane_pill(painter, keys[0], rect, selected=selected)
-        # 粘性顶部时间轴：按滚动区实际视口顶部定位，避免局部 paintEvent 把时间轴画到中间车道上。
+
+    def _paint_dynamic_lane_headers(self, painter: QPainter, clip: QRectF) -> None:
+        for _label, keys, rect, is_group in self._lane_group_rects():
+            if is_group or rect.bottom() < clip.top() - 2 or rect.top() > clip.bottom() + 2:
+                continue
+            self._draw_lane_pill(painter, keys[0], rect, selected=self._selected_key in keys)
+
+    def _paint_sticky_axis(self, painter: QPainter) -> None:
+        """Draw the pinned time axis after dynamic lane headers."""
+        pal = theme_tokens.current()
         scroll = self._find_scroll_area()
-        if scroll is not None:
+        if self._full_render:
+            sticky_top = 0.0
+        elif scroll is not None:
             sticky_top = float(scroll.verticalScrollBar().value())
         else:
             parent = self.parentWidget()
@@ -3039,14 +3127,13 @@ class PlotCanvas(QWidget):
         painter.setPen(QPen(QColor(pal.plot_border)))
         painter.drawLine(QPointF(0.0, sticky_top + PLOT_TOP - 1.0),
                          QPointF(self.width(), sticky_top + PLOT_TOP - 1.0))
-        axis_ref = QRectF(self._plot_rect.left(), sticky_top + PLOT_TOP,
-                          self._plot_rect.width(), self._plot_rect.height())
+        plot = self._time_rect()
+        axis_ref = QRectF(plot.left(), sticky_top + PLOT_TOP, plot.width(), plot.height())
         self._draw_time_axis(painter, axis_ref, at_top=True)
 
     def _paint_unit_lanes(self, painter: QPainter, clip: QRectF) -> None:
         """同单位合并模式：相同单位曲线融合在同一子图共享 Y 轴，不同单位纵向分道。"""
         pal = theme_tokens.current()
-        self._lane_action_rects = []
         groups = self._unit_lane_rects()
         if not groups:
             return
@@ -3083,23 +3170,6 @@ class PlotCanvas(QWidget):
             painter.restore()
             self._draw_unit_lane_header_bg(painter, rect, selected=selected)
             self._draw_unit_lane_pills(painter, unit, keys, rect)
-        # 与车道模式保持一致的吸顶时间轴
-        scroll = self._find_scroll_area()
-        if scroll is not None:
-            sticky_top = float(scroll.verticalScrollBar().value())
-        else:
-            parent = self.parentWidget()
-            sticky_top = float(-self.y()) if (parent is not None and self.y() < 0) else 0.0
-        sticky_top = max(0.0, sticky_top)
-        self._last_sticky_top = sticky_top
-        header_rect = QRectF(0.0, sticky_top, self.width(), PLOT_TOP)
-        painter.fillRect(header_rect, QColor(pal.plot_bg))
-        painter.setPen(QPen(QColor(pal.plot_border)))
-        painter.drawLine(QPointF(0.0, sticky_top + PLOT_TOP - 1.0),
-                         QPointF(self.width(), sticky_top + PLOT_TOP - 1.0))
-        axis_ref = QRectF(self._plot_rect.left(), sticky_top + PLOT_TOP,
-                          self._plot_rect.width(), self._plot_rect.height())
-        self._draw_time_axis(painter, axis_ref, at_top=True)
 
     def _draw_ref_lines_in_rect(self, painter: QPainter, keys: list[str], rect: QRectF, *,
                                 stacked: bool) -> None:
@@ -3783,7 +3853,7 @@ class PlotCanvas(QWidget):
                 pt = pts.at(idx)
                 painter.drawEllipse(pt, r, r)
         else:
-            painter.drawPath(entry["path"])
+            plot_render_buffer.draw_envelope(painter, entry["path"])
             # 单点信号退化保护：即使折线/阶梯模式也画实心圆点，避免画布完全空白
             single_pt = entry.get("single_pt")
             if single_pt is not None:
@@ -4503,7 +4573,7 @@ class PlotCanvas(QWidget):
                 self._view = [self._drag_view[0] + shift, self._drag_view[1] + shift]
                 self._prune_view()
                 self._schedule_coarse_fetch()
-                self._schedule_refine(140)
+                self._schedule_refine()
             return
         hit_cursor = self._hit_test_cursor(position)
         hit_act = self._hit_lane_action(position) if hit_cursor is None else None
@@ -4571,12 +4641,10 @@ class PlotCanvas(QWidget):
             self._drag_moved = False
             self.setCursor(Qt.CursorShape.ArrowCursor)
             if was_dragging and did_move:
-                # A3：松手后用实际像素宽度精化一次（取消还在排队的粗粒度精化）。
+                # 先提交最后一帧粗粒度视图，再在停手后异步精化。
                 self._pan_timer.stop()
-                self._pending_coarse_fetch = False
-                self._refine_timer.stop()
-                self._coarse = False
-                self._request_view(self._actual_width(), force=True)
+                self._flush_pending_coarse_fetch()
+                self._schedule_refine()
                 self._publish_readout()
             elif release == Qt.MouseButton.LeftButton and was_dragging and not did_move:
                 # 纯点击（无拖动）：在车道/同单位模式下选中该曲线并通知外部样式面板。
@@ -4614,8 +4682,8 @@ class PlotCanvas(QWidget):
         self._pan_timer.stop()
         self._pending_coarse_fetch = False
         self._refine_timer.stop()
-        self._coarse = False
-        self._request_view(self._actual_width(), force=True)
+        self._request_view(self._coarse_width(), force=True)
+        self._schedule_refine()
         self._publish_readout()
 
     def _apply_y_selection(self, top: float, bottom: float) -> None:
@@ -7960,7 +8028,7 @@ class PreviewWorkspace(QWidget):
             self.axis_view_panel.set_state(minimap_visible=should_show)
 
     def _on_minimap_window_requested(self, t0: float, t1: float, coarse: bool) -> None:
-        self.canvas.set_view_window(t0, t1, coarse=coarse, push_undo=(not coarse))
+        self.canvas.set_view_window(t0, t1, coarse=coarse or self._x_mode != "xy", push_undo=(not coarse))
         if self._x_mode == "xy" and not coarse:
             self._refresh_xy_view(reset_view=False)
 

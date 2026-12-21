@@ -44,6 +44,7 @@ class Probe:
         self.frames = []
         self.paths = []
         self.gui_thread = threading.get_ident()
+        self.refine_gate = None
 
     def wrap_session(self, native):
         probe = self
@@ -59,6 +60,12 @@ class Probe:
                 return self._timed_view(native.view_keys, *args, **kwargs)
 
             def _timed_view(self, method, *args, **kwargs):
+                if (probe.refine_gate is not None and args[2] > 9
+                        and threading.get_ident() != probe.gui_thread):
+                    started, release = probe.refine_gate
+                    probe.refine_gate = None
+                    started.set()
+                    assert release.wait(15), "stale refinement probe timed out"
                 started = time.perf_counter_ns()
                 result = method(*args, **kwargs)
                 ended = time.perf_counter_ns()
@@ -117,7 +124,7 @@ def settle(app, probe, canvas, mark, require_query=False):
         queries, frames, _ = probe.since(mark)
         if not frames or (require_query and not queries):
             return False
-        if (canvas._refine_timer.isActive() or canvas._pan_timer.isActive()
+        if (canvas.refinement_pending() or canvas._pan_timer.isActive()
                 or canvas._viewport_timer.isActive() or canvas._point_readouts._running
                 or canvas._point_readouts._timer.isActive()):
             return False
@@ -139,6 +146,8 @@ def summarize(samples):
             "path_build": distribution(end - start for start, end, state in paths if state == "built"),
             "geometry_cache_hits": sum(state == "hit" for _, _, state in paths),
             "geometry_empty": sum(state == "empty" for _, _, state in paths),
+            "backing_builds": sum(s.get("backing_builds", 0) for s in samples),
+            "backing_hits": sum(s.get("backing_hits", 0) for s in samples),
             "background_view_calls": sum(not q["gui_thread"] for q in queries),
             "rust_query_per_interaction": distribution(sum(q["rust_query"] for q in s["queries"])
                                                        for s in samples if s["queries"]),
@@ -232,6 +241,7 @@ def run(args, manifest, workdir):
             cold_queries, cold_frames, cold_paths = probe.since(cold_mark)
             cold = summarize([{"start": start, "end": max(cold_frames[-1][1], cold_queries[-1]["end"]),
                                "queries": cold_queries, "frames": cold_frames, "paths": cold_paths,
+                               "backing_builds": canvas.backing_counts()[0], "backing_hits": canvas.backing_counts()[1],
                                "rss_peak_bytes": rss_peak()}])
             session = canvas.session
             # Preview opens on the first 2% of the recording. Fit all before
@@ -283,6 +293,7 @@ def run(args, manifest, workdir):
                 for i in range(args.repeat):
                     before = tuple(canvas._view)
                     marker = probe.mark()
+                    builds, hits = canvas.backing_counts()
                     begin = time.perf_counter_ns()
                     action(i)
                     dispatch_end = time.perf_counter_ns()
@@ -291,10 +302,15 @@ def run(args, manifest, workdir):
                     if range_changes:
                         assert tuple(canvas._view) != before, "interaction did not change time range"
                         assert not queries[-1]["truncated"]
+                        assert any(not q["gui_thread"] and q["width"] == canvas.waveform_pixel_budget()
+                                   for q in queries), "no async high-resolution view"
+                    end_builds, end_hits = canvas.backing_counts()
                     samples.append({"start": begin, "dispatch_end": dispatch_end, "end": max(frames[-1][1], queries[-1]["end"]) if queries else frames[-1][1],
-                                    "queries": queries, "frames": frames, "paths": paths, "rss_peak_bytes": rss_peak()})
+                                    "queries": queries, "frames": frames, "paths": paths, "rss_peak_bytes": rss_peak(),
+                                    "backing_builds": end_builds - builds, "backing_hits": end_hits - hits})
                 return summarize(samples)
 
+            refinement_before = canvas.refinement_counts()
             operations = {"zoom": measure(lambda i: wheel(120 if i % 2 == 0 else -120), True, True),
                           "pan": measure(lambda i: pan(1 if i % 2 == 0 else -1), True, True),
                           "hover": measure(lambda i: QTest.mouseMove(canvas, position(.35 if i % 2 == 0 else .55)), False)}
@@ -303,6 +319,25 @@ def run(args, manifest, workdir):
             assert canvas._ab_enabled
             operations["cursor_a"] = measure(lambda i: drag_cursor("A", 1 if i % 2 == 0 else -1), False)
             operations["cursor_b"] = measure(lambda i: drag_cursor("B", -1 if i % 2 == 0 else 1), False)
+            refinement_after = canvas.refinement_counts()
+            # Force a real older native query to finish after a newer interaction.
+            # This correctness probe is outside the measured interaction samples.
+            marker = probe.mark()
+            started, release = threading.Event(), threading.Event()
+            probe.refine_gate = (started, release)
+            try:
+                wheel(120)
+                wait_for(app, started.is_set, "blocked older refinement")
+                wheel(-120)
+                wait_for(app, lambda: canvas._refiner._pending is not None, "queued latest refinement")
+            finally:
+                release.set()
+            settle(app, probe, canvas, marker, True)
+            final_refinement = canvas.refinement_counts()
+            assert final_refinement["discarded"] > refinement_after["discarded"]
+            assert final_refinement["applied"] == refinement_after["applied"] + 1
+            signature = canvas._view_cache_sig(canvas.waveform_pixel_budget())
+            assert all(canvas._tab_cache_store[k][0] == signature for k in canvas.waveform_viewport_keys())
             return {"schema_version": 1, "frame_count": manifest["frame_count"], "signal_count": len(keys),
                     "fixture_sha256": manifest["sha256"], "repeat": args.repeat,
                     "window": {"size": [win.width(), win.height()], "canvas": [canvas.width(), canvas.height()],
@@ -312,7 +347,8 @@ def run(args, manifest, workdir):
                                     "pyside": qt_version, "core_version": core.version(), "qt_platform": app.platformName()},
                     "cold_start": cold, "operations": operations, "golden_spikes": checked,
                     "async_refinement": {"background_view_calls": sum(op["background_view_calls"] for op in operations.values()),
-                                         "stale_request_test": "not_applicable_to_synchronous_baseline"},
+                                         "measured_counts": {k: refinement_after[k] - refinement_before[k] for k in refinement_after},
+                                         "stale_request_test": {"result": "passed", **{k: final_refinement[k] - refinement_after[k] for k in final_refinement}}},
                     "rss_peak_bytes": rss_peak()}
         finally:
             win.close()
