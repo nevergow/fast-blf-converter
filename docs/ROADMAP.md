@@ -17,7 +17,7 @@
 | 第一阶段 | 4 个 Bug 修复 | [x] 已完成并提交（main `533202f`，未 push） |
 | 第二阶段 | 性能基线 + 4 项优化 + 复测 | [x] 2.0–2.5 全部验收并提交 |
 | 第三阶段 | 9 项 UI 交互升级/新功能 | [x] 3.1–3.9 全部验收并提交 |
-| 第四阶段 | AI CLI / SKILL / MCP / 测试 | [ ] 进行中（4.1 已完成，下一项 4.2） |
+| 第四阶段 | AI CLI / SKILL / MCP / 测试 | [ ] 进行中（4.1–4.2 已完成，下一项 4.3） |
 
 阶段总览：原需求共 **4 个阶段**；另加第 0 阶段临时修复（会话中 Neil 确认先修基线失败）。
 - 第一阶段：4 个 Bug
@@ -161,9 +161,11 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
   - 复用原生 `fast_blf_core.scan()` 与 `gui/signal_search.py`：返回文件元信息、起止时间、时长、帧数、通道、DBC 信号名/单位/枚举定义，支持 `--keyword`（模糊/通配符）、`--only-active` 与 `--limit` 防爆条数限制。
   - 实现：`cli/__init__.py`、`cli/__main__.py`、`cli/schema.py`、`cli/session_core.py`、`cli/cmd_inspect.py`、`cli/main.py`；commit `36980b0`；
   - 测试：`tests/test_ai_cli_inspect.py`（2/2）；全量门禁 `sol-41-cli-inspect/run-ig7rcowg`：Rust 198+4、Pytest 132/132、Acceptance 56/56、9 项离屏自检、Git guard 全通过。
-- [ ] 4.2 无界面 CLI：`stats` / `eval`
-  - 支持传入内置公式表达式与时间范围；
-  - 只返回标量统计（min、max、mean、p95、极值发生时间戳、ΔY、积分/持续时长等）。
+- [x] 4.2 无界面 CLI：`stats` / `eval`
+  - 新增原生 Rust `plot_session/analysis.rs`（`PlotSession.window_stats`）直接对原始/计算样本计算标量统计（`min`/`max`/`mean`/`p95`/极值时间戳 `t_min_val`/`t_max_val`/`first`/`last`/`delta_y`/梯形 `integral`/`duration_s` 与 DBC 枚举标签），零大数组传出；
+  - 复用 `gui/computed_expr.py`（Qt 导入按需守卫以支持纯无界面运行）与原生 `add_computed_signal` 支持内置公式表达式与时间范围求值。
+  - 实现：`crates/fast_blf_core/src/plot_session/analysis.rs`、`mod.rs`、`gui/computed_expr.py`、`cli/cmd_stats.py`、`cli/main.py`；commit `ce34ed1`；
+  - 测试：Rust `analysis` 单测 2/2、`tests/test_ai_cli_stats.py`（2/2）；全量门禁 `sol-42-cli-stats/run-peorpmn3`：Rust 200+4、Pytest 134/134、Acceptance 56/56、9 项离屏自检、Git guard 全通过。
 - [ ] 4.3 无界面 CLI：`find-events`
   - 按阈值与持续时间条件（如 `signal > 45` 且持续 `>= 10s`，或状态信号变化）返回紧凑事件时间窗清单 `[{start, end, duration, peak}]`；限制默认返回条数。
 - [ ] 4.4 无界面 CLI：`slice`
@@ -195,4 +197,4 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
 
 ## 当前执行入口（给接手的 Agent）
 
-第四阶段 4.1（CLI `inspect` 与统一 JSON Schema v1.0）已完成并提交（`36980b0`）。下一项 4.2（CLI `stats` / `eval`），按执行协议持续推进。每项通过完整门禁后按用户授权同步 GitHub。
+第四阶段 4.1–4.2 已完成并提交（最新 `ce34ed1`）。下一项 4.3（CLI `find-events`），按执行协议持续推进。每项通过完整门禁后按用户授权同步 GitHub。
