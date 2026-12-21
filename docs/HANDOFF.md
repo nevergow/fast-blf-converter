@@ -1,10 +1,10 @@
-# Fast BLF Converter — 当前交接（2026-12-21 07:27 CST）
+# Fast BLF Converter — 当前交接（2026-12-21 08:53 CST）
 
 执行协议见 `docs/EXECUTION_PROTOCOL.md`，任务清单与验收标准见 `docs/ROADMAP.md`，编码规范见 `docs/CODING_AGENT.md`。历史切片 `docs/tasks/step*.md` 不作为本轮 TODO。
 
 ## 1. 当前工作状态
 
-- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。已完成 0、1 阶段及 2.0、2.1；下一任务 2.2。最近功能提交 `4b9f79e`，HEAD / ahead 数以 `git status` 和 `git log` 为准。所有本地提交均未 push。
+- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。已完成 0、1 阶段及 2.0–2.2；下一任务 2.3。最近功能提交 `e46ac51`，HEAD / ahead 数以 `git status` 和 `git log` 为准。所有本地提交均未 push。
 - 接手时已存在的未跟踪文件 `docs/EXECUTION_PROTOCOL.md` 保留原样，不属于本次提交。
 - 旧 scratch worktree `/Users/wuzeqin/.hermes/cache/scratch/blf-review.ytQB08/tree`（detached `636d02e`）仍保留 5 个原始未提交文件。其备份 `.git/blf-perf-work-checkpoint.fAV8ob/` 已逐文件比较一致，2.0a/b 已从备份移至主仓继续开发。旧 worktree 未修改。
 - 完整 2.4M CAN 帧数据备份 `.git/blf-perf-fixture.rN4xmL/`，包括 BLF、DBC 和带 SHA256 的 manifest。可用 `tests/make_plot_perf_fixture.py --out-dir <dir>` 重建。压测数据不入 Git。
@@ -82,4 +82,10 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 - `sol-viewport-resume/targeted.log` 21/21 通过；`docs/performance/viewport.json` 为完整同口径 2.4M 帧、24 信号、20 次复测，24/24 黄金尖峰通过，波形查询 24→8 条，屏外数值仅查至多 9 个桶。
 - 与 2.0 基线相比的 P50 完成延迟（ms）：Zoom 1677.2→1499.3，Pan 1418.5→1292.9，Hover 1300.0→1272.8，Cursor A 1354.9→1325.8，Cursor B 1351.3→1322.3；各操作 P95/P99 亦下降，绘制次数 40/20/20/40/40 与基线一致。RSS 峰值 338.0→341.2 MiB。离屏性能数据的适用范围见第 3 节。
 - `sol-viewport-resume-acceptance/run-jjic98ud`：Release/Debug 构建、Rust 198/198 + ignored 4/4、Pytest 103/103、Acceptance 56/56、9 项离屏自检、Git guard 全部通过，退出 0。
-- 下一项 2.2 像素封顶与缩放精化，重点核对真实波形绘图区宽度与 min/max 点数约束，并保持现有 X-Y、CSV 和 PNG 路径兼容。
+
+## 7. Checkpoint — 2.2 像素封顶与缩放精化通过
+
+- 提交 `e46ac51`。`gui/plot_resolution.py` 统一原生查询和缓存渲染的物理像素预算，概览/缩放精化均按实际绘图区宽度，密集缓存/静态数据每像素保留 min/max，散点绘制至多 2 个极值点。保留左右锚点、源缓存及读数/导出语义；静态合并的可选 mean 描线采用源桶均值等权计算。
+- `sol-pixel-resolution/targeted.log` 17/17 通过；`docs/performance/resolution.json` 记载同口径 24/24 黄金尖峰通过，高清查询 1109→1025 桶。相比 2.1，P50 完成延迟（ms）Zoom 1499.3→1422.5，Pan 1292.9→1256.5，Hover 1272.8→1238.1，A 1325.8→1286.4，B 1322.3→1288.2；所有 P95 均下降，Zoom/B P99 各有约 0.7% 波动，RSS 341.2→332.2 MiB。
+- `sol-pixel-resolution-acceptance/run-l6leynb5`：Rust 198+4、Pytest 106/106、Acceptance 56/56、9 项离屏 GUI 自检、Git guard 全通过，退出 0。
+- 下一项 2.3 动静分离与异步精化：以实际滚动视口大小构建静态 QPixmap，动态泳道读数和游标叠加绘制；高清请求通过 latest-only 异步队列，保留 60–100ms 停手窗口、过期响应丢弃和完整导出。
