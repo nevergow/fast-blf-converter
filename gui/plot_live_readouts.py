@@ -1,10 +1,10 @@
 """Shared, collapsible readout table for every preview mode."""
 from __future__ import annotations
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPoint, Qt, Signal
+from PySide6.QtGui import QColor, QCursor
 from PySide6.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QHeaderView,
-                               QLabel, QSizePolicy, QTableView, QToolButton, QVBoxLayout)
+                               QLabel, QMenu, QSizePolicy, QTableView, QToolButton, QVBoxLayout)
 
 try:
     import i18n
@@ -60,6 +60,11 @@ class LiveReadoutModel(QAbstractTableModel):
             text = plot_enum.payload_reading(row, tag).legend(row.get("decimals"))
         return plot_enum.tooltip_text(text) if role == Qt.ItemDataRole.ToolTipRole else text
 
+    def row_key(self, row_index: int) -> str:
+        if 0 <= row_index < len(self._rows):
+            return str(self._rows[row_index].get("key") or "")
+        return ""
+
     def update_rows(self, rows):
         keys = tuple(row.get("key") for row in rows)
         if keys != self._keys:
@@ -77,6 +82,7 @@ class LiveReadoutPanel(QFrame):
 
     expanded_changed = Signal(bool)
     capture_requested = Signal(str, float)
+    color_requested = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -125,6 +131,10 @@ class LiveReadoutPanel(QFrame):
             self.table.setColumnWidth(column, width)
         self.table.setFixedHeight(126)
         self.table.setMinimumWidth(0)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._on_table_context_menu)
+        self.table.clicked.connect(self._on_table_clicked)
+        self.table.doubleClicked.connect(self._on_table_double_clicked)
         outer.addWidget(self.table)
         self.set_expanded(False)
         self.apply_theme()
@@ -149,6 +159,36 @@ class LiveReadoutPanel(QFrame):
         time = self._payload.get("hover_t")
         if _finite(time):
             self.capture_requested.emit(tag, float(time))
+
+    def _on_table_clicked(self, index: QModelIndex) -> None:
+        if not index.isValid() or index.column() != 0:
+            return
+        key = self.model.row_key(index.row())
+        if not key:
+            return
+        cell_rect = self.table.visualRect(index)
+        local_pos = self.table.viewport().mapFromGlobal(QCursor.pos())
+        if cell_rect.isValid() and cell_rect.left() <= local_pos.x() <= cell_rect.left() + 26:
+            self.color_requested.emit(key)
+
+    def _on_table_double_clicked(self, index: QModelIndex) -> None:
+        if not index.isValid() or index.column() != 0:
+            return
+        key = self.model.row_key(index.row())
+        if key:
+            self.color_requested.emit(key)
+
+    def _on_table_context_menu(self, pos: QPoint) -> None:
+        index = self.table.indexAt(pos)
+        if not index.isValid():
+            return
+        key = self.model.row_key(index.row())
+        if not key:
+            return
+        menu = QMenu(self.table)
+        act_color = menu.addAction(i18n.tr("修改曲线颜色") + "…")
+        if menu.exec(self.table.viewport().mapToGlobal(pos)) is act_color:
+            self.color_requested.emit(key)
 
     def update_payload(self, payload: dict) -> None:
         self._payload = payload or {}

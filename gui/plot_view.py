@@ -61,6 +61,7 @@ try:
     import plot_format  # type: ignore
     from plot_refinement import LatestViewRefiner  # type: ignore
     import plot_render_buffer  # type: ignore
+    import plot_color_actions  # type: ignore
     import plot_resolution  # type: ignore
     import plot_transport  # type: ignore
     import plot_viewport  # type: ignore
@@ -77,6 +78,7 @@ except ImportError:
     from gui import plot_format  # type: ignore
     from gui.plot_refinement import LatestViewRefiner  # type: ignore
     from gui import plot_render_buffer  # type: ignore
+    from gui import plot_color_actions  # type: ignore
     from gui import plot_resolution  # type: ignore
     from gui import plot_transport  # type: ignore
     from gui import plot_viewport  # type: ignore
@@ -3385,6 +3387,30 @@ class PlotCanvas(QWidget):
             cur_x += item_w + 5.0
         return u_rect, items, more_info
 
+    def _hit_unit_pill_swatch(self, position: QPointF) -> str | None:
+        """命中同单位 / 共轴组胶囊左侧色块，单击直接触发取色器。"""
+        y = float(position.y())
+        groups: list[tuple[str, list[str], QRectF]] = []
+        if self._mode == "unit_lanes":
+            groups = self._unit_lane_rects()
+        elif self._mode == "lanes":
+            groups = [
+                (lbl, keys, rect)
+                for lbl, keys, rect, is_grp in self._lane_group_rects()
+                if is_grp and len(keys) >= 2
+            ]
+        for unit, keys, rect in groups:
+            if rect.width() < 64.0 or rect.height() < 26.0 or not keys:
+                continue
+            if not (rect.top() <= y <= rect.top() + 30.0):
+                continue
+            _u_rect, items, _more = self._unit_lane_pill_layout(unit, keys, rect)
+            for pr, key, _elided, _col in items:
+                swatch = QRectF(pr.left(), pr.top(), min(18.0, pr.width()), pr.height())
+                if swatch.adjusted(-2.0, -2.0, 2.0, 2.0).contains(position):
+                    return key
+        return None
+
     def _hit_unit_pill_key(self, position: QPointF) -> str | None:
         """精确命中同单位 / 共轴组子图左上角的信号图例胶囊，避免被其它曲线的纵坐标距离抢占。"""
         y = float(position.y())
@@ -4553,6 +4579,13 @@ class PlotCanvas(QWidget):
                 elif action == "style":
                     gpos = self.mapToGlobal(QPoint(int(rect.right()), int(rect.bottom() + 4)))
                     self.lane_style_requested.emit(key, gpos)
+                event.accept()
+                return
+            swatch_key = self._hit_unit_pill_swatch(position)
+            if swatch_key is not None:
+                self.set_selected_key(swatch_key)
+                self.series_clicked.emit(swatch_key)
+                self.lane_color_requested.emit(swatch_key)
                 event.accept()
                 return
             hit_cursor = self._hit_test_cursor(position)
@@ -6554,6 +6587,7 @@ class PreviewWorkspace(QWidget):
         self.live_readouts.setVisible(False)
         self.live_readouts.expanded_changed.connect(lambda _expanded: self._position_floating_overlays())
         self.live_readouts.capture_requested.connect(self._on_readout_capture)
+        self.live_readouts.color_requested.connect(self._on_lane_color_requested)
         main_v.addWidget(self.live_readouts, 0)
 
         # ---- 悬浮控件 1：顶部居中游标实时读数条（开启游尺/游标时显身） ----
@@ -6717,6 +6751,7 @@ class PreviewWorkspace(QWidget):
         self.canvas.view_refreshed.connect(self._on_canvas_view_refreshed)
         self.canvas.cursor_data_changed.connect(self.cursor_drawer.update_data)
         self.canvas.cursor_data_changed.connect(self.selected_panel.update_cursor_readout)
+        self.selected_panel.color_changed.connect(self._on_selected_panel_color_changed)
         self.canvas.cursor_data_changed.connect(self.live_readouts.update_payload)
         self.canvas.cursor_data_changed.connect(self._on_cursor_float_updated)
         self.canvas.viewport_changed.connect(self._on_canvas_viewport_changed)
@@ -6967,11 +7002,9 @@ class PreviewWorkspace(QWidget):
         if not key:
             return
         cur_col = self.canvas.style(key).color
-        dlg = CurveColorPickerDialog(cur_col, palette_id=self._palette_id, parent=self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            hex_c = dlg.selected_color().name().upper()
+        hex_c = plot_color_actions.pick_series_color(self, cur_col, palette_id=self._palette_id)
+        if hex_c:
             self._on_style_color_changed(key, hex_c)
-            self._sync_signal_chips()
 
     def _on_lane_style_requested(self, key: str, global_pos: QPoint) -> None:
         if not key:
@@ -7640,6 +7673,25 @@ class PreviewWorkspace(QWidget):
             "关闭 A/B 游标" if ab_on else "开启 A/B 游标测量",
         )
         act_style = menu.addAction(ui_icons.icon("sliders-h", size=14), "展开坐标轴与视图设置")
+        if self._x_mode == "xy":
+            xy_keys = [str(s.get("key") or "") for s in self.xy_canvas.series_data()]
+            if self._xy_x_key:
+                xy_keys.append(self._xy_x_key)
+            color_targets = plot_color_actions.color_targets_for_keys(self.canvas, xy_keys)
+            preferred_color_key = plot_color_actions.nearest_xy_series_key(
+                self.xy_canvas, self.xy_canvas._last_context_pos  # noqa: SLF001
+            )
+        else:
+            color_targets = plot_color_actions.color_targets_for_keys(self.canvas, self.canvas.visible_keys())
+            if self.canvas.mode in ("lanes", "unit_lanes"):
+                preferred_color_key = self.canvas._hit_lane_key(self.canvas._last_context_pos) if self.canvas._last_context_pos is not None else None  # noqa: SLF001
+            else:
+                preferred_color_key = plot_color_actions.nearest_overlay_key(
+                    self.canvas, self.canvas._last_context_pos  # noqa: SLF001
+                )
+        color_actions = plot_color_actions.populate_color_menu(
+            menu, targets=color_targets, preferred_key=preferred_color_key
+        )
         hit_key, hit_y = self.canvas.hit_y_at(self.canvas._last_context_pos)  # noqa: SLF001
         ref_label = (
             f"在此添加平行参考线 (Y={_fmt_num(hit_y, 5)})…"
@@ -7651,7 +7703,9 @@ class PreviewWorkspace(QWidget):
         act_png = menu.addAction(ui_icons.icon("image", size=14), "保存波形截图 (PNG)…")
         act_csv = menu.addAction(ui_icons.icon("table", size=14), "导出当前时间窗口 (CSV)…")
         chosen = menu.exec(global_pos)
-        if chosen is act_fit_all:
+        if chosen in color_actions:
+            self._on_lane_color_requested(color_actions[chosen])
+        elif chosen is act_fit_all:
             self.canvas.fit_all()
         elif chosen is act_fit_x:
             self.canvas.fit_x()
@@ -7956,16 +8010,23 @@ class PreviewWorkspace(QWidget):
             reset_view=reset_view,
         )
 
+    def _on_selected_panel_color_changed(self, key: str, color: str) -> None:
+        if self.has_data():
+            self._on_style_color_changed(key, color)
+
     def _on_style_color_changed(self, key: str, color: str) -> None:
         self.canvas.set_series_color(key, color)
+        self.selected_panel.set_item_color(key, color)
+        self._sync_signal_chips()
         self.style_drawer.sync_series_state(key, color=color)
         self.curve_popover.style_panel.sync_series_state(key, color=color)
         if self._overview_populated and self.canvas.is_full_view():
             self.minimap.set_overview(self.canvas.overview_series(3))
+        if self._x_mode == "xy":
+            if not self.xy_canvas.update_series_color(key, color):
+                self._refresh_xy_view(reset_view=False)
         self._emit_plot_state()
         self._emit_settings()
-        if self._x_mode == "xy":
-            self._refresh_xy_view(reset_view=False)
 
     def _on_style_line_style_changed(self, key: str, style: str) -> None:
         self.canvas.set_series_line_style(key, style)

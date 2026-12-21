@@ -79,6 +79,7 @@ a = Analysis(
         "plot_xy",
         "plot_xy_readout",
         "plot_live_readouts",
+        "plot_color_actions",
         "plot_readout_panels",
         "plot_signal_panel",
         "plot_axis_panel",

@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QScrollArea,
     QSizePolicy,
     QToolButton,
@@ -31,6 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 try:
+    import i18n  # type: ignore
     import icons as ui_icons  # type: ignore
     import theme_tokens  # type: ignore
     from plot_enum import float_cursor_values  # type: ignore
@@ -43,6 +45,7 @@ try:
         format_tick_time,
     )
 except ImportError:
+    from gui import i18n  # type: ignore
     from gui import icons as ui_icons  # type: ignore
     from gui import theme_tokens  # type: ignore
     from gui.plot_enum import float_cursor_values  # type: ignore
@@ -444,9 +447,10 @@ class SignalChipStrip(QFrame):
             cl.setSpacing(6)
 
             bar = QToolButton(card)
-            bar.setFixedSize(6, 26)
+            bar.setObjectName("signalChipColorBtn")
+            bar.setFixedSize(8, 26)
             bar.setCursor(Qt.CursorShape.PointingHandCursor)
-            bar.setToolTip("修改颜色")
+            bar.setToolTip(i18n.tr("修改曲线颜色"))
             bar.setStyleSheet(
                 f"QToolButton {{ background: {color}; border: none; "
                 f"border-top-left-radius: 6px; border-bottom-left-radius: 6px; }}"
@@ -497,9 +501,30 @@ class SignalChipStrip(QFrame):
             )
             cl.addWidget(btn_more, 0)
 
+            card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            card.customContextMenuRequested.connect(
+                lambda pos, k=key, v=vis, c=card: self._on_chip_context_menu(k, v, c, pos)
+            )
             self._chip_frames[key] = card
             self._row.addWidget(card, 0)
         self._row.addStretch(1)
+
+    def _on_chip_context_menu(self, key: str, visible: bool, card: QFrame, pos: QPoint) -> None:
+        menu = QMenu(card)
+        act_color = menu.addAction(ui_icons.icon("sliders-h", size=14), i18n.tr("修改曲线颜色") + "…")
+        act_vis = menu.addAction(
+            ui_icons.icon("eye-off" if visible else "eye", size=14),
+            i18n.tr("在画布中隐藏") if visible else i18n.tr("在画布中显示"),
+        )
+        act_style = menu.addAction(ui_icons.icon("gear", size=14), i18n.tr("曲线样式") + "…")
+        gpos = card.mapToGlobal(pos)
+        chosen = menu.exec(gpos)
+        if chosen is act_color:
+            self.color_requested.emit(key)
+        elif chosen is act_vis:
+            self.visibility_toggled.emit(key, not visible)
+        elif chosen is act_style:
+            self.style_requested.emit(key, gpos)
 
     def apply_theme(self) -> None:
         self._rebuild()

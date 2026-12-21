@@ -577,6 +577,13 @@ class SelectedSignalsPanel(QFrame):
     def set_palette_id(self, palette_id: str | None) -> None:
         self._palette_id = color_palettes.get_palette(palette_id).id
 
+    def set_item_color(self, key: str, color: str) -> None:
+        """同步外部修改的曲线颜色至已选信号列表色块。"""
+        li = self._items_by_key.get(key)
+        if li is not None and color and QColor(color).isValid():
+            li.setData(_SEL_COLOR_ROLE, str(color).upper())
+            self.list.viewport().update()
+
     def _pick_color(self, key: str) -> None:
         li = self._items_by_key.get(key)
         cur_hex = str(li.data(_SEL_COLOR_ROLE) or "") if li is not None else ""
@@ -630,6 +637,7 @@ class SelectedSignalsPanel(QFrame):
             if self._session_active:
                 act_solo = menu.addAction(ui_icons.icon("waveform", size=14), "仅看此曲线（独奏）")
                 act_style = menu.addAction(ui_icons.icon("gear", size=14), "曲线样式 / Y 轴 / 异常值剔除…")
+            if key:
                 act_color = menu.addAction(ui_icons.icon("sliders-h", size=14), "快速修改颜色…")
             act_display = menu.addAction(ui_icons.icon("sliders-h", size=14), "显示设置（自定义单位 / 小数位）…")
             act_set_x = None

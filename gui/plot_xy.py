@@ -125,6 +125,17 @@ class XyPlotCanvas(QWidget):
     def series_data(self) -> list[dict]:
         return list(self._series)
 
+    def update_series_color(self, key: str, color: str) -> bool:
+        """实时同步 X-Y 视图中匹配信号的曲线颜色（零重解码）。"""
+        updated = False
+        for item in self._series:
+            if str(item.get("key") or "") == key:
+                item["color"] = str(color)
+                updated = True
+        if updated:
+            self.update()
+        return updated
+
     def reset_readout_hover(self) -> None:
         self._last_sample_time = None
         self._hover_pos = None
