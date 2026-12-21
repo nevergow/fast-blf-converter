@@ -32,6 +32,7 @@ use crate::frame_cache::{self, CacheMeta, CacheOptions, CachedMessageMeta};
 
 
 mod outlier;
+mod analysis;
 mod perf_timing;
 use perf_timing::PerfTiming;
 mod viewport;
@@ -2585,6 +2586,20 @@ impl PlotSession {
             state.computed.remove(&key_owned).is_some()
         });
         Ok(existed)
+    }
+
+    /// Headless AI analysis: compute exact scalar window stats in Rust without transferring raw arrays.
+    #[pyo3(signature = (keys, t0=None, t1=None))]
+    pub fn window_stats<'py>(
+        &self,
+        py: Python<'py>,
+        keys: Vec<String>,
+        t0: Option<f64>,
+        t1: Option<f64>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let inner = Arc::clone(&self.inner);
+        let rows = py.detach(move || inner.window_stats_impl(&keys, t0, t1))?;
+        analysis::rows_to_pylist(py, &rows)
     }
 
     pub fn close(&self) {

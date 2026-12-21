@@ -24,23 +24,29 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Callable
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (
-    QComboBox,
-    QDialog,
-    QDoubleSpinBox,
-    QFormLayout,
-    QFrame,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QListWidget,
-    QListWidgetItem,
-    QPushButton,
-    QToolButton,
-    QVBoxLayout,
-    QWidget,
-)
+try:
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import (
+        QComboBox,
+        QDialog,
+        QDoubleSpinBox,
+        QFormLayout,
+        QFrame,
+        QHBoxLayout,
+        QLabel,
+        QLineEdit,
+        QListWidget,
+        QListWidgetItem,
+        QPushButton,
+        QToolButton,
+        QVBoxLayout,
+        QWidget,
+    )
+    _HAS_QT = True
+except ImportError:
+    Qt = None  # type: ignore[assignment]
+    QDialog = object  # type: ignore[assignment,misc]
+    _HAS_QT = False
 
 
 class ExprCompileError(ValueError):

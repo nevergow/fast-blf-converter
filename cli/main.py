@@ -6,6 +6,7 @@ import sys
 from typing import Sequence
 
 from cli.cmd_inspect import run_inspect
+from cli.cmd_stats import run_stats_or_eval
 from cli.schema import (
     DEFAULT_INSPECT_LIMIT,
     ERR_BAD_ARGS,
@@ -66,6 +67,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_INSPECT_LIMIT,
         help=f"Maximum signals to return (default {DEFAULT_INSPECT_LIMIT}).",
     )
+
+    for cmd_name, cmd_help, require_expr in (
+        ("stats", "Compute scalar statistics (min/max/mean/p95/peak times/delta_y/integral/duration).", False),
+        ("eval", "Evaluate a built-in formula expression in Rust and return scalar statistics.", True),
+    ):
+        p = sub.add_parser(cmd_name, help=cmd_help)
+        _add_common_source_args(p, dbc_required=True)
+        p.add_argument("--signal", action="append", default=[], help="Signal key or unambiguous signal name (repeatable).")
+        p.add_argument("--expr", required=require_expr, default="", help="Built-in formula expression (e.g. 'A*B/1000', 'integral(A)').")
+        p.add_argument("--var", action="append", default=[], metavar="NAME=SIGNAL", help="Formula variable binding (e.g. A=Pack_V).")
+        p.add_argument("--start", type=float, default=None, help="Window start time (inclusive, in --time-format units).")
+        p.add_argument("--end", type=float, default=None, help="Window end time (inclusive, in --time-format units).")
+        p.add_argument("--time-format", default="relative_s", choices=["relative_s", "relative_ms", "unix_s"], help="Time axis unit.")
+        p.add_argument("--name", default="eval", help="Display name for evaluated formula.")
+        p.add_argument("--unit", default="", help="Display unit for evaluated formula.")
     return parser
 
 
@@ -86,6 +102,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 keyword=args.keyword,
                 only_active=args.only_active,
                 limit=args.limit,
+            )
+        elif cmd in ("stats", "eval"):
+            payload = run_stats_or_eval(
+                command=cmd,
+                blf_paths=args.blf,
+                dbc_specs=args.dbc,
+                signals=args.signal,
+                expr=args.expr,
+                var_specs=args.var,
+                start_s=args.start,
+                end_s=args.end,
+                time_format=args.time_format,
+                name=args.name,
+                unit=args.unit,
             )
         else:
             raise CliError(ERR_BAD_ARGS, f"Unknown command: {cmd}")
