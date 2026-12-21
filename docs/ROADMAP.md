@@ -17,7 +17,7 @@
 | 第一阶段 | 4 个 Bug 修复 | [x] 已完成并提交（main `533202f`，未 push） |
 | 第二阶段 | 性能基线 + 4 项优化 + 复测 | [x] 2.0–2.5 全部验收并提交 |
 | 第三阶段 | 9 项 UI 交互升级/新功能 | [x] 3.1–3.9 全部验收并提交 |
-| 第四阶段 | AI CLI / SKILL / MCP / 测试 | [ ] 进行中（4.1–4.2 已完成，下一项 4.3） |
+| 第四阶段 | AI CLI / SKILL / MCP / 测试 | [ ] 进行中（4.1–4.3 已完成，下一项 4.4） |
 
 阶段总览：原需求共 **4 个阶段**；另加第 0 阶段临时修复（会话中 Neil 确认先修基线失败）。
 - 第一阶段：4 个 Bug
@@ -166,8 +166,10 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
   - 复用 `gui/computed_expr.py`（Qt 导入按需守卫以支持纯无界面运行）与原生 `add_computed_signal` 支持内置公式表达式与时间范围求值。
   - 实现：`crates/fast_blf_core/src/plot_session/analysis.rs`、`mod.rs`、`gui/computed_expr.py`、`cli/cmd_stats.py`、`cli/main.py`；commit `ce34ed1`；
   - 测试：Rust `analysis` 单测 2/2、`tests/test_ai_cli_stats.py`（2/2）；全量门禁 `sol-42-cli-stats/run-peorpmn3`：Rust 200+4、Pytest 134/134、Acceptance 56/56、9 项离屏自检、Git guard 全通过。
-- [ ] 4.3 无界面 CLI：`find-events`
-  - 按阈值与持续时间条件（如 `signal > 45` 且持续 `>= 10s`，或状态信号变化）返回紧凑事件时间窗清单 `[{start, end, duration, peak}]`；限制默认返回条数。
+- [x] 4.3 无界面 CLI：`find-events`
+  - 在 Rust `plot_session/analysis.rs` 新增 `PlotSession.find_events`，支持阈值+持续时间条件（`>`/`>=`/`<`/`<=`/`==`/`!=` + `min_duration_s`，如 `signal > 45` 且持续 `>= 10s`）及离散状态变化模式（`--state-change`），返回紧凑事件时间窗清单 `[{start, end, duration, peak, peak_time, samples, ...}]` 与 DBC 枚举标签；默认限制返回 50 条（上限 200）并报告 `total_matched` 与 `truncated`。
+  - 实现：`crates/fast_blf_core/src/plot_session/analysis.rs`、`mod.rs`、`cli/cmd_events.py`、`cli/main.py`；commit `4470f22`；
+  - 测试：Rust `analysis` 单测 3/3、`tests/test_ai_cli_events.py`（1/1）；全量门禁 `sol-43-cli-events/run-6dr24zb1`：Rust 201+4、Pytest 135/135、Acceptance 56/56、9 项离屏自检全部通过（Git guard 差异仅为外部未跟踪图标设计稿，工作区 diff 逐字节一致）。
 - [ ] 4.4 无界面 CLI：`slice`
   - 按指定窄时间窗返回降采样极值包络（默认封顶 60–100 个点），供 AI 查看局部形态。
 - [ ] 4.5 无界面 CLI：`export-report`
@@ -197,4 +199,4 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
 
 ## 当前执行入口（给接手的 Agent）
 
-第四阶段 4.1–4.2 已完成并提交（最新 `ce34ed1`）。下一项 4.3（CLI `find-events`），按执行协议持续推进。每项通过完整门禁后按用户授权同步 GitHub。
+第四阶段 4.1–4.3 已完成并提交（最新 `4470f22`）。下一项 4.4（CLI `slice`），按执行协议持续推进。每项通过完整门禁后按用户授权同步 GitHub。
