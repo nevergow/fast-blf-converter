@@ -42,7 +42,7 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install maturin PySide6 pytest
+          .venv/bin/pip install maturin PySide6 pytest python-can
 
       - name: Rust unit & integration tests
         env:
@@ -57,8 +57,8 @@ jobs:
       - name: End-to-end acceptance suite
         run: .venv/bin/python tests/acceptance.py
 
-      - name: GUI & HTML report regression tests
-        run: .venv/bin/python -m pytest -v tests/test_report_html.py tests/test_v011_features.py tests/test_v100_ui_redesign.py tests/test_v101_fixes.py tests/test_gui_regressions.py
+      - name: GUI, AI CLI/MCP & HTML report regression tests
+        run: .venv/bin/python -m pytest -q tests/
 
       - name: Offscreen GUI selftests
         run: |
