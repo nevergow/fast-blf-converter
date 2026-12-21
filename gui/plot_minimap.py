@@ -43,6 +43,8 @@ try:
         _remap_theme_color,
         _safe_range,
         format_tick_time,
+        is_trackpad_wheel_event,
+        wheel_zoom_delta,
     )
 except ImportError:
     from gui import i18n  # type: ignore
@@ -56,6 +58,8 @@ except ImportError:
         _remap_theme_color,
         _safe_range,
         format_tick_time,
+        is_trackpad_wheel_event,
+        wheel_zoom_delta,
     )
 
 
@@ -77,12 +81,19 @@ class PlotScrollArea(QScrollArea):
     def wheelEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         canvas = self.widget()
         if canvas is not None and hasattr(canvas, "wheel_at"):
-            if event.modifiers() & Qt.KeyboardModifier.AltModifier:
+            mods = event.modifiers()
+            if mods & Qt.KeyboardModifier.AltModifier:
+                super().wheelEvent(event)
+                return
+            if is_trackpad_wheel_event(event) and not (
+                mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier)
+            ):
+                # macOS 触控板双指上下滑默认交给 QScrollArea 纵向滚动多泳道
                 super().wheelEvent(event)
                 return
             # 竖向滚动条可能把画布推上去：滚轮坐标是 viewport 坐标，必须换算。
             position = canvas.mapFrom(self.viewport(), event.position().toPoint())
-            dy = event.angleDelta().y() or event.pixelDelta().y()
+            dy = wheel_zoom_delta(event)
             canvas.wheel_at(QPointF(position), dy)
             event.accept()
             return
@@ -348,27 +359,49 @@ class MinimapScrubber(QWidget):
 
 
 class SignalChipStrip(QFrame):
-    """非泳道模式（叠加 / 单轴 / X-Y）下位于画布顶部的紧凑信号胶囊条。"""
+    """全模式位于画布顶部的可折叠紧凑信号标签条（点击 ··· 打开综合信号菜单）。"""
 
     signal_selected = Signal(str)
     color_requested = Signal(str)
     style_requested = Signal(str, QPoint)
+    menu_requested = Signal(str, QPoint)
     visibility_toggled = Signal(str, bool)
     add_signal_requested = Signal()
     add_computed_requested = Signal()
+    collapsed_changed = Signal(bool)
+
+    EXPANDED_H = 42
+    COLLAPSED_H = 26
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("signalChipStrip")
-        self.setFixedHeight(42)
+        self.setFixedHeight(self.EXPANDED_H)
         self._items: list[dict] = []
         self._selected_key: str | None = None
         self._val_labels: dict[str, QLabel] = {}
         self._chip_frames: dict[str, QFrame] = {}
+        self._collapsed: bool = False
 
         outer = QHBoxLayout(self)
-        outer.setContentsMargins(10, 0, 10, 0)
+        outer.setContentsMargins(8, 0, 10, 0)
         outer.setSpacing(6)
+
+        self.btn_collapse = QToolButton(self)
+        self.btn_collapse.setObjectName("signalChipCollapseBtn")
+        self.btn_collapse.setIcon(ui_icons.icon("chevron-up", size=13))
+        self.btn_collapse.setIconSize(QSize(13, 13))
+        self.btn_collapse.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.btn_collapse.setFixedSize(22, 22)
+        self.btn_collapse.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_collapse.setToolTip(i18n.tr("折叠或展开信号标签栏"))
+        self.btn_collapse.clicked.connect(lambda: self.set_collapsed(not self._collapsed, emit=True))
+        outer.addWidget(self.btn_collapse, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._lbl_collapsed_summary = QLabel("", self)
+        self._lbl_collapsed_summary.setObjectName("signalChipSummary")
+        self._lbl_collapsed_summary.setVisible(False)
+        outer.addWidget(self._lbl_collapsed_summary, 1, Qt.AlignmentFlag.AlignVCenter)
 
         self._scroll = QScrollArea(self)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -392,7 +425,7 @@ class SignalChipStrip(QFrame):
         self.btn_add_sig.setFixedHeight(26)
         self.btn_add_sig.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_add_sig.clicked.connect(self.add_signal_requested.emit)
-        outer.addWidget(self.btn_add_sig, 0)
+        outer.addWidget(self.btn_add_sig, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.btn_add_calc = QToolButton(self)
         self.btn_add_calc.setObjectName("signalChipAddBtn")
@@ -400,11 +433,39 @@ class SignalChipStrip(QFrame):
         self.btn_add_calc.setFixedHeight(26)
         self.btn_add_calc.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_add_calc.clicked.connect(self.add_computed_requested.emit)
-        outer.addWidget(self.btn_add_calc, 0)
+        outer.addWidget(self.btn_add_calc, 0, Qt.AlignmentFlag.AlignVCenter)
+
+    def is_collapsed(self) -> bool:
+        return bool(self._collapsed)
+
+    def _update_collapsed_summary(self) -> None:
+        total = len(self._items)
+        vis = sum(1 for it in self._items if bool(it.get("visible", True)))
+        base = i18n.tr("信号标签")
+        if total == vis:
+            self._lbl_collapsed_summary.setText(f"{base} ({total})")
+        else:
+            self._lbl_collapsed_summary.setText(f"{base} ({vis}/{total})")
+
+    def set_collapsed(self, collapsed: bool, *, emit: bool = False) -> None:
+        flag = bool(collapsed)
+        if flag == self._collapsed:
+            return
+        self._collapsed = flag
+        self._scroll.setVisible(not flag)
+        self.btn_add_sig.setVisible(not flag)
+        self.btn_add_calc.setVisible(not flag)
+        self._lbl_collapsed_summary.setVisible(flag)
+        self._update_collapsed_summary()
+        self.setFixedHeight(self.COLLAPSED_H if flag else self.EXPANDED_H)
+        self.btn_collapse.setIcon(ui_icons.icon("chevron-down" if flag else "chevron-up", size=13))
+        if emit:
+            self.collapsed_changed.emit(flag)
 
     def set_items(self, items: list[dict], *, selected_key: str | None = None) -> None:
         self._items = list(items or [])
         self._selected_key = selected_key
+        self._update_collapsed_summary()
         self._rebuild()
 
     def set_selected_key(self, key: str | None) -> None:
@@ -489,14 +550,16 @@ class SignalChipStrip(QFrame):
             cl.addWidget(btn_eye, 0)
 
             btn_more = QToolButton(card)
+            btn_more.setObjectName("signalChipMoreBtn")
             btn_more.setIcon(ui_icons.icon("more", size=13))
             btn_more.setIconSize(QSize(13, 13))
             btn_more.setFixedSize(20, 20)
             btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_more.setToolTip(i18n.tr("更多信号设置"))
             btn_more.setStyleSheet("QToolButton { background: transparent; border: none; }")
             btn_more.clicked.connect(
-                lambda _c=False, k=key, b=btn_more: self.style_requested.emit(
-                    k, b.mapToGlobal(QPoint(b.width() // 2, b.height() + 4))
+                lambda _c=False, k=key, v=vis, b=btn_more: self._open_chip_menu(
+                    k, v, b.mapToGlobal(QPoint(b.width() // 2, b.height() + 4))
                 )
             )
             cl.addWidget(btn_more, 0)
@@ -509,15 +572,17 @@ class SignalChipStrip(QFrame):
             self._row.addWidget(card, 0)
         self._row.addStretch(1)
 
-    def _on_chip_context_menu(self, key: str, visible: bool, card: QFrame, pos: QPoint) -> None:
-        menu = QMenu(card)
+    def _open_chip_menu(self, key: str, visible: bool, gpos: QPoint) -> None:
+        if self.receivers("2menu_requested(QString,QPoint)") > 0:
+            self.menu_requested.emit(key, gpos)
+            return
+        menu = QMenu(self)
         act_color = menu.addAction(ui_icons.icon("sliders-h", size=14), i18n.tr("修改曲线颜色") + "…")
         act_vis = menu.addAction(
             ui_icons.icon("eye-off" if visible else "eye", size=14),
             i18n.tr("在画布中隐藏") if visible else i18n.tr("在画布中显示"),
         )
-        act_style = menu.addAction(ui_icons.icon("gear", size=14), i18n.tr("曲线样式") + "…")
-        gpos = card.mapToGlobal(pos)
+        act_style = menu.addAction(ui_icons.icon("gear", size=14), i18n.tr("曲线样式设置") + "…")
         chosen = menu.exec(gpos)
         if chosen is act_color:
             self.color_requested.emit(key)
@@ -526,7 +591,21 @@ class SignalChipStrip(QFrame):
         elif chosen is act_style:
             self.style_requested.emit(key, gpos)
 
+    def _on_chip_context_menu(self, key: str, visible: bool, card: QFrame, pos: QPoint) -> None:
+        self._open_chip_menu(key, visible, card.mapToGlobal(pos))
+
     def apply_theme(self) -> None:
+        pal = theme_tokens.current()
+        self.btn_collapse.setIcon(
+            ui_icons.icon("chevron-down" if self._collapsed else "chevron-up", size=13, color=pal.text_secondary)
+        )
+        self.btn_collapse.setToolTip(i18n.tr("折叠或展开信号标签栏"))
+        i18n.set_text(self.btn_add_sig, "+ 信号")
+        i18n.set_text(self.btn_add_calc, "ƒ 公式")
+        self._lbl_collapsed_summary.setStyleSheet(
+            f"QLabel#signalChipSummary {{ color: {pal.text_secondary}; font-size: 11.5px; font-weight: 500; background: transparent; }}"
+        )
+        self._update_collapsed_summary()
         self._rebuild()
 
 

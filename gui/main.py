@@ -41,7 +41,7 @@ from PySide6.QtCore import (
     QSortFilterProxyModel, QThread, QTimeZone, QTimer, Qt, QUrl, Signal,
 )
 from PySide6.QtGui import (
-    QAction, QColor, QDesktopServices, QDrag, QFont, QFontDatabase, QIcon, QKeySequence, QPainter,
+    QAction, QActionGroup, QColor, QDesktopServices, QDrag, QFont, QFontDatabase, QIcon, QKeySequence, QPainter,
     QPixmap, QShortcut, QStandardItem, QStandardItemModel,
 )
 from PySide6.QtWidgets import (
@@ -170,9 +170,11 @@ try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path �
     )
     from log_setup import LOGGER_NAME, log_dir, log_path, setup_logging, shutdown_logging
     from main_dialogs import (
+        AboutDialog,
         CacheSettingsDialog,
         PresetPickerDialog,
         ShortcutsDialog,
+        SignalStatsDialog,
     )
     from main_worker import (
         Worker,
@@ -298,9 +300,11 @@ except ImportError:  # 作为包导入（gui.main）时
     )
     from gui.log_setup import LOGGER_NAME, log_dir, log_path, setup_logging, shutdown_logging
     from gui.main_dialogs import (
+        AboutDialog,
         CacheSettingsDialog,
         PresetPickerDialog,
         ShortcutsDialog,
+        SignalStatsDialog,
     )
     from gui.main_worker import (
         Worker,
@@ -540,7 +544,7 @@ def tune(widget, **props) -> None:
 
 
 class MainWindow(QMainWindow):
-    """v3 两层双模式主窗口：Global Top Bar + 预览/转换双工作区 + 共享信号树 + 零底栏。"""
+    """分类菜单、快捷工具栏、预览/转换双工作区与共享信号树。"""
 
     _TOP_BAR_HEIGHT = 46
     _PREVIEW_SIDEBAR_WIDTH = 316
@@ -635,6 +639,7 @@ class MainWindow(QMainWindow):
         self._workspace_mode: str = theme_tokens.load_last_workspace()
         self._preview_sidebar_open: bool = True
         self._sidebar_pinned: bool = bool(self._ui_prefs.get("sidebar_pinned", True))
+        self._right_sidebar_pinned: bool = bool(self._ui_prefs.get("right_sidebar_pinned", True))
         self._settings_drawer_pinned: bool = bool(self._ui_prefs.get("settings_drawer_pinned", False))
         self._preview_sidebar_width: int = self._PREVIEW_SIDEBAR_WIDTH
         self._plot_maximized: bool = False
@@ -687,6 +692,7 @@ class MainWindow(QMainWindow):
         self._build_signal_tree_shared()
         self._build_central()
         self._build_settings_drawer()
+        self._build_command_menus()
         self.toast = ui_kit.ToastBanner(self)
         self._connect_signals()
         self._setup_shortcuts()
@@ -796,14 +802,18 @@ class MainWindow(QMainWindow):
         self.act_export_config = QAction(ui_icons.icon("download"), "导出配置 JSON…", self)
         tune(self.act_export_config, statusTip="把已保存的配置导出为独立 .json 文件以便分享")
 
-        self.act_settings = QAction(ui_icons.icon("gear"), "设置", self)
-        tune(self.act_settings, statusTip="打开外观、帧缓存上限与诊断设置抽屉")
+        self.act_settings = QAction(ui_icons.icon("gear"), "全局设置…", self)
+        tune(self.act_settings, shortcut="Ctrl+,",
+             statusTip="打开外观、帧缓存上限与诊断设置抽屉")
 
         self.act_open_logs = QAction(ui_icons.icon("terminal"), "打开日志目录", self)
         tune(self.act_open_logs, statusTip="在文件管理器中打开日志目录（gui.log / crash.log）")
 
+        self.act_preview.setShortcut(QKeySequence("Ctrl+Return"))
+        self.act_preview.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+
         for action in (
-            self.act_add_blf, self.act_preview, self.act_export_html,
+            self.act_add_blf, self.act_export_html,
             self.act_add_channel, self.act_clear_dbc,
             self.act_save_config, self.act_load_config, self.act_delete_config,
             self.act_import_config, self.act_export_config,
@@ -812,13 +822,593 @@ class MainWindow(QMainWindow):
             self.addAction(action)
 
         self._preset_menu = QMenu(self)
+        self._preset_menu.setTitle("配置")
         self._preset_menu.addAction(self.act_save_config)
         self._preset_menu.addAction(self.act_load_config)
+        self._menu_quick_presets = self._preset_menu.addMenu("快速加载预设")
         self._preset_menu.addSeparator()
         self._preset_menu.addAction(self.act_import_config)
         self._preset_menu.addAction(self.act_export_config)
         self._preset_menu.addSeparator()
-        self._preset_menu.addAction(self.act_delete_config)
+        self._menu_manage_presets = self._preset_menu.addMenu("管理配置预设")
+        self._menu_manage_presets.addAction(self.act_delete_config)
+        self._menu_open_config_dir_preset = self._menu_manage_presets.addAction("打开配置目录")
+        self._menu_open_config_dir_preset.triggered.connect(lambda _c=False: self.open_config_dir())
+
+    def _build_command_menus(self) -> None:
+        """顶部常驻商业化菜单栏：8 大任务分类，全面复用现有 QAction 与业务逻辑。"""
+        bar = self.menuBar()
+        bar.setObjectName("mainMenuBar")
+        # macOS 也使用窗口内菜单，跨平台保持一致的工作台导航。
+        bar.setNativeMenuBar(False)
+
+        self._menu_icon_bindings: list[tuple[QAction, str]] = []
+
+        def command(menu, title, callback, shortcuts=(), *, icon_name: str | None = None,
+                    display_only_shortcut: str | None = None):
+            action = menu.addAction(title)
+            action.triggered.connect(lambda _checked=False: callback())
+            if icon_name:
+                action.setIcon(ui_icons.icon(icon_name, size=14))
+                self._menu_icon_bindings.append((action, icon_name))
+            if shortcuts:
+                action.setShortcuts([QKeySequence(key) for key in shortcuts])
+                self.addAction(action)
+            elif display_only_shortcut:
+                action.setShortcut(QKeySequence(display_only_shortcut))
+                action.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+            return action
+
+        def choice(menu, group, title, callback, shortcuts=(), *, icon_name: str | None = None,
+                   i18n_skip: bool = False):
+            action = command(menu, title, callback, shortcuts, icon_name=icon_name)
+            action.setCheckable(True)
+            if i18n_skip:
+                action.setProperty("i18nSkip", True)
+            group.addAction(action)
+            return action
+
+        ws = self.preview_workspace
+
+        # ---- 1. 文件 ----
+        file_menu = bar.addMenu("文件")
+        self._top_menu_file = file_menu
+        file_menu.addAction(self.act_add_blf)
+        file_menu.addSeparator()
+        file_menu.addMenu(self._blf_sort_menu)
+        self._menu_remove_file = command(
+            file_menu, "移除选中文件", self._remove_active_workspace_files, icon_name="trash"
+        )
+        self._menu_clear_files = command(
+            file_menu, "清空文件列表", self.clear_files, icon_name="trash"
+        )
+        file_menu.addSeparator()
+        self._menu_quit = command(file_menu, "退出", self.close, ("Ctrl+Q",))
+
+        # ---- 2. 配置 ----
+        self._top_menu_preset = self._preset_menu
+        self._menu_icon_bindings.append((self._menu_open_config_dir_preset, "folder-open"))
+        self._menu_open_config_dir_preset.setIcon(ui_icons.icon("folder-open", size=14))
+        bar.addMenu(self._preset_menu)
+
+        # ---- 3. 数据 ----
+        data_menu = bar.addMenu("数据")
+        self._top_menu_data = data_menu
+        self._menu_add_dbc = command(
+            data_menu, "添加 DBC…", self.add_dbc_quick_dialog, icon_name="file-dbc"
+        )
+        data_menu.addAction(self.act_add_channel)
+        data_menu.addAction(self.act_clear_dbc)
+        data_menu.addSeparator()
+        self._menu_parse_blf = command(
+            data_menu, "解析 BLF 文件", self._toggle_parse_blf, icon_name="play"
+        )
+        self._menu_parse_dbc = command(
+            data_menu, "解析 DBC 信号", self._toggle_parse_dbc, icon_name="play"
+        )
+        self._act_rescan.setText("重新扫描信号")
+        self._act_rescan.setShortcut(QKeySequence("F5"))
+        self.addAction(self._act_rescan)
+        data_menu.addAction(self._act_rescan)
+        data_menu.addSeparator()
+        self._menu_find_signal = command(
+            data_menu, "查找信号…", self._focus_search_edit, ("Ctrl+F", "Ctrl+K"), icon_name="search"
+        )
+        self._menu_signal_filter = data_menu.addMenu("信号筛选")
+        filter_group = QActionGroup(self)
+        self._menu_dbc_filters = {
+            DbcFilterMode.ALL: choice(
+                self._menu_signal_filter, filter_group, "全部信号",
+                lambda: self.signal_proxy.set_filter_mode(DbcFilterMode.ALL),
+            ),
+            DbcFilterMode.HAS_DATA: choice(
+                self._menu_signal_filter, filter_group, "仅有数据",
+                lambda: self.signal_proxy.set_filter_mode(DbcFilterMode.HAS_DATA),
+            ),
+            DbcFilterMode.SELECTED: choice(
+                self._menu_signal_filter, filter_group, "仅已选信号",
+                lambda: self.signal_proxy.set_filter_mode(DbcFilterMode.SELECTED),
+            ),
+        }
+        selection_menu = data_menu.addMenu("信号选择")
+        selection_menu.addAction(self._act_check_visible)
+        selection_menu.addAction(self._act_uncheck_all)
+        selection_menu.addSeparator()
+        selection_menu.addAction(self._act_expand_all)
+        selection_menu.addAction(self._act_collapse_all)
+
+        # ---- 4. 分析 ----
+        analysis_menu = bar.addMenu("分析")
+        self._top_menu_analysis = analysis_menu
+        analysis_menu.addAction(self.act_preview)
+        self._menu_quick_add = command(
+            analysis_menu, "从已加载信号添加…", self._open_quick_add_loaded_dialog, icon_name="plus"
+        )
+        analysis_menu.addSeparator()
+        self._menu_computed_sub = analysis_menu.addMenu("计算信号")
+        self._menu_computed = command(
+            self._menu_computed_sub, "新建计算信号 (ƒ)…", self._open_computed_signal_dialog,
+            icon_name="plus-circle",
+        )
+        self._menu_computed_list = self._menu_computed_sub.addMenu("编辑已定义公式")
+
+        self._menu_measurement = analysis_menu.addMenu("游标测量")
+        self._menu_single_cursor = command(
+            self._menu_measurement, "单游尺 C", ws.btn_single_cursor.click, icon_name="cursor-line"
+        )
+        self._menu_single_cursor.setCheckable(True)
+        self._menu_ab_cursor = command(
+            self._menu_measurement, "A/B 双游标", ws.btn_ab.click, icon_name="ruler"
+        )
+        self._menu_ab_cursor.setCheckable(True)
+        self._menu_measurement.addSeparator()
+        self._menu_clear_cursors = command(
+            self._menu_measurement, "清除游标", ws.clear_all_cursors, display_only_shortcut="Esc"
+        )
+
+        self._menu_stats = command(
+            analysis_menu, "信号统计分析…", self.open_signal_stats_dialog, icon_name="table"
+        )
+
+        self._menu_ref_lines_sub = analysis_menu.addMenu("参考线")
+        self._menu_ref_lines_manage = command(
+            self._menu_ref_lines_sub, "管理参考线…", ws._on_ref_lines_btn_clicked, icon_name="ref-line"
+        )
+        self._menu_ref_lines_clear = command(
+            self._menu_ref_lines_sub, "清除全部参考线", ws.clear_all_ref_lines, icon_name="trash"
+        )
+        analysis_menu.addSeparator()
+        self._menu_cancel_task = command(
+            analysis_menu, "中止当前任务", self.cancel_current_task, icon_name="stop"
+        )
+
+        # ---- 5. 导出 ----
+        export_menu = bar.addMenu("导出")
+        self._top_menu_export = export_menu
+        command(export_menu, "批量导出设置…", lambda: self.switch_workspace("convert"), icon_name="sliders-h")
+        self._menu_start_export = command(
+            export_menu, "开始批量导出", self._start_export_from_menu, icon_name="export-up"
+        )
+        self._menu_open_output = command(
+            export_menu, "打开输出目录", self._open_last_output, icon_name="folder-open"
+        )
+        export_menu.addSeparator()
+        self._menu_window_export = export_menu.addMenu("时间窗口导出")
+        self._menu_window_export.addAction(ws._act_csv)
+        self._menu_window_export.addSeparator()
+        self._menu_export_view_batch = command(
+            self._menu_window_export, "按当前波形视野批量导出…", self._export_current_view_window_batch
+        )
+        self._menu_export_ab_batch = command(
+            self._menu_window_export, "按 A/B 游标区间批量导出…", self._export_ab_window_batch
+        )
+        export_menu.addSeparator()
+        export_menu.addAction(self.act_export_html)
+        export_menu.addSeparator()
+        self._menu_png_export = export_menu.addMenu("PNG 截图")
+        self._menu_png_export.addAction(ws._act_png)
+        self._menu_png_export.addAction(ws._act_copy_img)
+        self._menu_plot_exports = [ws._act_csv, ws._act_png, ws._act_copy_img]
+
+        # ---- 6. 视图 ----
+        view_menu = bar.addMenu("视图")
+        self._top_menu_view = view_menu
+        workspace_group = QActionGroup(self)
+        self._menu_workspaces = {
+            "preview": choice(view_menu, workspace_group, "波形分析", lambda: self.switch_workspace("preview"),
+                              ("Ctrl+1", "Alt+1")),
+            "convert": choice(view_menu, workspace_group, "批量导出", lambda: self.switch_workspace("convert"),
+                              ("Ctrl+2", "Alt+2")),
+        }
+        view_menu.addSeparator()
+
+        self._menu_tabs = view_menu.addMenu("标签页")
+        self._menu_new_tab = command(
+            self._menu_tabs, "新建视图标签页", self._shortcut_new_view_tab, ("Ctrl+T",), icon_name="plus"
+        )
+        self._menu_dup_tab = command(
+            self._menu_tabs, "复制当前标签页", lambda: self.duplicate_view_tab(self._active_tab_index)
+        )
+        self._menu_close_tab = command(
+            self._menu_tabs, "关闭当前标签页", self._shortcut_close_view_tab, ("Ctrl+W",)
+        )
+        self._menu_tabs.addSeparator()
+        self._menu_next_tab = command(
+            self._menu_tabs, "下一个标签页", self._on_ctrl_tab_shortcut, ("Ctrl+Tab",)
+        )
+        self._menu_prev_tab = command(
+            self._menu_tabs, "上一个标签页", self._on_ctrl_shift_tab_shortcut, ("Ctrl+Shift+Tab",)
+        )
+
+        self._menu_layout = view_menu.addMenu("波形布局")
+        layout_group = QActionGroup(self)
+        self._menu_layout_modes = {
+            mode: choice(self._menu_layout, layout_group, label, lambda m=mode: ws.apply_mode(m))
+            for label, mode in (("车道", "lanes"), ("同单位", "unit_lanes"),
+                                ("叠加多轴", "multi_axis"), ("单轴", "single_axis"))
+        }
+        self._menu_layout_modes["xy"] = choice(
+            self._menu_layout, layout_group, "X-Y 关系图", lambda: ws.set_x_mode("xy")
+        )
+        self._menu_layout.addSeparator()
+        self._menu_layout.addAction(ws._act_fit_all_m)
+        self._menu_layout.addAction(ws._act_fit_x_m)
+        self._menu_layout.addAction(ws._act_fit_y_m)
+        self._menu_layout.addSeparator()
+        self._menu_zoom_undo = command(
+            self._menu_layout, "撤销缩放", ws.btn_undo.click,
+            icon_name="undo", display_only_shortcut="Ctrl+Z",
+        )
+        self._menu_zoom_redo = command(
+            self._menu_layout, "重做缩放", ws.btn_redo.click,
+            icon_name="redo", display_only_shortcut="Ctrl+Y",
+        )
+        self._menu_equal_lanes = command(
+            self._menu_layout, "恢复等高泳道", ws._on_reset_lane_heights
+        )
+
+        self._menu_panels = view_menu.addMenu("面板显示")
+        self._menu_sidebar = command(
+            self._menu_panels, "左侧数据源栏", self._toggle_preview_sidebar, ("Ctrl+B",)
+        )
+        self._menu_sidebar.setCheckable(True)
+        self._menu_legend = command(
+            self._menu_panels, "右侧属性与图例栏", ws.btn_legend.click
+        )
+        self._menu_legend.setCheckable(True)
+        self._menu_live_readouts = command(
+            self._menu_panels, "实时读数栏",
+            lambda: ws.set_live_readouts_expanded(not ws.is_live_readouts_expanded()),
+        )
+        self._menu_live_readouts.setCheckable(True)
+        self._menu_minimap = command(
+            self._menu_panels, "底部概览缩略条",
+            lambda: ws.set_minimap_visible(not ws.is_minimap_visible()),
+        )
+        self._menu_minimap.setCheckable(True)
+        self._menu_panels.addSeparator()
+        self._menu_popout_legend = command(
+            self._menu_panels, "弹出独立图例浮窗", self._toggle_popout_legend_from_menu,
+            icon_name="popout",
+        )
+        self._menu_popout_legend.setCheckable(True)
+        self._menu_popout_axis = command(
+            self._menu_panels, "弹出坐标轴与视图浮窗", self._toggle_popout_axis_from_menu,
+            icon_name="popout",
+        )
+        self._menu_popout_axis.setCheckable(True)
+        self._menu_panels.addSeparator()
+        self._menu_maximize = command(
+            self._menu_panels, "最大化波形画布", self._toggle_plot_maximize,
+            display_only_shortcut="M",
+        )
+        self._menu_maximize.setCheckable(True)
+
+        view_menu.addSeparator()
+        theme_menu = view_menu.addMenu("外观主题")
+        self._menu_theme_sub = theme_menu
+        theme_group = QActionGroup(self)
+        self._menu_themes = {
+            mode: choice(theme_menu, theme_group, label, lambda m=mode: self.set_theme_mode(m))
+            for label, mode in (("浅色主题", theme_tokens.LIGHT_MODE), ("深色主题", theme_tokens.DARK_MODE))
+        }
+
+        # ---- 7. 工具 ----
+        tools_menu = bar.addMenu("工具")
+        self._top_menu_tools = tools_menu
+        tools_menu.addAction(self.act_settings)
+        tools_menu.addSeparator()
+        self._menu_language = tools_menu.addMenu("语言")
+        lang_group = QActionGroup(self)
+        self._menu_languages = {
+            "auto": choice(self._menu_language, lang_group, "跟随系统", lambda: self.set_language_mode("auto")),
+            "zh": choice(self._menu_language, lang_group, "简体中文", lambda: self.set_language_mode("zh"), i18n_skip=True),
+            "en": choice(self._menu_language, lang_group, "English", lambda: self.set_language_mode("en"), i18n_skip=True),
+        }
+        self._menu_cache = tools_menu.addMenu("缓存管理")
+        self._menu_cache_usage = self._menu_cache.addAction("缓存占用：—")
+        self._menu_cache_usage.setEnabled(False)
+        self._menu_cache.addSeparator()
+        self._menu_clear_cache = command(
+            self._menu_cache, "清理预览缓存", self._on_settings_clear_cache, icon_name="trash"
+        )
+        command(self._menu_cache, "缓存目录与上限设置…", self.open_settings_dialog, icon_name="gear")
+
+        self._menu_diagnostics = tools_menu.addMenu("日志与诊断")
+        self._menu_diagnostics.addAction(self.act_open_logs)
+        command(self._menu_diagnostics, "打开配置目录", self.open_config_dir, icon_name="folder-open")
+        self._menu_diagnostics.addSeparator()
+        command(self._menu_diagnostics, "复制诊断信息", self._on_copy_diagnostics)
+
+        # ---- 8. 帮助 ----
+        help_menu = bar.addMenu("帮助")
+        self._top_menu_help = help_menu
+        self._menu_shortcuts = command(help_menu, "快捷键速查…", self.open_shortcuts_dialog, ("F1", "Ctrl+/"))
+        help_menu.addSeparator()
+        self._menu_check_updates = command(help_menu, "检查更新…", self.check_for_updates)
+        command(help_menu, "GitHub 项目主页 ↗", self._on_open_github, icon_name="link")
+        help_menu.addSeparator()
+        self._menu_about = command(help_menu, "关于 Fast BLF Converter…", self.open_about_dialog)
+
+        for menu in (
+            file_menu, self._preset_menu, self._menu_quick_presets, self._menu_manage_presets,
+            data_menu, self._menu_signal_filter, selection_menu,
+            analysis_menu, self._menu_computed_sub, self._menu_computed_list,
+            self._menu_measurement, self._menu_ref_lines_sub,
+            export_menu, self._menu_window_export, self._menu_png_export,
+            view_menu, self._menu_tabs, self._menu_layout, self._menu_panels, theme_menu,
+            tools_menu, self._menu_language, self._menu_cache, self._menu_diagnostics,
+            help_menu, ws._export_menu,
+        ):
+            menu.aboutToShow.connect(self._sync_command_menu_state)
+            for act in menu.actions():
+                if not act.shortcut().isEmpty():
+                    act.setShortcutVisibleInContextMenu(True)
+
+    def _shortcut_new_view_tab(self) -> None:
+        if self._workspace_mode == "preview":
+            self.create_view_tab()
+
+    def _shortcut_close_view_tab(self) -> None:
+        if self._workspace_mode == "preview" and len(self._view_tabs) > 1:
+            self.close_view_tab(self._active_tab_index)
+
+    def _toggle_popout_legend_from_menu(self) -> None:
+        ws = self.preview_workspace
+        if ws.legend_popover.isVisible():
+            ws.legend_popover.hide()
+        else:
+            ws.popout_legend_panel()
+
+    def _toggle_popout_axis_from_menu(self) -> None:
+        ws = self.preview_workspace
+        if ws.view_popover.isVisible():
+            ws.view_popover.hide()
+        else:
+            ws.popout_axis_panel()
+
+    def _export_current_view_window_batch(self) -> None:
+        if not self.preview_workspace.has_data():
+            self._notify("请先在波形视图加载数据后再填入视窗范围", level="info", toast=True, duration_ms=2600)
+            return
+        self._fill_time_range_from_view()
+        self.switch_workspace("convert")
+
+    def _export_ab_window_batch(self) -> None:
+        canvas = self.preview_workspace.canvas
+        if not self.preview_workspace.has_data() or getattr(canvas, "_cursor_a", None) is None or getattr(canvas, "_cursor_b", None) is None:
+            self._notify("请先在波形视图开启并放置 A/B 双游标", level="info", toast=True, duration_ms=2600)
+            return
+        self._fill_time_range_from_ab()
+        self.switch_workspace("convert")
+
+    def build_signal_stats_dialog(self) -> SignalStatsDialog:
+        ws = self.preview_workspace
+        rows = ws.signal_stats_rows()
+        win_lbl = ws.canvas.window_label() if hasattr(ws.canvas, "window_label") else ""
+        return SignalStatsDialog(rows, window_label=win_lbl, parent=self)
+
+    def open_signal_stats_dialog(self) -> None:
+        """打开信号统计汇总弹窗（复用波形画布已计算统计值）。"""
+        if not self.preview_workspace.has_data():
+            self._notify("请先加载波形数据后再查看统计分析", level="info", toast=True)
+            return
+        if self.quiet_dialogs:
+            return
+        dlg = self.build_signal_stats_dialog()
+        dlg.exec()
+
+    def _build_about_info(self) -> dict:
+        py_ver = sys.version.split()[0]
+        try:
+            import PySide6 as _ps6
+            qt_ver = getattr(_ps6, "__version__", "—")
+        except Exception:  # noqa: BLE001
+            qt_ver = "—"
+        kernel_ver = core.version() if (KERNEL_READY and core is not None) else "—"
+        return {
+            "version": app_version(),
+            "kernel_version": kernel_ver,
+            "kernel_ready": bool(KERNEL_READY),
+            "python_version": py_ver,
+            "qt_version": qt_ver,
+            "platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
+            "github_url": GITHUB_REPO_URL,
+        }
+
+    def build_about_dialog(self) -> AboutDialog:
+        return AboutDialog(
+            self._build_about_info(),
+            on_copy_diagnostics=self._on_copy_diagnostics,
+            on_open_github=self._on_open_github,
+            on_check_updates=self.check_for_updates,
+            parent=self,
+        )
+
+    def open_about_dialog(self) -> None:
+        """打开关于软件弹窗。"""
+        if self.quiet_dialogs:
+            return
+        dlg = self.build_about_dialog()
+        dlg.exec()
+
+    def _rebuild_quick_presets_submenu(self) -> None:
+        menu = getattr(self, "_menu_quick_presets", None)
+        if menu is None:
+            return
+        menu.clear()
+        try:
+            presets, _skipped = preset_store.scan_presets()
+        except Exception:  # noqa: BLE001
+            presets = []
+        if not presets:
+            empty = menu.addAction(i18n.tr("（暂无已保存配置）"))
+            empty.setEnabled(False)
+            return
+        for preset in presets[:18]:
+            act = menu.addAction(preset.name)
+            act.setProperty("i18nSkip", True)
+            act.setCheckable(True)
+            act.setChecked(preset.name == self.current_preset_name)
+            act.triggered.connect(lambda _c=False, p=preset: self.apply_preset(p))
+
+    def _rebuild_computed_signals_submenu(self) -> None:
+        menu = getattr(self, "_menu_computed_list", None)
+        if menu is None:
+            return
+        menu.clear()
+        specs = self.preview_workspace.computed_specs() if hasattr(self, "preview_workspace") else []
+        if not specs:
+            empty = menu.addAction(i18n.tr("（暂无计算信号）"))
+            empty.setEnabled(False)
+            return
+        for spec in specs:
+            label = f"ƒ {spec.name}" + (f" [{spec.unit}]" if spec.unit else "")
+            act = menu.addAction(label)
+            act.setProperty("i18nSkip", True)
+            act.triggered.connect(
+                lambda _c=False, k=spec.key: self._open_computed_signal_dialog(existing_key=k)
+            )
+
+    def _remove_active_workspace_files(self) -> None:
+        if self._workspace_mode == "preview":
+            self._remove_selected_preview_blf()
+        else:
+            self.remove_selected_files()
+
+    def _start_export_from_menu(self) -> None:
+        self.switch_workspace("convert")
+        self.start_convert()
+
+    def _sync_command_menu_state(self) -> None:
+        """菜单打开时从当前工作区取选中、任务和可用状态。"""
+        ws = self.preview_workspace
+        preview = self._workspace_mode == "preview"
+        locked = self._is_export_or_preview_busy()
+        selected_files = self.blf_side_list.selectedItems() if preview else self.file_tree.selectedItems()
+        self._menu_remove_file.setEnabled(bool(selected_files) and not locked)
+        self._menu_clear_files.setEnabled(self.btn_blf_side_clear.isEnabled())
+        self._sync_blf_more_menu_state()
+
+        # 配置快速加载子菜单
+        self._rebuild_quick_presets_submenu()
+
+        # 数据菜单状态
+        self._menu_add_dbc.setEnabled(self.preview_btn_add_dbc.isEnabled())
+        for action, button, running, start, stop in (
+            (self._menu_parse_blf, self.btn_blf_parse_toggle, self._is_blf_scanning(),
+             "解析 BLF 文件", "停止解析 BLF"),
+            (self._menu_parse_dbc, self.preview_btn_rescan, self._is_dbc_parsing(),
+             "解析 DBC 信号", "停止解析 DBC"),
+        ):
+            title = stop if running else start
+            action.setProperty("_i18n_text", title)
+            action.setText(i18n.tr(title))
+            action.setEnabled(button.isEnabled())
+        cur_filter = self.signal_proxy.filter_mode
+        for mode, act in self._menu_dbc_filters.items():
+            act.setChecked(mode is cur_filter)
+
+        # 分析菜单状态
+        self._menu_computed.setEnabled(bool(self._sig_item_by_key) and not locked)
+        self._rebuild_computed_signals_submenu()
+        self._menu_quick_add.setEnabled(preview and ws.has_data() and not locked)
+        plot_ready = preview and ws.has_data() and not locked
+        self._menu_measurement.setEnabled(plot_ready)
+        self._menu_single_cursor.setChecked(ws.btn_single_cursor.isChecked())
+        self._menu_ab_cursor.setChecked(ws.btn_ab.isChecked())
+        self._menu_clear_cursors.setEnabled(plot_ready and ws.has_active_cursors())
+        self._menu_stats.setEnabled(ws.has_data() and not locked)
+        self._menu_ref_lines_sub.setEnabled(plot_ready)
+        self._menu_ref_lines_clear.setEnabled(plot_ready and bool(ws.canvas.reference_lines()))
+        self._menu_cancel_task.setEnabled(self.btn_cancel_task.isEnabled() and self._is_busy())
+
+        # 导出菜单状态
+        self._menu_start_export.setEnabled(self.act_preview.isEnabled())
+        self._menu_open_output.setEnabled(bool(self._last_output_path and os.path.exists(self._last_output_path)))
+        for action in self._menu_plot_exports:
+            action.setEnabled(plot_ready)
+        self._menu_export_view_batch.setEnabled(ws.has_data() and not locked)
+        ab_ready = bool(
+            ws.has_data()
+            and getattr(ws.canvas, "_cursor_a", None) is not None
+            and getattr(ws.canvas, "_cursor_b", None) is not None
+            and not locked
+        )
+        self._menu_export_ab_batch.setEnabled(ab_ready)
+
+        # 视图菜单状态
+        self._sync_workspace_menu_state()
+        self._menu_tabs.setEnabled(preview)
+        self._menu_dup_tab.setEnabled(preview)
+        self._menu_close_tab.setEnabled(preview and len(self._view_tabs) > 1)
+        self._menu_next_tab.setEnabled(preview and len(self._view_tabs) > 1)
+        self._menu_prev_tab.setEnabled(preview and len(self._view_tabs) > 1)
+
+        self._menu_layout.setEnabled(preview)
+        layout = "xy" if ws.x_mode() == "xy" else ws.canvas.mode
+        for mode, action in self._menu_layout_modes.items():
+            action.setChecked(mode == layout)
+        self._menu_zoom_undo.setEnabled(plot_ready and ws.btn_undo.isEnabled())
+        self._menu_zoom_redo.setEnabled(plot_ready and ws.btn_redo.isEnabled())
+        self._menu_equal_lanes.setEnabled(
+            plot_ready and ws.x_mode() == "time" and ws.canvas.has_custom_lane_heights()
+        )
+
+        self._menu_legend.setEnabled(preview)
+        self._menu_legend.setChecked(ws.btn_legend.isChecked())
+        self._menu_live_readouts.setEnabled(plot_ready)
+        self._menu_live_readouts.setChecked(ws.is_live_readouts_expanded())
+        self._menu_minimap.setEnabled(plot_ready)
+        self._menu_minimap.setChecked(ws.is_minimap_visible())
+        self._menu_popout_legend.setEnabled(preview)
+        self._menu_popout_legend.setChecked(ws.legend_popover.isVisible())
+        self._menu_popout_axis.setEnabled(preview)
+        self._menu_popout_axis.setChecked(ws.view_popover.isVisible())
+        self._menu_maximize.setEnabled(preview)
+        self._menu_maximize.setChecked(self._plot_maximized)
+        self._menu_themes[theme_tokens.get_mode()].setChecked(True)
+
+        # 工具与帮助菜单状态
+        pref_lang = i18n.get_language_pref()
+        for key, act in self._menu_languages.items():
+            act.setChecked(key == pref_lang)
+        try:
+            raw_dir = self.preview_cache_dir or None
+            total_bytes, count = preset_store.cache_dir_usage(raw_dir)
+            zh_usage = f"缓存占用：{human_size(total_bytes)}（{count} 个目录）"
+            self._menu_cache_usage.setProperty("_i18n_text", zh_usage)
+            self._menu_cache_usage.setText(i18n.tr(zh_usage))
+            self._menu_clear_cache.setEnabled(count > 0 and not locked)
+        except Exception:  # noqa: BLE001
+            pass
+        self._menu_check_updates.setEnabled(not (self._update_worker and self._update_worker.isRunning()))
+
+    def _sync_workspace_menu_state(self) -> None:
+        if hasattr(self, "_menu_workspaces"):
+            self._menu_workspaces[self._workspace_mode].setChecked(True)
+            self._menu_sidebar.setEnabled(self._workspace_mode == "preview")
+            self._menu_sidebar.setChecked(self._preview_sidebar_open)
 
     def _build_compat_mirrors(self) -> None:
         """隐藏同步镜像控件：保留全部自检与回归契约，同时界面零底栏、零持久化进度卡片。"""
@@ -870,7 +1460,7 @@ class MainWindow(QMainWindow):
         self.signal_view.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
 
     def _build_global_top_bar(self, parent: QWidget) -> QFrame:
-        """v1.0 唯一单行 46px 架构顶栏：数据源胶囊 + 预设 + 多视图标签 + 模式切换 + 输出出口。"""
+        """工作区快捷工具栏：数据源、当前预设、多视图标签、模式切换与主要操作。"""
         bar = QFrame(parent)
         bar.setObjectName("globalTopBar")
         bar.setFixedHeight(self._TOP_BAR_HEIGHT)
@@ -886,18 +1476,19 @@ class MainWindow(QMainWindow):
         row.addWidget(self.brand_mark, 0)
 
         self.btn_source_pill = QToolButton(bar)
-        self.btn_source_pill.setObjectName("sourcePillBtn")
-        self.btn_source_pill.setIcon(ui_icons.icon("drawer", size=14))
-        self.btn_source_pill.setIconSize(QSize(14, 14))
-        self.btn_source_pill.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_source_pill.setObjectName("sidebarToggleBtn")
+        self.btn_source_pill.setIcon(
+            ui_icons.icon("panel-left-filled" if self._preview_sidebar_open else "panel-left", size=16)
+        )
+        self.btn_source_pill.setIconSize(QSize(16, 16))
+        self.btn_source_pill.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.btn_source_pill.setCheckable(True)
         self.btn_source_pill.setChecked(self._preview_sidebar_open)
         self.btn_source_pill.setText("数据源")
-        self.btn_source_pill.setFixedHeight(29)
-        self.btn_source_pill.setMaximumWidth(280)
+        self.btn_source_pill.setFixedSize(28, 28)
         self.btn_source_pill.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_source_pill.setToolTip("展开或收起数据源与信号库（Ctrl+B / Ctrl+K）")
-        row.addWidget(self.btn_source_pill, 0)
+        row.addWidget(self.btn_source_pill, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.lbl_convert_title = QLabel("批量导出", bar)
         self.lbl_convert_title.setObjectName("panelTitle")
@@ -917,9 +1508,10 @@ class MainWindow(QMainWindow):
         self.btn_presets.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.btn_presets.setMenu(self._preset_menu)
         self.btn_presets.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_presets.setFixedHeight(29)
+        self.btn_presets.setFixedHeight(28)
+        self.btn_presets.setVisible(False)
         self.btn_presets.setToolTip("保存 / 加载 / 导入 / 导出 / 删除配置预设")
-        row.addWidget(self.btn_presets, 0)
+        row.addWidget(self.btn_presets, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._topbar_tabs_sep = QFrame(bar)
         self._topbar_tabs_sep.setObjectName("topBarDivider")
@@ -947,7 +1539,8 @@ class MainWindow(QMainWindow):
         self._topbar_preview_actions_layout = QHBoxLayout(self._topbar_preview_actions)
         self._topbar_preview_actions_layout.setContentsMargins(0, 0, 0, 0)
         self._topbar_preview_actions_layout.setSpacing(6)
-        row.addWidget(self._topbar_preview_actions, 0)
+        self._topbar_preview_actions_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(self._topbar_preview_actions, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.btn_update_badge = QToolButton(bar)
         self.btn_update_badge.setObjectName("updateBadgePill")
@@ -971,7 +1564,7 @@ class MainWindow(QMainWindow):
         self.btn_theme.setFixedSize(28, 28)
         self.btn_theme.setCursor(Qt.CursorShape.PointingHandCursor)
         self._sync_theme_button()
-        row.addWidget(self.btn_theme, 0)
+        self.btn_theme.hide()
 
         self.btn_settings = QToolButton(bar)
         self.btn_settings.setObjectName("topIconBtn")
@@ -1029,21 +1622,22 @@ class MainWindow(QMainWindow):
         ws.tab_strip.setVisible(True)
 
         ws.btn_start_preview.setParent(self._topbar_preview_actions)
-        ws.btn_start_preview.setFixedHeight(29)
+        ws.btn_start_preview.setFixedHeight(28)
         ws.btn_start_preview.setMinimumWidth(84)
-        self._topbar_preview_actions_layout.addWidget(ws.btn_start_preview, 0)
+        self._topbar_preview_actions_layout.addWidget(ws.btn_start_preview, 0, Qt.AlignmentFlag.AlignVCenter)
 
         ws.btn_cancel_preview.setParent(self._topbar_preview_actions)
         ws.btn_cancel_preview.setFixedSize(28, 28)
-        self._topbar_preview_actions_layout.addWidget(ws.btn_cancel_preview, 0)
+        self._topbar_preview_actions_layout.addWidget(ws.btn_cancel_preview, 0, Qt.AlignmentFlag.AlignVCenter)
 
         ws.btn_export.setParent(self._topbar_preview_actions)
         ws.btn_export.setObjectName("topExportBtn")
-        ws.btn_export.setFixedHeight(29)
-        self._topbar_preview_actions_layout.addWidget(ws.btn_export, 0)
+        ws.btn_export.setFixedHeight(28)
+        self._topbar_preview_actions_layout.addWidget(ws.btn_export, 0, Qt.AlignmentFlag.AlignVCenter)
 
         ws.btn_legend.setParent(self._topbar_preview_actions)
-        self._topbar_preview_actions_layout.addWidget(ws.btn_legend, 0)
+        ws.btn_legend.setFixedSize(28, 28)
+        self._topbar_preview_actions_layout.addWidget(ws.btn_legend, 0, Qt.AlignmentFlag.AlignVCenter)
 
     def _build_preview_page(self, parent: QWidget) -> QWidget:
         """预览工作区：左右可拖拽分栏；左侧为 BLF 文件 / DBC 信号 / 已选信号 三段可拖拽竖分栏。"""
@@ -1109,12 +1703,12 @@ class MainWindow(QMainWindow):
         self.btn_blf_accordion_add.setObjectName("blfPrimaryAddBtn")
         self.btn_blf_accordion_add.setIcon(ui_icons.icon("folder-plus", size=13))
         self.btn_blf_accordion_add.setIconSize(QSize(13, 13))
-        self.btn_blf_accordion_add.setFixedHeight(24)
+        self.btn_blf_accordion_add.setFixedHeight(26)
         self.btn_blf_accordion_add.setMinimumWidth(0)
         self.btn_blf_accordion_add.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self.btn_blf_accordion_add.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_blf_accordion_add.setToolTip("选择多个 .blf 文件加入队列（Ctrl+O），或直接拖入窗口")
-        bh_row.addWidget(self.btn_blf_accordion_add, 0)
+        bh_row.addWidget(self.btn_blf_accordion_add, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.btn_blf_parse_toggle = QToolButton(blf_head)
         self.btn_blf_parse_toggle.setObjectName("parseToggleBtn")
@@ -1245,12 +1839,12 @@ class MainWindow(QMainWindow):
         self.preview_btn_add_dbc.setObjectName("dbcQuickAddBtn")
         self.preview_btn_add_dbc.setIcon(ui_icons.icon("file-dbc", size=14))
         self.preview_btn_add_dbc.setIconSize(QSize(14, 14))
-        self.preview_btn_add_dbc.setFixedHeight(24)
+        self.preview_btn_add_dbc.setFixedHeight(26)
         self.preview_btn_add_dbc.setMinimumWidth(0)
         self.preview_btn_add_dbc.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self.preview_btn_add_dbc.setCursor(Qt.CursorShape.PointingHandCursor)
         self.preview_btn_add_dbc.setToolTip("快速为当前选中通道（或首个未绑定通道）添加 DBC 文件")
-        dh_row.addWidget(self.preview_btn_add_dbc, 0)
+        dh_row.addWidget(self.preview_btn_add_dbc, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.preview_btn_rescan = QToolButton(dbc_head)
         self.preview_btn_rescan.setObjectName("parseToggleBtn")
@@ -1424,7 +2018,7 @@ class MainWindow(QMainWindow):
         self.btn_add_blf_dashed.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_add_blf_dashed.setFixedHeight(26)
         self.btn_add_blf_dashed.setToolTip("选择 .blf / .dat 文件或直接拖入列表（Ctrl+O）")
-        qh_row.addWidget(self.btn_add_blf_dashed, 0)
+        qh_row.addWidget(self.btn_add_blf_dashed, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.btn_queue_parse_toggle = QToolButton(q_head)
         self.btn_queue_parse_toggle.setObjectName("parseToggleBtn")
@@ -1434,7 +2028,7 @@ class MainWindow(QMainWindow):
         self.btn_queue_parse_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_queue_parse_toggle.setToolTip("扫描文件队列")
         self.btn_queue_parse_toggle.setEnabled(False)
-        qh_row.addWidget(self.btn_queue_parse_toggle, 0)
+        qh_row.addWidget(self.btn_queue_parse_toggle, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.btn_queue_remove = QToolButton(q_head)
         self.btn_queue_remove.setObjectName("panelActionBtn")
@@ -1444,7 +2038,7 @@ class MainWindow(QMainWindow):
         self.btn_queue_remove.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_queue_remove.setToolTip("移除选中文件（Delete）")
         self.btn_queue_remove.setEnabled(False)
-        qh_row.addWidget(self.btn_queue_remove, 0)
+        qh_row.addWidget(self.btn_queue_remove, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._queue_menu = QMenu(self)
         q_sort_sub = self._queue_menu.addMenu(ui_icons.icon("sliders-h", size=13), "排序方式")
@@ -2650,6 +3244,10 @@ class MainWindow(QMainWindow):
             self._topbar_tabs_sep.setVisible(is_preview)
         if hasattr(self, "_topbar_preview_actions"):
             self._topbar_preview_actions.setVisible(is_preview)
+        if hasattr(self, "_menu_remove_file"):
+            self._sync_command_menu_state()
+        else:
+            self._sync_workspace_menu_state()
 
     def _sync_blf_more_menu_state(self) -> None:
         if hasattr(self, "_act_blf_more_remove"):
@@ -2688,6 +3286,21 @@ class MainWindow(QMainWindow):
             self._notify(i18n.tr("左侧栏已取消固定：点击曲线区域将自动收起"), level="info", toast=False)
         else:
             self._notify(i18n.tr("左侧栏已固定"), level="info", toast=False)
+
+    def _on_pin_right_sidebar_toggled(self, pinned: bool) -> None:
+        self._right_sidebar_pinned = bool(pinned)
+        theme_tokens.save_ui_prefs({"right_sidebar_pinned": self._right_sidebar_pinned})
+        if not self._right_sidebar_pinned:
+            if (
+                self._workspace_mode == "preview"
+                and hasattr(self, "preview_workspace")
+                and self.preview_workspace.is_legend_visible()
+                and self.preview_workspace.has_data()
+            ):
+                self.preview_workspace.set_legend_visible(False)
+            self._notify(i18n.tr("右侧栏已取消固定：点击曲线区域将自动收起"), level="info", toast=False)
+        else:
+            self._notify(i18n.tr("右侧栏已固定"), level="info", toast=False)
 
     def _update_sidebar_compact_headers(self, width: int | None = None) -> None:
         """左侧栏变窄时自动精简「+ 添加」「+ 添加 DBC」文案，防止按钮/气泡被裁切。"""
@@ -2877,18 +3490,20 @@ class MainWindow(QMainWindow):
             if cur_w >= 220:
                 self._preview_sidebar_width = cur_w
         self._preview_sidebar_open = bool(is_open)
+        if hasattr(self, "_menu_remove_file"):
+            self._sync_command_menu_state()
+        else:
+            self._sync_workspace_menu_state()
         if hasattr(self, "btn_source_pill"):
             self.btn_source_pill.blockSignals(True)
             try:
                 self.btn_source_pill.setChecked(self._preview_sidebar_open)
             finally:
                 self.btn_source_pill.blockSignals(False)
-            pal = theme_tokens.current()
             self.btn_source_pill.setIcon(
                 ui_icons.icon(
-                    "drawer",
-                    size=14,
-                    color=pal.icon_on_primary if self._preview_sidebar_open else None,
+                    "panel-left-filled" if self._preview_sidebar_open else "panel-left",
+                    size=16,
                 )
             )
         if self._preview_sidebar_open and self._plot_maximized:
@@ -3056,14 +3671,15 @@ class MainWindow(QMainWindow):
         self.act_export_config.setIcon(ui_icons.icon("download"))
         self.act_settings.setIcon(ui_icons.icon("gear"))
         self.act_open_logs.setIcon(ui_icons.icon("terminal"))
+        for act, icon_name in getattr(self, "_menu_icon_bindings", ()):
+            act.setIcon(ui_icons.icon(icon_name, size=14))
         self.btn_presets.setIcon(ui_icons.icon("bookmark", size=14))
         self.btn_settings.setIcon(ui_icons.icon("gear", size=15))
         if hasattr(self, "btn_source_pill"):
             self.btn_source_pill.setIcon(
                 ui_icons.icon(
-                    "drawer",
-                    size=14,
-                    color=pal.icon_on_primary if self._preview_sidebar_open else None,
+                    "panel-left-filled" if self._preview_sidebar_open else "panel-left",
+                    size=16,
                 )
             )
         if hasattr(self, "btn_pin_sidebar"):
@@ -3238,6 +3854,11 @@ class MainWindow(QMainWindow):
         self.preview_workspace.no_cache_requested.connect(self._on_preview_no_cache)
         self.preview_workspace.ref_line_deleted.connect(self._on_ref_line_deleted)
         self.preview_workspace.new_computed_requested.connect(lambda: self._open_computed_signal_dialog(None))
+        self.preview_workspace.computed_edit_requested.connect(self._open_computed_signal_dialog)
+        self.preview_workspace.computed_delete_requested.connect(self._delete_computed_signal)
+        self.preview_workspace.remove_signals_requested.connect(self._on_selected_remove_requested)
+        self.preview_workspace.set_right_sidebar_pinned(self._right_sidebar_pinned, emit=False)
+        self.preview_workspace.right_sidebar_pin_changed.connect(self._on_pin_right_sidebar_toggled)
 
         ts = self.preview_workspace.tab_strip
         ts.set_tabs([t.title for t in self._view_tabs], self._active_tab_index)
@@ -3359,45 +3980,11 @@ class MainWindow(QMainWindow):
         self.btn_settings_cfg.clicked.connect(self.open_config_dir)
 
     def _setup_shortcuts(self) -> None:
-        """高频操作快捷键：F5 解析、Ctrl+F 聚焦搜索、Ctrl+B 折叠侧栏、Ctrl+1/2 切模式、Ctrl+Enter 转换。"""
-        sc_parse = QShortcut(QKeySequence("F5"), self)
-        sc_parse.activated.connect(lambda: self.start_parse_signals() if self.btn_parse.isEnabled() else None)
-        sc_search = QShortcut(QKeySequence("Ctrl+F"), self)
-        sc_search.activated.connect(self._focus_search_edit)
-        sc_quick_k = QShortcut(QKeySequence("Ctrl+K"), self)
-        sc_quick_k.activated.connect(self._focus_search_edit)
+        """高频操作快捷键（其余快捷键由顶部菜单 QAction 统一承载，避免重复绑定冲突）。"""
         sc_convert = QShortcut(QKeySequence("Ctrl+Return"), self)
         sc_convert.activated.connect(self._on_primary_action_shortcut)
         sc_convert_enter = QShortcut(QKeySequence("Ctrl+Enter"), self)
         sc_convert_enter.activated.connect(self._on_primary_action_shortcut)
-        sc_sidebar = QShortcut(QKeySequence("Ctrl+B"), self)
-        sc_sidebar.activated.connect(
-            lambda: self._toggle_preview_sidebar() if self._workspace_mode == "preview" else None)
-        sc_prev_1 = QShortcut(QKeySequence("Ctrl+1"), self)
-        sc_prev_1.activated.connect(lambda: self.switch_workspace("preview", animate=True))
-        sc_conv_2 = QShortcut(QKeySequence("Ctrl+2"), self)
-        sc_conv_2.activated.connect(lambda: self.switch_workspace("convert", animate=True))
-        sc_alt_1 = QShortcut(QKeySequence("Alt+1"), self)
-        sc_alt_1.activated.connect(lambda: self.switch_workspace("preview", animate=True))
-        sc_alt_2 = QShortcut(QKeySequence("Alt+2"), self)
-        sc_alt_2.activated.connect(lambda: self.switch_workspace("convert", animate=True))
-        sc_tab = QShortcut(QKeySequence("Ctrl+Tab"), self)
-        sc_tab.activated.connect(self._on_ctrl_tab_shortcut)
-        sc_prev_tab = QShortcut(QKeySequence("Ctrl+Shift+Tab"), self)
-        sc_prev_tab.activated.connect(self._on_ctrl_shift_tab_shortcut)
-        sc_new_tab = QShortcut(QKeySequence("Ctrl+T"), self)
-        sc_new_tab.activated.connect(
-            lambda: self.create_view_tab() if self._workspace_mode == "preview" else None
-        )
-        sc_close_tab = QShortcut(QKeySequence("Ctrl+W"), self)
-        sc_close_tab.activated.connect(
-            lambda: self.close_view_tab(self._active_tab_index)
-            if (self._workspace_mode == "preview" and len(self._view_tabs) > 1) else None
-        )
-        sc_help_f1 = QShortcut(QKeySequence("F1"), self)
-        sc_help_f1.activated.connect(self.open_shortcuts_dialog)
-        sc_help_slash = QShortcut(QKeySequence("Ctrl+/"), self)
-        sc_help_slash.activated.connect(self.open_shortcuts_dialog)
 
     def open_shortcuts_dialog(self) -> None:
         """打开快捷键与操作速查弹窗。"""
@@ -3921,8 +4508,6 @@ class MainWindow(QMainWindow):
             self._update_sidebar_compact_headers(self.preview_sidebar.width())
         elif (
             etype == QEvent.Type.MouseButtonPress
-            and not self._sidebar_pinned
-            and self._preview_sidebar_open
             and self._workspace_mode == "preview"
             and hasattr(self, "preview_workspace")
             and watched in (
@@ -3932,7 +4517,10 @@ class MainWindow(QMainWindow):
                 getattr(self.preview_workspace.scroll, "viewport", lambda: None)(),
             )
         ):
-            self._set_preview_sidebar_open(False, animate=True)
+            if not self._sidebar_pinned and self._preview_sidebar_open:
+                self._set_preview_sidebar_open(False, animate=True)
+            if not self._right_sidebar_pinned and self.preview_workspace.is_legend_visible():
+                self.preview_workspace.set_legend_visible(False)
         return super().eventFilter(watched, event)
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
@@ -4179,6 +4767,7 @@ class MainWindow(QMainWindow):
             self.btn_presets.setText(f"配置 · {self.current_preset_name} ▾")
         else:
             self.btn_presets.setText("配置 ▾")
+        self.btn_presets.setVisible(bool(self.current_preset_name))
 
     def _sync_blf_selection_buttons(self) -> None:
         """同步 BLF 批量移除按钮的可用状态与选中数量提示（解析中同样支持删除）。"""
@@ -6479,7 +7068,77 @@ class MainWindow(QMainWindow):
         self.signal_proxy.set_keyword(self.search_edit.text())
         self._refresh_dbc_filter_view()
 
+    def _backfill_observed_frames_from_stats(self, stats_items: list[dict] | None) -> bool:
+        """把预览会话已实际观测到样本的报文计数回写到信号树，避免未手动扫描 BLF 时「有数据」筛选为空。"""
+        if not stats_items:
+            return False
+        counts_by_msg: dict[tuple[int, str], int] = {}
+        for item in stats_items:
+            if not isinstance(item, dict):
+                continue
+            cnt = int(item.get("count") or 0)
+            if cnt <= 0:
+                t_arr = item.get("t")
+                if isinstance(t_arr, (list, tuple)):
+                    cnt = len(t_arr)
+            if cnt <= 0:
+                continue
+            ch = item.get("channel")
+            msg = str(item.get("message") or "").strip()
+            if (ch is None or not msg) and item.get("key"):
+                parts = str(item.get("key") or "").split("/", 2)
+                if len(parts) == 3 and parts[0].startswith("ch") and parts[0][2:].isdigit():
+                    ch = int(parts[0][2:])
+                    msg = parts[1]
+            if ch is None or not msg:
+                continue
+            mkey = (int(ch), msg)
+            if cnt > counts_by_msg.get(mkey, 0):
+                counts_by_msg[mkey] = cnt
+        if not counts_by_msg:
+            return False
+        updated = False
+        for row in range(self.signal_model.rowCount()):
+            ch_item = self.signal_model.item(row)
+            if ch_item is None:
+                continue
+            ch_val = ch_item.data(CH_ROLE)
+            if ch_val is None:
+                continue
+            ch_int = int(ch_val)
+            for msg_item in self._iter_messages(ch_item):
+                mname = str(msg_item.data(MSG_ROLE) or "")
+                obs = counts_by_msg.get((ch_int, mname), 0)
+                if obs > 0 and int(msg_item.data(MSG_FRAMES_ROLE) or 0) <= 0:
+                    msg_item.setData(obs, MSG_FRAMES_ROLE)
+                    msg_item.setData(f"{obs:,}", RIGHT_FRAMES_ROLE)
+                    updated = True
+        for (ch_int, mname), obs in counts_by_msg.items():
+            ch_info = self.channel_summary.get(str(ch_int))
+            if isinstance(ch_info, dict):
+                for m in ch_info.get("messages") or []:
+                    if isinstance(m, dict) and str(m.get("name") or "") == mname:
+                        if int(m.get("frame_count") or 0) <= 0:
+                            m["frame_count"] = obs
+        if updated and self.signal_proxy.filter_mode is DbcFilterMode.HAS_DATA:
+            self.signal_proxy._refilter()  # noqa: SLF001
+        return updated
+
+    def _backfill_observed_frames_from_preview(self) -> bool:
+        ws = getattr(self, "preview_workspace", None)
+        if ws is None or not ws.has_data():
+            return False
+        stats_map = getattr(ws.canvas, "_stats", None) or {}
+        if stats_map:
+            return self._backfill_observed_frames_from_stats(list(stats_map.values()))
+        static_data = getattr(ws.canvas, "_static_data", None)
+        if isinstance(static_data, dict):
+            return self._backfill_observed_frames_from_stats(list(static_data.get("series") or []))
+        return False
+
     def _refresh_dbc_filter_view(self) -> None:
+        if self.signal_proxy.filter_mode is DbcFilterMode.HAS_DATA:
+            self._backfill_observed_frames_from_preview()
         if self.signal_proxy.has_active_filter():
             self.signal_view.expandAll()
         else:
@@ -6488,6 +7147,14 @@ class MainWindow(QMainWindow):
             for channel in sorted(self._collect_dbc_by_channel()):
                 self._reveal_dbc_node(channel)
         self._sync_select_all_checkbox()
+        if (
+            self.signal_proxy.filter_mode is DbcFilterMode.HAS_DATA
+            and self.signal_proxy.rowCount() == 0
+            and self.entries
+            and not self._blf_scan_channels
+            and not self._is_blf_scanning()
+        ):
+            self._notify("尚未扫描 BLF 帧统计，可点击 BLF 栏 ▶ 扫描全部有数据信号，或先点击「开始预览」")
 
     # ---------------------------------------- 预览模式 Option A 树-画布联动 --
     def _source_item_from_view_index(self, index: QModelIndex) -> QStandardItem | None:
@@ -8933,6 +9600,9 @@ class MainWindow(QMainWindow):
                                  f"首屏可见 {self.preview_workspace.canvas.visible_count()} 条")
             self._notify(f"预览就绪：{count} 个信号（{hit}）")
         self._sync_selected_panel()
+        self._backfill_observed_frames_from_stats(result.get("stats") or [])
+        if self.signal_proxy.filter_mode is DbcFilterMode.HAS_DATA:
+            self._refresh_dbc_filter_view()
         self._refresh_slice_timeline_bounds()
 
     def _open_static_preview(self, report: dict) -> None:
@@ -8962,6 +9632,9 @@ class MainWindow(QMainWindow):
                              f"{total:,} 个原始点 · {buckets} 桶")
         self._notify("降级预览已就绪（未建帧缓存）")
         self._sync_selected_panel()
+        self._backfill_observed_frames_from_stats(series)
+        if self.signal_proxy.filter_mode is DbcFilterMode.HAS_DATA:
+            self._refresh_dbc_filter_view()
 
     def _open_preview_cache_error(self, message: str) -> None:
         """F1：``CACHE_BUDGET_EXCEEDED`` 在嵌入预览工作区内显示内联横幅，不弹窗。"""
@@ -9377,6 +10050,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
     app.setApplicationName("Fast BLF Converter")
     app.setApplicationDisplayName("Fast BLF Converter")
     app.setStyle("Fusion")
+    app.setAttribute(Qt.ApplicationAttribute.AA_DontShowShortcutsInContextMenus, False)
     font = _ui_font()
     font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias); app.setFont(font)
     any_selftest = any((selftest, deep, config_test, monotonic_test, progress_test,

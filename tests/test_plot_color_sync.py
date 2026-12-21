@@ -10,7 +10,7 @@ from PySide6.QtGui import QColor, QContextMenuEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QToolButton
 
-from gui import plot_color_actions, plot_dialogs, plot_selected_list
+from gui import i18n, plot_color_actions, plot_dialogs, plot_selected_list
 from test_dbc_enum_gui import KEYS, PLAIN, STANDARD, _mount, _until, _workspace, app as app
 from test_dbc_enum_native import recording as recording
 from tests.test_dbc_filter import _click_menu_action
@@ -38,7 +38,10 @@ def _assert_synced_color(ws, key: str, expected_hex: str) -> None:
         assert expected.lower() in bar.styleSheet().lower()
 
 
-def test_color_entry_points_and_realtime_sync_across_all_views(app, recording, tmp_path: Path, monkeypatch):
+def test_color_entry_points_and_realtime_sync_across_all_views(app, recording, tmp_path: Path, monkeypatch, request):
+    prev_lang = i18n.get_language_pref()
+    i18n.set_language_pref("zh")
+    request.addfinalizer(lambda: i18n.set_language_pref(prev_lang))
     picked_queue: list[str] = []
 
     def _fake_pick_color(current, **kwargs):

@@ -16,14 +16,17 @@ import os
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QDialog,
     QFileDialog,
     QFormLayout,
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -31,15 +34,19 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 try:
+    import i18n  # type: ignore
     import presets as preset_store  # type: ignore
     import theme_tokens  # type: ignore
     from blf_widgets import human_size  # type: ignore
 except ImportError:
+    from gui import i18n  # type: ignore
     from gui import presets as preset_store  # type: ignore
     from gui import theme_tokens  # type: ignore
     from gui.blf_widgets import human_size  # type: ignore
@@ -335,12 +342,16 @@ class ShortcutsDialog(QDialog):
         (
             "文件与工作区",
             [
+                ("Ctrl + O", "添加 BLF / ASC / DAT 日志文件"),
+                ("Ctrl + S", "保存当前配置预设"),
                 ("F5", "解析信号（扫描 BLF + 解析 DBC）"),
-                ("Ctrl + F", "聚焦信号搜索框"),
-                ("Ctrl + B", "折叠 / 展开左侧边栏"),
-                ("Ctrl + 1 / Alt + 1", "切换到「波形预览」工作区"),
-                ("Ctrl + 2 / Alt + 2", "切换到「数据转换」工作区"),
-                ("Ctrl + Enter", "预览模式下刷新波形；转换模式下开始转换"),
+                ("Ctrl + F / Ctrl + K", "聚焦信号搜索框"),
+                ("Ctrl + B", "折叠 / 展开左侧数据源栏"),
+                ("Ctrl + 1 / Alt + 1", "切换到「波形分析」工作区"),
+                ("Ctrl + 2 / Alt + 2", "切换到「批量导出」工作区"),
+                ("Ctrl + Enter", "预览模式下刷新波形；批量导出模式下开始导出"),
+                ("Ctrl + ,", "打开全局设置抽屉"),
+                ("Ctrl + Q", "退出应用"),
                 ("拖入 .blf/.asc/.dat/.dbc/.json", "快速添加日志、绑定 DBC 或导入配置"),
                 ("F1 / Ctrl + /", "打开本快捷键速查"),
             ],
@@ -348,7 +359,7 @@ class ShortcutsDialog(QDialog):
         (
             "多标签页视图",
             [
-                ("Ctrl + T", "新建信号标签页"),
+                ("Ctrl + T", "新建视图标签页"),
                 ("Ctrl + W", "关闭当前标签页（保留至少 1 个）"),
                 ("Ctrl + Tab / Ctrl + Shift + Tab", "切换到下 / 上一个标签页"),
                 ("双击标签标题", "重命名标签页"),
@@ -358,7 +369,11 @@ class ShortcutsDialog(QDialog):
         (
             "波形画布与已选信号",
             [
-                ("鼠标滚轮", "以指针为中心水平缩放时间轴"),
+                ("R / F", "全量适配时间轴与 Y 轴范围"),
+                ("Ctrl + Z / Ctrl + Y", "撤销 / 重做视图缩放"),
+                ("Ctrl + Shift + C", "复制当前波形截图到剪贴板"),
+                ("M", "最大化 / 还原波形画布"),
+                ("鼠标滚轮 / 触摸板捏合", "以指针为中心水平缩放时间轴"),
                 ("左键框选", "放大到选中时间区间"),
                 ("右键 / 中键拖动", "水平平移波形"),
                 ("Shift + 滚轮", "垂直缩放当前通道 Y 轴"),
@@ -424,3 +439,296 @@ class ShortcutsDialog(QDialog):
         btn_close.clicked.connect(self.accept)
         footer.addWidget(btn_close)
         root.addLayout(footer)
+        i18n.translate_widget_tree(self)
+
+
+class _NumericTableItem(QTableWidgetItem):
+    """支持按真实数值而非字典序排序的表格单元格。"""
+
+    def __init__(self, text: str, sort_value: float | None = None) -> None:
+        super().__init__(text)
+        self._sort_value = sort_value
+
+    def __lt__(self, other: QTableWidgetItem) -> bool:  # noqa: D105
+        if isinstance(other, _NumericTableItem):
+            a, b = self._sort_value, other._sort_value
+            if a is not None and b is not None:
+                return a < b
+            if a is not None:
+                return True
+            if b is not None:
+                return False
+        return super().__lt__(other)
+
+
+class SignalStatsDialog(QDialog):
+    """信号统计分析汇总弹窗（复用波形画布已计算的信号统计指标）。"""
+
+    def __init__(
+        self,
+        rows: list[dict],
+        *,
+        window_label: str = "",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("signalStatsDialog")
+        self.setWindowTitle("信号统计分析")
+        self.resize(780, 480)
+        self.setMinimumSize(620, 340)
+        self._rows = list(rows or [])
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        title = QLabel("信号统计汇总", self)
+        title.setObjectName("settingsDrawerTitle")
+        head.addWidget(title, 0)
+
+        sub_text = window_label.strip() or f"{len(self._rows)} 个信号"
+        self.lbl_meta = QLabel(sub_text, self)
+        self.lbl_meta.setObjectName("hintLabel")
+        head.addWidget(self.lbl_meta, 1)
+
+        self.edit_filter = QLineEdit(self)
+        self.edit_filter.setPlaceholderText("筛选信号名称或通道…")
+        self.edit_filter.setClearButtonEnabled(True)
+        self.edit_filter.setFixedWidth(210)
+        self.edit_filter.textChanged.connect(self._apply_filter)
+        head.addWidget(self.edit_filter, 0)
+        root.addLayout(head)
+
+        headers = ["信号", "来源", "单位", "采样点", "最小值", "均值", "最大值", "跨度 (Δ)"]
+        self.table = QTableWidget(0, len(headers), self)
+        self.table.setObjectName("statsSummaryTable")
+        self.table.setHorizontalHeaderLabels([i18n.tr(h) for h in headers])
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.setSortingEnabled(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(30)
+        hdr = self.table.horizontalHeader()
+        hdr.setHighlightSections(False)
+        hdr.setMinimumSectionSize(64)
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        for col in range(2, len(headers)):
+            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setColumnWidth(1, 130)
+        root.addWidget(self.table, 1)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(8)
+        self.lbl_copy_status = QLabel("", self)
+        self.lbl_copy_status.setObjectName("hintLabel")
+        footer.addWidget(self.lbl_copy_status, 1)
+
+        self.btn_copy = QPushButton("复制统计表", self)
+        self.btn_copy.setObjectName("ghostButton")
+        self.btn_copy.setFixedHeight(30)
+        self.btn_copy.clicked.connect(self._copy_tsv)
+        footer.addWidget(self.btn_copy, 0)
+
+        btn_close = QPushButton("关闭", self)
+        btn_close.setObjectName("inlineActionBtn")
+        btn_close.setFixedHeight(30)
+        btn_close.setDefault(True)
+        btn_close.clicked.connect(self.accept)
+        footer.addWidget(btn_close, 0)
+        root.addLayout(footer)
+
+        self._populate()
+        i18n.translate_widget_tree(self)
+        self.table.setHorizontalHeaderLabels([i18n.tr(h) for h in headers])
+
+    @staticmethod
+    def _fmt(val: object, decimals: int | None = None) -> tuple[str, float | None]:
+        try:
+            f = float(val)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return "—", None
+        if f != f:  # NaN
+            return "—", None
+        if decimals is not None and 0 <= int(decimals) <= 8:
+            return f"{f:.{int(decimals)}f}", f
+        if abs(f) >= 1e6 or (0 < abs(f) < 1e-4):
+            return f"{f:.4g}", f
+        return f"{f:.4f}".rstrip("0").rstrip(".") or "0", f
+
+    def _populate(self) -> None:
+        self.table.setSortingEnabled(False)
+        self.table.setRowCount(len(self._rows))
+        right_align = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        for r, row in enumerate(self._rows):
+            name_item = QTableWidgetItem(str(row.get("label") or row.get("key") or ""))
+            color_hex = str(row.get("color") or "")
+            if color_hex:
+                pm = QPixmap(10, 10)
+                pm.fill(Qt.GlobalColor.transparent)
+                pm.fill(QColor(color_hex))
+                name_item.setIcon(QIcon(pm))
+            self.table.setItem(r, 0, name_item)
+
+            src_item = QTableWidgetItem(str(row.get("source") or "—"))
+            self.table.setItem(r, 1, src_item)
+
+            unit_item = QTableWidgetItem(str(row.get("unit") or ""))
+            self.table.setItem(r, 2, unit_item)
+
+            cnt = row.get("count")
+            try:
+                cnt_int = int(cnt) if cnt is not None else None
+            except (TypeError, ValueError):
+                cnt_int = None
+            cnt_item = _NumericTableItem(f"{cnt_int:,}" if cnt_int is not None else "—",
+                                         float(cnt_int) if cnt_int is not None else None)
+            cnt_item.setTextAlignment(right_align)
+            self.table.setItem(r, 3, cnt_item)
+
+            dec = row.get("decimals")
+            for col_idx, field in ((4, "min"), (5, "mean"), (6, "max"), (7, "span")):
+                txt, num = self._fmt(row.get(field), dec)
+                it = _NumericTableItem(txt, num)
+                it.setTextAlignment(right_align)
+                self.table.setItem(r, col_idx, it)
+        self.table.setSortingEnabled(True)
+
+    def _apply_filter(self, needle: str) -> None:
+        q = needle.strip().lower()
+        for r in range(self.table.rowCount()):
+            if not q:
+                self.table.setRowHidden(r, False)
+                continue
+            row_text = " ".join(
+                (self.table.item(r, c).text() if self.table.item(r, c) else "")
+                for c in (0, 1, 2)
+            ).lower()
+            self.table.setRowHidden(r, q not in row_text)
+
+    def _copy_tsv(self) -> None:
+        cols = self.table.columnCount()
+        lines = ["\t".join(
+            self.table.horizontalHeaderItem(c).text() if self.table.horizontalHeaderItem(c) else ""
+            for c in range(cols)
+        )]
+        for r in range(self.table.rowCount()):
+            if self.table.isRowHidden(r):
+                continue
+            lines.append("\t".join(
+                self.table.item(r, c).text() if self.table.item(r, c) else ""
+                for c in range(cols)
+            ))
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText("\n".join(lines))
+        i18n.set_text(self.lbl_copy_status, "已复制统计表到剪贴板")
+
+
+class AboutDialog(QDialog):
+    """商业化关于软件弹窗：版本、内核与运行环境信息及快捷操作。"""
+
+    def __init__(
+        self,
+        info: dict,
+        *,
+        on_copy_diagnostics=None,
+        on_open_github=None,
+        on_check_updates=None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("aboutDialog")
+        self.setWindowTitle("关于 Fast BLF Converter")
+        self.setModal(True)
+        self.setFixedWidth(480)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(14)
+
+        hero = QHBoxLayout()
+        hero.setSpacing(12)
+        badge = QLabel("FBC", self)
+        badge.setObjectName("brandMark")
+        badge.setProperty("i18nSkip", True)
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setFixedSize(44, 44)
+        hero.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(3)
+        lbl_name = QLabel("Fast BLF Converter", self)
+        lbl_name.setObjectName("settingsDrawerTitle")
+        lbl_name.setProperty("i18nSkip", True)
+        title_col.addWidget(lbl_name)
+
+        ver = str(info.get("version") or "—")
+        lbl_ver = QLabel(f"v{ver}", self)
+        lbl_ver.setObjectName("hintLabel")
+        lbl_ver.setProperty("i18nSkip", True)
+        title_col.addWidget(lbl_ver)
+
+        lbl_desc = QLabel("面向汽车电子 CAN / CAN-FD 总线日志的高性能波形分析与批量转换工具", self)
+        lbl_desc.setObjectName("hintLabel")
+        lbl_desc.setWordWrap(True)
+        title_col.addWidget(lbl_desc)
+        hero.addLayout(title_col, 1)
+        root.addLayout(hero)
+
+        card = QFrame(self)
+        card.setObjectName("drawerCard")
+        grid = QGridLayout(card)
+        grid.setContentsMargins(12, 10, 12, 10)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(6)
+        meta_rows = [
+            ("Rust 核心引擎", f"fast_blf_core v{info.get('kernel_version', '—')}"),
+            ("Python / Qt", f"Python {info.get('python_version', '—')} · PySide6 {info.get('qt_version', '—')}"),
+            ("运行平台", str(info.get("platform") or "—")),
+        ]
+        for idx, (k, v) in enumerate(meta_rows):
+            kl = QLabel(k, card)
+            kl.setObjectName("fieldLabel")
+            vl = QLabel(v, card)
+            vl.setProperty("i18nSkip", True)
+            vl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            grid.addWidget(kl, idx, 0)
+            grid.addWidget(vl, idx, 1)
+        grid.setColumnStretch(1, 1)
+        root.addWidget(card)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(8)
+        if on_copy_diagnostics is not None:
+            btn_diag = QPushButton("复制诊断信息", self)
+            btn_diag.setObjectName("ghostButton")
+            btn_diag.setFixedHeight(30)
+            btn_diag.clicked.connect(on_copy_diagnostics)
+            footer.addWidget(btn_diag)
+        if on_check_updates is not None:
+            btn_upd = QPushButton("检查更新", self)
+            btn_upd.setObjectName("ghostButton")
+            btn_upd.setFixedHeight(30)
+            btn_upd.clicked.connect(on_check_updates)
+            footer.addWidget(btn_upd)
+        if on_open_github is not None:
+            btn_gh = QPushButton("GitHub ↗", self)
+            btn_gh.setObjectName("ghostButton")
+            btn_gh.setProperty("i18nSkip", True)
+            btn_gh.setFixedHeight(30)
+            btn_gh.clicked.connect(on_open_github)
+            footer.addWidget(btn_gh)
+        footer.addStretch(1)
+        btn_close = QPushButton("关闭", self)
+        btn_close.setObjectName("inlineActionBtn")
+        btn_close.setFixedHeight(30)
+        btn_close.setDefault(True)
+        btn_close.clicked.connect(self.accept)
+        footer.addWidget(btn_close)
+        root.addLayout(footer)
+        i18n.translate_widget_tree(self)

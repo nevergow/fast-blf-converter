@@ -171,7 +171,13 @@ def test_v100_fullbleed_inline_lanes_hud_and_popovers(qapp) -> None:
         assert ws._right_pane.isVisible() is False
         assert ws.floating_hud.isVisible() is True
         assert ws.floating_quick_pill.isVisible() is True
-        assert ws.signal_chip_strip.isVisible() is False  # 车道模式用泳道内嵌顶条，不重复显示顶部胶囊条
+        assert ws.signal_chip_strip.isVisible() is True  # 所有视图统一显示可折叠顶部信号胶囊条
+        assert len(ws.signal_chip_strip._chip_frames) == 2
+        ws.signal_chip_strip.set_collapsed(True)
+        qapp.processEvents()
+        assert ws.signal_chip_strip.is_collapsed() is True
+        ws.signal_chip_strip.set_collapsed(False)
+        qapp.processEvents()
 
         # 触发绘制并验证泳道内嵌动作按钮命中（solo / hide / style / color）
         ws.canvas.repaint()

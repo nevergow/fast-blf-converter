@@ -633,3 +633,23 @@ class ReferenceLine:
             visible=bool(raw.get("visible", True)),
             axis="x" if str(raw.get("axis") or "y") == "x" else "y",
         )
+
+
+def is_trackpad_wheel_event(event) -> bool:
+    """区分触控板双指滑动与实体鼠标滚轮（macOS 触控板事件带 ScrollPhase 或系统合成来源）。"""
+    phase = event.phase() if hasattr(event, "phase") else Qt.ScrollPhase.NoScrollPhase
+    if phase != Qt.ScrollPhase.NoScrollPhase:
+        return True
+    if hasattr(event, "source") and event.source() == Qt.MouseEventSource.MouseEventSynthesizedBySystem:
+        return True
+    return False
+
+
+def wheel_zoom_delta(event) -> int:
+    """提取纵向缩放增量，修正系统自然滚动反向标志，使物理滚轮向前推恒为放大。"""
+    dy = int(event.angleDelta().y())
+    if dy == 0:
+        dy = int(event.pixelDelta().y())
+    if dy != 0 and hasattr(event, "inverted") and event.inverted():
+        dy = -dy
+    return dy

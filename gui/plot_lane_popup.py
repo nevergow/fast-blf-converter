@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -17,11 +18,14 @@ from PySide6.QtWidgets import (
 
 try:
     import i18n
+    import icons as ui_icons
+    import plot_signal_menu
+    import plot_y_range
     import theme_tokens
     from plot_format import SeriesStyle
     from plot_live_readouts import LiveReadoutPanel
 except ImportError:
-    from gui import i18n, theme_tokens
+    from gui import i18n, icons as ui_icons, plot_signal_menu, plot_y_range, theme_tokens
     from gui.plot_format import SeriesStyle
     from gui.plot_live_readouts import LiveReadoutPanel
 
@@ -41,6 +45,11 @@ class LanePopupWindow(QDialog):
 
     closed = Signal(object)
     sync_changed = Signal(bool)
+    signal_menu_requested = Signal(str, QPoint)
+    computed_edit_requested = Signal(str)
+    computed_delete_requested = Signal(str)
+    color_requested = Signal(str)
+    y_range_requested = Signal(list)
 
     def __init__(
         self,
@@ -123,10 +132,17 @@ class LanePopupWindow(QDialog):
 
         self.canvas = canvas_factory(self)
         self.canvas.set_mode("lanes" if len(self._keys) == 1 else "unit_lanes")
+        self.canvas.context_menu_requested.connect(self._on_canvas_context_menu)
+        self.canvas.lane_style_requested.connect(self._on_signal_menu_requested)
+        self.canvas.lane_color_requested.connect(self.color_requested.emit)
         outer.addWidget(self.canvas, 1)
 
         self.live_readouts = LiveReadoutPanel(self)
         self.live_readouts.capture_requested.connect(self.canvas.set_cursor_time)
+        self.live_readouts.color_requested.connect(self.color_requested.emit)
+        self.live_readouts.menu_requested.connect(self._on_signal_menu_requested)
+        self.live_readouts.computed_edit_requested.connect(self.computed_edit_requested.emit)
+        self.live_readouts.computed_delete_requested.connect(self.computed_delete_requested.emit)
         self.canvas.cursor_data_changed.connect(self.live_readouts.update_payload)
         outer.addWidget(self.live_readouts, 0)
 
@@ -188,6 +204,106 @@ class LanePopupWindow(QDialog):
         else:
             self.showFullScreen()
         self._refresh_fullscreen_button()
+
+    def refresh_shared_data(self) -> None:
+        """重新从主画布同步样式、Y 范围与共享会话数据（如编辑计算信号公式后）。"""
+        v0, v1 = float(self.canvas._view[0]), float(self.canvas._view[1])  # noqa: SLF001
+        self._attach_shared_data()
+        self._apply_view_to(self.canvas, v0, v1)
+        self.canvas.update()
+
+    def _on_signal_menu_requested(self, key: str, global_pos: QPoint) -> None:
+        if self.receivers("2signal_menu_requested(QString,QPoint)") > 0:
+            self.signal_menu_requested.emit(key, global_pos)
+            return
+        menu = QMenu(self)
+        acts = plot_signal_menu.populate_signal_menu(
+            menu,
+            key=key,
+            visible=self.canvas.is_key_visible(key),
+            can_style=False,
+            can_y_range=True,
+            can_display=False,
+            can_solo=False,
+            can_hide=False,
+            can_xy=False,
+            can_remove=False,
+        )
+        chosen = menu.exec(global_pos)
+        if chosen is None:
+            return
+        if chosen is acts.get("color"):
+            self.color_requested.emit(key)
+        elif chosen is acts.get("y_range"):
+            self._prompt_y_range_for_keys([key])
+        elif chosen is acts.get("edit_computed"):
+            self.computed_edit_requested.emit(key)
+        elif chosen is acts.get("delete_computed"):
+            self.computed_delete_requested.emit(key)
+
+    def _prompt_y_range_for_keys(self, y_keys: list[str]) -> None:
+        if not y_keys:
+            return
+        cur_lo, cur_hi = self.canvas._y_range(y_keys[0])  # noqa: SLF001
+        is_locked = any(self.canvas.y_override(k) is not None for k in y_keys)
+        meta = self.canvas._signal_meta.get(y_keys[0]) or {}  # noqa: SLF001
+        label = str(meta.get("signal") or y_keys[0])
+        action, rng = plot_y_range.YAxisRangeDialog.prompt(
+            self, axis_label=label, current_lo=cur_lo, current_hi=cur_hi, is_locked=is_locked
+        )
+        if action == "set" and rng is not None:
+            self.canvas.set_y_override_keys(y_keys, rng[0], rng[1])
+        elif action == "auto":
+            self.canvas.set_y_override_keys(y_keys, None, None)
+
+    def _on_canvas_context_menu(self, global_pos: QPoint) -> None:
+        menu = QMenu(self)
+        y_hit = plot_y_range.hit_y_axis(self.canvas, self.canvas._last_context_pos)  # noqa: SLF001
+        act_set_yrange = None
+        act_auto_yrange = None
+        if y_hit is not None:
+            act_set_yrange = menu.addAction(ui_icons.icon("fit-y", size=13), i18n.tr("设置 Y 轴范围…"))
+            act_auto_yrange = menu.addAction(ui_icons.icon("undo", size=13), i18n.tr("恢复自动范围"))
+            act_auto_yrange.setEnabled(bool(y_hit[3]))
+            menu.addSeparator()
+
+        hit_key = (
+            self.canvas._hit_lane_key(self.canvas._last_context_pos)  # noqa: SLF001
+            if self.canvas._last_context_pos is not None  # noqa: SLF001
+            else None
+        )
+        target_keys = list(y_hit[1]) if y_hit is not None else ([hit_key] if hit_key else list(self._keys))
+        comp_targets = [
+            (k, str((self.canvas._signal_meta.get(k) or {}).get("signal") or k))  # noqa: SLF001
+            for k in target_keys
+            if plot_signal_menu.is_computed_key(k)
+        ]
+        comp_edit_map, comp_del_map = plot_signal_menu.populate_computed_formula_actions(
+            menu, computed_targets=comp_targets
+        )
+        if comp_edit_map:
+            menu.addSeparator()
+
+        act_fit = menu.addAction(ui_icons.icon("fit-all", size=13), i18n.tr("全量复位 (R)"))
+        act_ab = menu.addAction(
+            ui_icons.icon("ruler", size=13),
+            i18n.tr("关闭 A/B 游标") if self.canvas._ab_enabled else i18n.tr("开启 A/B 游标测量"),  # noqa: SLF001
+        )
+        chosen = menu.exec(global_pos)
+        if chosen is None:
+            return
+        if chosen is act_set_yrange and y_hit is not None:
+            self._prompt_y_range_for_keys(y_hit[1])
+        elif chosen is act_auto_yrange and y_hit is not None:
+            self.canvas.set_y_override_keys(y_hit[1], None, None)
+        elif chosen in comp_edit_map:
+            self.computed_edit_requested.emit(comp_edit_map[chosen])
+        elif chosen in comp_del_map:
+            self.computed_delete_requested.emit(comp_del_map[chosen])
+        elif chosen is act_fit:
+            self.canvas.fit_all()
+        elif chosen is act_ab:
+            self.btn_ab.setChecked(not self.canvas._ab_enabled)  # noqa: SLF001
 
     def _attach_shared_data(self) -> None:
         """Bind directly to the main canvas's PlotSession / pyramid cache (or shallow static refs) with zero re-decode."""

@@ -24,6 +24,11 @@ except ImportError:
     from gui.plot_format import _fmt_num, _safe_range
 
 
+def format_bound(val: float) -> str:
+    """Format a Y-axis min/max numeric bound cleanly for line-edit inputs."""
+    return _fmt_num(float(val), 8)
+
+
 def parse_y_range(min_text: str, max_text: str) -> tuple[tuple[float, float] | None, str]:
     """Parse and validate user-entered ``min`` / ``max`` strings (strictly ``min < max``)."""
     raw_min = str(min_text or "").strip()

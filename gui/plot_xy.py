@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
+import math
+
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QWidget
 
@@ -22,6 +24,8 @@ try:
         _qt_pen_style,
         _safe_range,
         _scaled_font,
+        is_trackpad_wheel_event,
+        wheel_zoom_delta,
     )
 except ImportError:
     from gui import theme_tokens  # type: ignore
@@ -34,6 +38,8 @@ except ImportError:
         _qt_pen_style,
         _safe_range,
         _scaled_font,
+        is_trackpad_wheel_event,
+        wheel_zoom_delta,
     )
 
 
@@ -46,6 +52,7 @@ class XyPlotCanvas(QWidget):
 
     context_menu_requested = Signal(QPoint)
     sample_hovered = Signal(float)
+    y_axis_clicked = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -156,6 +163,11 @@ class XyPlotCanvas(QWidget):
 
     def y_override(self) -> tuple[float, float] | None:
         return self._y_locked
+
+    def y_range(self) -> tuple[float, float]:
+        if self._y_locked is not None:
+            return (float(self._y_locked[0]), float(self._y_locked[1]))
+        return (float(self._view_y[0]), float(self._view_y[1]))
 
     def fit_all(self) -> None:
         self._y_locked = None
@@ -387,15 +399,21 @@ class XyPlotCanvas(QWidget):
         painter.drawRect(rect)
         painter.end()
 
-    def wheelEvent(self, event) -> None:  # noqa: N802
+    def _zoom_at_factor(self, pos: QPointF, factor: float) -> bool:
         rect = self._plot_area()
-        pos = event.position()
+        y_band = QRectF(0.0, rect.top(), rect.left(), rect.height())
+        if y_band.contains(pos):
+            fy = max(0.0, min(1.0, (rect.bottom() - pos.y()) / max(1.0, rect.height())))
+            cy = self._view_y[0] + fy * (self._view_y[1] - self._view_y[0])
+            ny_span = max(1e-12, (self._view_y[1] - self._view_y[0]) * factor)
+            lo = cy - fy * ny_span
+            hi = cy + (1.0 - fy) * ny_span
+            self._view_y = [lo, hi]
+            self._y_override = (lo, hi)
+            self.update()
+            return True
         if not rect.contains(pos):
-            return
-        dy = event.angleDelta().y()
-        if dy == 0:
-            return
-        factor = 0.82 if dy > 0 else 1.22
+            return False
         fx = max(0.0, min(1.0, (pos.x() - rect.left()) / max(1.0, rect.width())))
         fy = max(0.0, min(1.0, (rect.bottom() - pos.y()) / max(1.0, rect.height())))
         cx = self._view_x[0] + fx * (self._view_x[1] - self._view_x[0])
@@ -405,7 +423,45 @@ class XyPlotCanvas(QWidget):
         self._view_x = [cx - fx * nx_span, cx + (1.0 - fx) * nx_span]
         self._view_y = [cy - fy * ny_span, cy + (1.0 - fy) * ny_span]
         self.update()
-        event.accept()
+        return True
+
+    def event(self, ev) -> bool:  # noqa: N802
+        if ev.type() == QEvent.Type.NativeGesture:
+            if getattr(ev, "gestureType", None) and ev.gestureType() == Qt.NativeGestureType.ZoomNativeGesture:
+                val = max(-0.8, min(2.0, float(ev.value())))
+                factor = math.exp(-val * 1.5)
+                if self._zoom_at_factor(ev.position(), factor):
+                    ev.accept()
+                    return True
+        return super().event(ev)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        rect = self._plot_area()
+        pos = event.position()
+        mods = event.modifiers()
+        if is_trackpad_wheel_event(event) and not (
+            mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier)
+        ):
+            pdelta = event.pixelDelta()
+            dx = pdelta.x() if not pdelta.isNull() else event.angleDelta().x()
+            dy = pdelta.y() if not pdelta.isNull() else event.angleDelta().y()
+            if (dx != 0 or dy != 0) and rect.width() > 1 and rect.height() > 1:
+                xspan = self._view_x[1] - self._view_x[0]
+                yspan = self._view_y[1] - self._view_y[0]
+                sx = -dx / rect.width() * xspan
+                sy = dy / rect.height() * yspan
+                self._view_x = [self._view_x[0] + sx, self._view_x[1] + sx]
+                self._view_y = [self._view_y[0] + sy, self._view_y[1] + sy]
+                self.update()
+                event.accept()
+            return
+        dy = wheel_zoom_delta(event)
+        if dy == 0:
+            return
+        steps = max(0.15, min(2.0, abs(float(dy)) / 120.0))
+        factor = (0.82 ** steps) if dy > 0 else (1.22 ** steps)
+        if self._zoom_at_factor(pos, factor):
+            event.accept()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         pos = event.position()
@@ -479,8 +535,18 @@ class XyPlotCanvas(QWidget):
             event.accept()
             return
         if self._drag_anchor is not None and event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
+            anchor = self._drag_anchor
+            pos = event.position()
             self._drag_anchor = None
             self.setCursor(Qt.CursorShape.ArrowCursor)
+            if (
+                event.button() == Qt.MouseButton.LeftButton
+                and abs(pos.x() - anchor.x()) < 4.0
+                and abs(pos.y() - anchor.y()) < 4.0
+            ):
+                rect = self._plot_area()
+                if QRectF(0.0, rect.top(), rect.left(), rect.height()).contains(pos):
+                    self.y_axis_clicked.emit()
             event.accept()
             return
         super().mouseReleaseEvent(event)

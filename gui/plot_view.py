@@ -68,6 +68,7 @@ try:
     import plot_resolution  # type: ignore
     import plot_transport  # type: ignore
     import plot_viewport  # type: ignore
+    import plot_signal_menu  # type: ignore
     import plot_y_range  # type: ignore
     from plot_live_readouts import LiveReadoutPanel  # type: ignore
     from plot_enum_query import EnumSampleQuery  # type: ignore
@@ -89,6 +90,7 @@ except ImportError:
     from gui import plot_resolution  # type: ignore
     from gui import plot_transport  # type: ignore
     from gui import plot_viewport  # type: ignore
+    from gui import plot_signal_menu  # type: ignore
     from gui import plot_y_range  # type: ignore
     from gui.plot_live_readouts import LiveReadoutPanel  # type: ignore
     from gui.plot_enum_query import EnumSampleQuery  # type: ignore
@@ -146,10 +148,12 @@ try:
         _settings_path,
         format_axis_time,
         format_tick_time,
+        is_trackpad_wheel_event,
         load_view_settings,
         save_view_settings,
         series_color,
         series_color_and_pen,
+        wheel_zoom_delta,
     )
 except ImportError:
     from gui.plot_format import (  # type: ignore
@@ -202,10 +206,12 @@ except ImportError:
         _settings_path,
         format_axis_time,
         format_tick_time,
+        is_trackpad_wheel_event,
         load_view_settings,
         save_view_settings,
         series_color,
         series_color_and_pen,
+        wheel_zoom_delta,
     )
 
 try:
@@ -386,6 +392,7 @@ class PlotCanvas(QWidget):
     lane_color_requested = Signal(str)
     lane_heights_changed = Signal()
     lane_popup_requested = Signal(str, list)
+    y_axis_clicked = Signal(object)
 
     def __init__(self, parent: QWidget | None = None, *,
                  time_format: str = "relative_s") -> None:
@@ -760,22 +767,25 @@ class PlotCanvas(QWidget):
         for key, item in zip(self._keys, series):
             vmin = item.get("vmin")
             vmax = item.get("vmax")
+            mean_val = item.get("mean_all")
             if not (_finite(vmin) and _finite(vmax)):
                 vals = [
                     float(v)
-                    for arr in (item.get("min") or [], item.get("max") or [])
+                    for arr in (item.get("min") or [], item.get("max") or [], item.get("v") or [])
                     for v in arr
                     if _finite(v)
                 ]
                 if vals:
                     vmin, vmax = min(vals), max(vals)
+                    if not _finite(mean_val):
+                        mean_val = sum(vals) / len(vals)
             cnt = int(item.get("count") or 0)
             if cnt <= 0 and (item.get("t") or []):
                 cnt = len(item.get("t") or [])
             self._stats[key] = {
                 "key": key, "count": cnt,
                 "vmin": vmin, "vmax": vmax,
-                "mean": item.get("mean_all"), "first": item.get("first"),
+                "mean": mean_val, "first": item.get("first"),
                 "last": item.get("last"),
             }
         if isinstance(settings, dict) and settings.get("palette_id"):
@@ -4505,8 +4515,19 @@ class PlotCanvas(QWidget):
         return position if abs(after - t) < abs(before - t) else position - 1
 
     # ----------------------------------------------------------- 交互 ----
+    def event(self, ev) -> bool:  # noqa: N802 - Qt 命名
+        if ev.type() == QEvent.Type.NativeGesture:
+            if getattr(ev, "gestureType", None) and ev.gestureType() == Qt.NativeGestureType.ZoomNativeGesture:
+                val = max(-0.8, min(2.0, float(ev.value())))
+                factor = math.exp(-val * 1.5)
+                self.pinch_zoom_at(ev.position(), factor)
+                ev.accept()
+                return True
+        return super().event(ev)
+
     def wheelEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        if event.modifiers() & Qt.KeyboardModifier.AltModifier:
+        mods = event.modifiers()
+        if mods & Qt.KeyboardModifier.AltModifier:
             # Alt + 滚轮交给外层 PlotScrollArea 纵向滚动多车道。
             event.ignore()
             return
@@ -4515,26 +4536,36 @@ class PlotCanvas(QWidget):
         if dx == 0 and dy == 0:
             pdelta = event.pixelDelta()
             dx, dy = pdelta.x(), pdelta.y()
+        if is_trackpad_wheel_event(event):
+            if mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
+                # Cmd/Ctrl + 触控板双指上下滑作为捏合缩放的备用手势
+                self.wheel_at(event.position(), wheel_zoom_delta(event))
+                event.accept()
+                return
+            if abs(dx) > abs(dy) and dx != 0:
+                # 触控板双指横向滑动：平滑平移时间轴
+                self.pan_pixels(dx * 0.65, fetch=True, coarse=True)
+                event.accept()
+                return
+            # 触控板双指纵向滑动：交给外层 PlotScrollArea 纵向滚动多泳道
+            event.ignore()
+            return
         if abs(dx) > abs(dy) and dx != 0:
-            # 触控板双指横向滑动：平滑平移时间轴
             self.pan_pixels(dx * 0.65, fetch=True, coarse=True)
             event.accept()
             return
-        if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) and dy != 0:
+        if (mods & Qt.KeyboardModifier.ShiftModifier) and dy != 0:
             # Shift + 滚轮：横向平移时间轴
             self.pan_pixels(dy * 0.65, fetch=True, coarse=True)
             event.accept()
             return
-        self.wheel_at(event.position(), dy)
+        self.wheel_at(event.position(), wheel_zoom_delta(event))
         event.accept()
 
-    def wheel_at(self, position: QPointF, delta: int) -> None:
-        """A：X 轴带只缩 X；Y 轴带只缩该轴的 Y；其他区域保持整体缩放。"""
-        if not delta:
+    def pinch_zoom_at(self, position: QPointF, factor: float) -> None:
+        """按区域语义执行连续缩放（供 macOS 双指捏合与滚轮复用）。"""
+        if not math.isfinite(factor) or factor <= 0.0:
             return
-        # 标准鼠标滚轮一格 ±120 → 0.8 / 1.25；高精度触控板小步长按比例平滑缩放。
-        steps = max(0.15, min(2.0, abs(float(delta)) / 120.0))
-        factor = (0.8 ** steps) if delta > 0 else (1.25 ** steps)
         if self._time_axis_band().contains(position):
             self.zoom_at(factor, position.x(), fetch=True, coarse=True)
             return
@@ -4553,6 +4584,15 @@ class PlotCanvas(QWidget):
             self._zoom_y_axis(keys, factor, fraction)
             return
         self.zoom_at(factor, position.x(), fetch=True, coarse=True)
+
+    def wheel_at(self, position: QPointF, delta: int) -> None:
+        """A：X 轴带只缩 X；Y 轴带只缩该轴的 Y；其他区域保持整体缩放。"""
+        if not delta:
+            return
+        # 标准鼠标滚轮一格 ±120 → 0.8 / 1.25；高精度设备小步长按比例平滑缩放。
+        steps = max(0.15, min(2.0, abs(float(delta)) / 120.0))
+        factor = (0.8 ** steps) if delta > 0 else (1.25 ** steps)
+        self.pinch_zoom_at(position, factor)
 
     def _hit_lane_key(self, position: QPointF) -> str | None:
         """命中检测：优先精确命中信号图例胶囊，再按曲线纵坐标距离匹配。"""
@@ -4855,11 +4895,19 @@ class PlotCanvas(QWidget):
                 self._schedule_refine()
                 self._publish_readout()
             elif release == Qt.MouseButton.LeftButton and was_dragging and not did_move:
-                # 纯点击（无拖动）：在车道/同单位模式下选中该曲线并通知外部样式面板。
-                hit_key = self._hit_lane_key(event.position())
-                if hit_key:
-                    self.set_selected_key(hit_key)
-                    self.series_clicked.emit(hit_key)
+                # 纯点击（无拖动）：先检查是否点中 Y 轴刻度区（自动联动「坐标轴与视图」Y 轴范围），再检查曲线。
+                y_hit = plot_y_range.hit_y_axis(self, event.position())
+                if y_hit is not None:
+                    y_keys = y_hit[1]
+                    if y_keys:
+                        self.set_selected_key(y_keys[0])
+                        self.series_clicked.emit(y_keys[0])
+                    self.y_axis_clicked.emit(y_hit)
+                else:
+                    hit_key = self._hit_lane_key(event.position())
+                    if hit_key:
+                        self.set_selected_key(hit_key)
+                        self.series_clicked.emit(hit_key)
         super().mouseReleaseEvent(event)
 
     def _commit_selection(self, anchor: QPointF, position: QPointF) -> None:
@@ -6009,6 +6057,10 @@ class PreviewWindow(QWidget):
         mode = settings.get("mode")
         if mode in {value for _label, value in DISPLAY_MODES}:
             self.canvas.set_mode(str(mode))
+        if "hud_tools" in settings and isinstance(settings.get("hud_tools"), list):
+            self._hud_optional_tools = {str(t) for t in settings["hud_tools"] if isinstance(t, str)}
+            if not defer_ui:
+                self._apply_hud_tool_visibility()
         self.canvas._apply_settings_to_style(settings)  # noqa: SLF001
         self._sync_panel()
         self._sync_combos()
@@ -6189,6 +6241,10 @@ class PreviewWorkspace(QWidget):
     no_cache_requested = Signal()
     ref_line_deleted = Signal(object)
     new_computed_requested = Signal()
+    computed_edit_requested = Signal(str)
+    computed_delete_requested = Signal(str)
+    remove_signals_requested = Signal(list)
+    right_sidebar_pin_changed = Signal(bool)
 
     def __init__(self, *, time_format: str = "relative_s",
                  time_format_choices: list[tuple[str, str]] | None = None,
@@ -6336,7 +6392,9 @@ class PreviewWorkspace(QWidget):
         self.btn_fit_all.setFixedHeight(26)
         self.btn_fit_all.setToolTip("全量复位（R / F）")
         self._fit_menu = QMenu(self)
-        self._act_fit_all_m = self._fit_menu.addAction("全量复位 (R)")
+        self._act_fit_all_m = self._fit_menu.addAction("全量复位")
+        self._act_fit_all_m.setShortcut(QKeySequence("R"))
+        self._act_fit_all_m.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
         self._act_fit_x_m = self._fit_menu.addAction("适配时间轴 (X)")
         self._act_fit_y_m = self._fit_menu.addAction("适配 Y 轴量程")
         self._act_fit_all_m.triggered.connect(self._on_fit_all_clicked)
@@ -6368,15 +6426,15 @@ class PreviewWorkspace(QWidget):
 
         self.btn_undo = QToolButton(self.local_bar)
         self.btn_undo.setObjectName("plotIconBtn")
-        self.btn_undo.setFixedSize(30, 28)
-        self.btn_undo.setIconSize(QSize(16, 16))
+        self.btn_undo.setFixedSize(28, 26)
+        self.btn_undo.setIconSize(QSize(15, 15))
         self.btn_undo.setToolTip("撤销视图缩放（Ctrl+Z）")
         bar.addWidget(self.btn_undo)
 
         self.btn_redo = QToolButton(self.local_bar)
         self.btn_redo.setObjectName("plotIconBtn")
-        self.btn_redo.setFixedSize(30, 28)
-        self.btn_redo.setIconSize(QSize(16, 16))
+        self.btn_redo.setFixedSize(28, 26)
+        self.btn_redo.setIconSize(QSize(15, 15))
         self.btn_redo.setToolTip("重做视图缩放（Ctrl+Y）")
         bar.addWidget(self.btn_redo)
 
@@ -6473,7 +6531,9 @@ class PreviewWorkspace(QWidget):
         bar.addWidget(self.btn_style)
 
         self._export_menu = QMenu(self)
-        self._act_copy_img = self._export_menu.addAction(i18n.tr("复制截图") + " (Ctrl+Shift+C)")
+        self._act_copy_img = self._export_menu.addAction("复制波形截图")
+        self._act_copy_img.setShortcut(QKeySequence("Ctrl+Shift+C"))
+        self._act_copy_img.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
         self._act_copy_img.triggered.connect(self.copy_waveform_screenshot)
         self._act_png = self._export_menu.addAction("保存波形截图 (PNG)")
         self._act_png.triggered.connect(self.export_view_png)
@@ -6496,12 +6556,14 @@ class PreviewWorkspace(QWidget):
         bar.addWidget(self._make_vsep(self.local_bar))
 
         self.btn_legend = QToolButton(self.local_bar)
-        self.btn_legend.setObjectName("plotIconBtn")
+        self.btn_legend.setObjectName("sidebarToggleBtn")
+        self.btn_legend.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.btn_legend.setCheckable(True)
         self.btn_legend.setChecked(True)
-        self.btn_legend.setFixedSize(30, 28)
+        self.btn_legend.setFixedSize(28, 28)
         self.btn_legend.setIconSize(QSize(16, 16))
-        self.btn_legend.setToolTip("展开或收起右侧图例与视图栏")
+        self.btn_legend.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_legend.setToolTip(i18n.tr("展开或收起右侧图例与视图栏"))
         self.btn_legend.clicked.connect(lambda checked=False: self.set_legend_visible(bool(checked)))
         bar.addWidget(self.btn_legend)
 
@@ -6509,8 +6571,8 @@ class PreviewWorkspace(QWidget):
         self.btn_maximize.setObjectName("plotIconBtn")
         self.btn_maximize.setCheckable(True)
         self.btn_maximize.setChecked(False)
-        self.btn_maximize.setFixedSize(30, 28)
-        self.btn_maximize.setIconSize(QSize(16, 16))
+        self.btn_maximize.setFixedSize(28, 26)
+        self.btn_maximize.setIconSize(QSize(15, 15))
         self.btn_maximize.setToolTip("最大化曲线画布：一键收起 / 还原两侧栏（快捷键 M）")
         self.btn_maximize.clicked.connect(
             lambda checked=False: self.maximize_toggle_requested.emit(bool(checked))
@@ -6588,15 +6650,17 @@ class PreviewWorkspace(QWidget):
         main_v.setContentsMargins(0, 0, 0, 0)
         main_v.setSpacing(0)
 
-        # ---- 非泳道模式（叠加 / 单轴 / X-Y）顶部紧凑信号胶囊条 ----
+        # ---- 全视图统一顶部可折叠信号标签条（车道 / 同单位 / 叠加 / 单轴 / X-Y） ----
         self.signal_chip_strip = SignalChipStrip(main_col)
         self.signal_chip_strip.setVisible(False)
         self.signal_chip_strip.signal_selected.connect(self._on_canvas_series_clicked)
         self.signal_chip_strip.color_requested.connect(self._on_lane_color_requested)
-        self.signal_chip_strip.style_requested.connect(self._on_lane_style_requested)
+        self.signal_chip_strip.style_requested.connect(self._open_curve_style_popover)
+        self.signal_chip_strip.menu_requested.connect(self._show_signal_action_menu)
         self.signal_chip_strip.visibility_toggled.connect(self._on_chip_visibility_toggled)
         self.signal_chip_strip.add_signal_requested.connect(self.sidebar_toggle_requested.emit)
         self.signal_chip_strip.add_computed_requested.connect(self.new_computed_requested.emit)
+        self.signal_chip_strip.collapsed_changed.connect(lambda _c: self._position_floating_overlays())
         main_v.addWidget(self.signal_chip_strip, 0)
 
         # ---- 直接置顶 X-Y 轴选择条（仅在 X-Y 模式下显身） ----
@@ -6733,6 +6797,7 @@ class PreviewWorkspace(QWidget):
         self.xy_canvas = XyPlotCanvas(self._stage_stack)
         self.xy_canvas.context_menu_requested.connect(self._on_canvas_context_menu)
         self.xy_canvas.sample_hovered.connect(self.canvas.set_external_readout_time)
+        self.xy_canvas.y_axis_clicked.connect(self._on_xy_y_axis_clicked)
         self._stage_stack.addWidget(self.xy_canvas)
 
         # Page 3：空白新标签页的「从已加载信号快速添加」内联选择器
@@ -6756,6 +6821,9 @@ class PreviewWorkspace(QWidget):
         self.live_readouts.expanded_changed.connect(lambda _expanded: self._position_floating_overlays())
         self.live_readouts.capture_requested.connect(self._on_readout_capture)
         self.live_readouts.color_requested.connect(self._on_lane_color_requested)
+        self.live_readouts.menu_requested.connect(self._show_signal_action_menu)
+        self.live_readouts.computed_edit_requested.connect(self.computed_edit_requested.emit)
+        self.live_readouts.computed_delete_requested.connect(self.computed_delete_requested.emit)
         main_v.addWidget(self.live_readouts, 0)
 
         # ---- 悬浮控件 1：顶部居中游标实时读数条（开启游尺/游标时显身） ----
@@ -6806,7 +6874,13 @@ class PreviewWorkspace(QWidget):
         self.btn_hud_hidden_sigs.clicked.connect(self._show_hidden_signals_menu)
         qp_row.addWidget(self.btn_hud_hidden_sigs, 0)
 
-        # ---- 悬浮控件 3：底部居中悬浮仪表控制条（4 组清晰分区） ----
+        # ---- 悬浮控件 3：底部居中极简悬浮仪表控制条（默认仅放极少核心图标 + 可自定义扩展） ----
+        saved_hud = self._view_settings.get("hud_tools")
+        self._hud_optional_tools: set[str] = (
+            {str(t) for t in saved_hud if isinstance(t, str)}
+            if isinstance(saved_hud, list)
+            else set()
+        )
         self.floating_hud = QFrame(main_col)
         self.floating_hud.setObjectName("floatingHudBar")
         self.floating_hud.setFixedHeight(36)
@@ -6814,27 +6888,58 @@ class PreviewWorkspace(QWidget):
         hud_row.setContentsMargins(5, 0, 5, 0)
         hud_row.setSpacing(3)
 
-        # 组 1：布局模式（车道 | 同单位 | 叠加 | 单轴 | X-Y）
+        # 核心组 1：布局模式（车道 | 同单位 | 叠加 | 单轴 | X-Y）
         self._mode_seg.setParent(self.floating_hud)
         hud_row.addWidget(self._mode_seg, 0)
-        hud_row.addWidget(self._make_vsep(self.floating_hud))
+        self._hud_sep_nav = self._make_vsep(self.floating_hud)
+        hud_row.addWidget(self._hud_sep_nav)
 
-        # 组 2：视窗导航（适配 ▾ | 撤销 | 重做）
+        # 核心组 2：适配复位（撤销/重做为可选工具）
         for w in (self.btn_fit_all, self.btn_undo, self.btn_redo):
             w.setParent(self.floating_hud)
             hud_row.addWidget(w, 0)
-        hud_row.addWidget(self._make_vsep(self.floating_hud))
+        self._hud_sep_meas = self._make_vsep(self.floating_hud)
+        hud_row.addWidget(self._hud_sep_meas)
 
-        # 组 3：测量（游尺 | 双游标 | 参考线 | 恢复等高）
+        # 核心组 3：测量（单游尺 | 双游标；参考线/恢复等高为可选工具）
         for w in (self.btn_single_cursor, self.btn_ab, self.btn_ref_lines, self.btn_equal_lanes):
             w.setParent(self.floating_hud)
             hud_row.addWidget(w, 0)
-        hud_row.addWidget(self._make_vsep(self.floating_hud))
+        self._hud_sep_ext = self._make_vsep(self.floating_hud)
+        hud_row.addWidget(self._hud_sep_ext)
 
-        # 组 4：视图设置浮层 & 最大化专注
+        # 可选工具：独立图例浮窗 & 复制截图 & 视图设置浮层
+        self.btn_hud_legend_popout = QToolButton(self.floating_hud)
+        self.btn_hud_legend_popout.setObjectName("plotIconBtn")
+        self.btn_hud_legend_popout.setCheckable(True)
+        self.btn_hud_legend_popout.setFixedSize(28, 26)
+        self.btn_hud_legend_popout.setIconSize(QSize(15, 15))
+        self.btn_hud_legend_popout.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_hud_legend_popout.setToolTip(i18n.tr("弹出独立图例浮窗"))
+        self.btn_hud_legend_popout.clicked.connect(self._on_hud_legend_popout_clicked)
+        hud_row.addWidget(self.btn_hud_legend_popout, 0)
+
+        self.btn_hud_copy_img = QToolButton(self.floating_hud)
+        self.btn_hud_copy_img.setObjectName("plotIconBtn")
+        self.btn_hud_copy_img.setFixedSize(28, 26)
+        self.btn_hud_copy_img.setIconSize(QSize(15, 15))
+        self.btn_hud_copy_img.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_hud_copy_img.setToolTip(i18n.tr("复制截图") + " (Ctrl+Shift+C)")
+        self.btn_hud_copy_img.clicked.connect(self.copy_waveform_screenshot)
+        hud_row.addWidget(self.btn_hud_copy_img, 0)
+
         for w in (self.btn_style, self.btn_maximize):
             w.setParent(self.floating_hud)
             hud_row.addWidget(w, 0)
+
+        self.btn_hud_customize = QToolButton(self.floating_hud)
+        self.btn_hud_customize.setObjectName("plotIconBtn")
+        self.btn_hud_customize.setFixedSize(26, 26)
+        self.btn_hud_customize.setIconSize(QSize(14, 14))
+        self.btn_hud_customize.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_hud_customize.setToolTip(i18n.tr("自定义底部工具栏图标"))
+        self.btn_hud_customize.clicked.connect(self._show_hud_customize_menu)
+        hud_row.addWidget(self.btn_hud_customize, 0)
 
         for ov in (self.floating_hud, self.floating_quick_pill, self.cursor_float_strip):
             eff = QGraphicsDropShadowEffect(ov)
@@ -6888,9 +6993,13 @@ class PreviewWorkspace(QWidget):
 
         # 点击图例/泳道 ··· 弹出的轻量单曲线样式气泡浮层
         self.curve_popover = CurveStylePopover(self)
-        # 点击悬浮条「视图 / 参考线」弹出的融合可拖动/可置顶配置窗口
-        self.view_popover = ViewRefFloatingWindow(self)
+        # 坐标轴与视图独立悬浮窗（可自由拖动、置顶，关闭后自动归位右侧栏）
+        self.view_popover = ViewRefFloatingWindow(self, title_key="坐标轴与视图")
         self.view_popover.closed.connect(self._on_view_popover_closed)
+        # 图例 · 已选信号独立悬浮窗（可自由拖动、置顶，关闭后自动归位右侧栏）
+        self.legend_popover = ViewRefFloatingWindow(self, title_key="图例 · 已选信号")
+        self.legend_popover.closed.connect(self._on_legend_popover_closed)
+        self.btn_pin_right_sidebar = self.selected_panel.btn_pin
 
         rp_lay.addWidget(self._right_splitter, 1)
         # 底部弹性占位：图例与坐标轴栏全折叠且抽屉关闭时显身，保证标题栏严格置顶不往下跑
@@ -6932,11 +7041,15 @@ class PreviewWorkspace(QWidget):
         self.canvas.lane_color_requested.connect(self._on_lane_color_requested)
         self.canvas.lane_heights_changed.connect(self._sync_equal_lanes_button)
         self.canvas.lane_popup_requested.connect(self._open_lane_popup)
+        self.canvas.y_axis_clicked.connect(self._on_canvas_y_axis_clicked)
 
         self.selected_panel.style_requested_at.connect(self._on_legend_style_requested_at)
         self.selected_panel.style_requested.connect(self._on_legend_style_requested)
         self.selected_panel.style_toggle_requested.connect(self._on_legend_style_toggled)
         self.selected_panel.collapse_toggled.connect(lambda _c: self._sync_right_pane_layout())
+        self.selected_panel.popout_requested.connect(self.popout_legend_panel)
+        self.selected_panel.pin_toggled.connect(self.right_sidebar_pin_changed.emit)
+        self.selected_panel.y_range_requested.connect(self._open_y_range_for_key)
         self.selected_panel.show_units_toggled.connect(self._on_show_units_toggled)
         self.selected_panel.display_settings_requested.connect(self._on_display_settings_requested)
         self.selected_panel.set_xy_x_requested.connect(self._on_set_xy_x_from_menu)
@@ -6946,6 +7059,9 @@ class PreviewWorkspace(QWidget):
         self.selected_panel.group_rename_requested.connect(self._on_group_rename_requested)
 
         self.axis_view_panel.collapse_toggled.connect(lambda _c: self._sync_right_pane_layout())
+        self.axis_view_panel.popout_requested.connect(self.popout_axis_panel)
+        self.axis_view_panel.y_axis_selected.connect(self._on_axis_y_selected)
+        self.axis_view_panel.y_axis_range_applied.connect(self._on_axis_y_range_applied)
         self.axis_view_panel.time_format_changed.connect(self._on_style_time_format_changed)
         self.axis_view_panel.minimap_toggled.connect(self._on_style_minimap_toggled)
         self.axis_view_panel.mean_toggled.connect(self._on_style_mean_toggled)
@@ -6964,6 +7080,7 @@ class PreviewWorkspace(QWidget):
         self.axis_view_panel.xy_style_changed.connect(self.set_xy_style)
 
         self.cursor_drawer.row_hovered.connect(self.canvas.set_highlight_key)
+        self.cursor_drawer.row_menu_requested.connect(self._show_signal_action_menu)
         self.cursor_drawer.clear_requested.connect(self.canvas.clear_ab_cursors)
 
         for sp in (self.style_drawer, self.curve_popover.style_panel):
@@ -6992,6 +7109,7 @@ class PreviewWorkspace(QWidget):
         self.selected_panel.set_palette_id(self._palette_id)
         self._sync_mode_buttons()
         self._set_toolbar_enabled(False)
+        self._apply_hud_tool_visibility()
         self._sync_right_pane_layout()
 
     @staticmethod
@@ -7114,19 +7232,60 @@ class PreviewWorkspace(QWidget):
         self.canvas.set_single_cursor_mode(False)
         self._sync_drawer_buttons()
 
+    def _return_selected_panel_to_right_pane(self) -> None:
+        if self.selected_panel.parentWidget() is not self._right_splitter:
+            self.selected_panel.setParent(self._right_splitter)
+            self._right_splitter.insertWidget(0, self.selected_panel)
+            self.selected_panel.setVisible(True)
+        self.selected_panel.set_popout_button_visible(True)
+        self.selected_panel.set_pin_visible(True)
+
     def _return_axis_panel_to_right_pane(self) -> None:
         if self.axis_view_panel.parentWidget() is not self._right_splitter:
             self.axis_view_panel.setParent(self._right_splitter)
-            self._right_splitter.insertWidget(1, self.axis_view_panel)
+            insert_idx = 1 if self.selected_panel.parentWidget() is self._right_splitter else 0
+            self._right_splitter.insertWidget(insert_idx, self.axis_view_panel)
             self.axis_view_panel.setVisible(True)
+        self.axis_view_panel.set_popout_button_visible(True)
+
+    def popout_legend_panel(self) -> None:
+        """将右侧「图例 · 已选信号」弹出为可自由拖动、置顶的独立悬浮窗；关闭后自动归位右侧栏。"""
+        self.selected_panel.set_collapsed(False, emit=False)
+        self.selected_panel.set_popout_button_visible(False)
+        self.selected_panel.set_pin_visible(False)
+        self.legend_popover.host_widget(self.selected_panel)
+        anchor = self.mapToGlobal(QPoint(max(240, self.width() - 20), 56))
+        self.legend_popover.show_near(anchor)
+        self._sync_right_pane_layout()
+        self._sync_drawer_buttons()
+
+    def popout_axis_panel(self, *, tab: str | None = None) -> None:
+        """将右侧「坐标轴与视图」弹出为可自由拖动、置顶的独立悬浮窗；关闭后自动归位右侧栏。"""
+        self.axis_view_panel.set_collapsed(False, emit=False)
+        if tab is not None:
+            self.axis_view_panel.set_active_tab(tab)
+        self.axis_view_panel.set_popout_button_visible(False)
+        self.view_popover.host_widget(self.axis_view_panel)
+        anchor = self.mapToGlobal(QPoint(max(240, self.width() - 20), 96))
+        self.view_popover.show_near(anchor)
+        self._sync_right_pane_layout()
+        self._sync_drawer_buttons()
+
+    def _on_hud_legend_popout_clicked(self, checked: bool) -> None:
+        if checked:
+            self.popout_legend_panel()
+        elif self.legend_popover.isVisible():
+            self.legend_popover.hide()
 
     def _open_view_popover(self, anchor_btn: QToolButton, *, tab: str | None = None) -> None:
         self.axis_view_panel.set_collapsed(False, emit=False)
         if tab is not None:
             self.axis_view_panel.set_active_tab(tab)
+        self.axis_view_panel.set_popout_button_visible(False)
         self.view_popover.host_widget(self.axis_view_panel)
         anchor = anchor_btn.mapToGlobal(QPoint(anchor_btn.width() // 2, 0))
         self.view_popover.show_above(anchor)
+        self._sync_right_pane_layout()
         self._drawer_guard = True
         try:
             active_tab = self.axis_view_panel.active_tab()
@@ -7136,7 +7295,7 @@ class PreviewWorkspace(QWidget):
             self._drawer_guard = False
 
     def _on_ref_lines_btn_clicked(self) -> None:
-        if self.is_legend_visible():
+        if self.is_legend_visible() and self.axis_view_panel.parentWidget() is self._right_splitter:
             self.axis_view_panel.set_active_tab("ref_lines")
             self.axis_view_panel.set_collapsed(False, emit=False)
             self._sync_right_pane_layout()
@@ -7148,12 +7307,90 @@ class PreviewWorkspace(QWidget):
             self._open_view_popover(self.btn_ref_lines, tab="ref_lines")
 
     def _on_view_popover_closed(self) -> None:
+        self._return_axis_panel_to_right_pane()
+        self._sync_right_pane_layout()
         self._drawer_guard = True
         try:
             self.btn_style.setChecked(False)
             self.btn_ref_lines.setChecked(False)
         finally:
             self._drawer_guard = False
+
+    def _on_legend_popover_closed(self) -> None:
+        self._return_selected_panel_to_right_pane()
+        self._sync_right_pane_layout()
+        self._sync_drawer_buttons()
+
+    def is_right_sidebar_pinned(self) -> bool:
+        return bool(self.selected_panel.is_pinned())
+
+    def set_right_sidebar_pinned(self, pinned: bool, *, emit: bool = False) -> None:
+        self.selected_panel.set_pinned(bool(pinned), emit=emit)
+
+    def hud_visible_tools(self) -> set[str]:
+        return set(self._hud_optional_tools)
+
+    def set_hud_tool_visible(self, tool_id: str, visible: bool, *, persist: bool = True) -> None:
+        tid = str(tool_id or "")
+        if visible:
+            self._hud_optional_tools.add(tid)
+        else:
+            self._hud_optional_tools.discard(tid)
+        self._apply_hud_tool_visibility()
+        if persist:
+            self._emit_settings()
+
+    def _apply_hud_tool_visibility(self) -> None:
+        opts = self._hud_optional_tools
+        show_ur = "undo_redo" in opts
+        self.btn_undo.setVisible(show_ur)
+        self.btn_redo.setVisible(show_ur)
+        self.btn_ref_lines.setVisible("ref_lines" in opts)
+        self.btn_style.setVisible("view_popover" in opts)
+        self.btn_hud_legend_popout.setVisible("legend_popover" in opts)
+        self.btn_hud_copy_img.setVisible("screenshot" in opts)
+        show_eq = bool(
+            self.has_data()
+            and self._x_mode == "time"
+            and (self.canvas.has_custom_lane_heights() or "equal_lanes" in opts)
+        )
+        self.btn_equal_lanes.setVisible(show_eq)
+        self._position_floating_overlays()
+
+    def _show_hud_customize_menu(self) -> None:
+        menu = QMenu(self)
+        defs = [
+            ("undo_redo", i18n.tr("撤销 / 重做缩放")),
+            ("ref_lines", i18n.tr("参考线快捷浮窗")),
+            ("view_popover", i18n.tr("坐标轴与视图浮窗")),
+            ("legend_popover", i18n.tr("图例独立浮窗")),
+            ("equal_lanes", i18n.tr("恢复等高泳道")),
+            ("screenshot", i18n.tr("一键复制截图")),
+        ]
+        acts: dict = {}
+        for tid, lbl in defs:
+            act = menu.addAction(lbl)
+            act.setCheckable(True)
+            act.setChecked(tid in self._hud_optional_tools)
+            acts[act] = tid
+        menu.addSeparator()
+        act_pop_legend = menu.addAction(ui_icons.icon("popout", size=13), i18n.tr("立即弹出图例浮窗"))
+        act_pop_axis = menu.addAction(ui_icons.icon("popout", size=13), i18n.tr("立即弹出坐标轴与视图浮窗"))
+        menu.addSeparator()
+        act_reset = menu.addAction(i18n.tr("恢复极简默认"))
+        gpos = self.btn_hud_customize.mapToGlobal(QPoint(0, -menu.sizeHint().height()))
+        chosen = menu.exec(gpos)
+        if chosen in acts:
+            tid = acts[chosen]
+            self.set_hud_tool_visible(tid, tid not in self._hud_optional_tools)
+        elif chosen is act_pop_legend:
+            self.popout_legend_panel()
+        elif chosen is act_pop_axis:
+            self.popout_axis_panel()
+        elif chosen is act_reset:
+            self._hud_optional_tools.clear()
+            self._apply_hud_tool_visibility()
+            self._emit_settings()
 
     def _on_lane_solo_requested(self, key: str) -> None:
         all_keys = list(self.canvas.keys())
@@ -7202,6 +7439,10 @@ class PreviewWorkspace(QWidget):
             parent=self,
         )
         popup.closed.connect(self._on_lane_popup_closed)
+        popup.computed_edit_requested.connect(self.computed_edit_requested.emit)
+        popup.computed_delete_requested.connect(self.computed_delete_requested.emit)
+        popup.y_range_requested.connect(self._open_y_range_for_key)
+        popup.color_requested.connect(self._on_lane_color_requested)
         self._lane_popups.append(popup)
         popup.show()
         popup.raise_()
@@ -7225,7 +7466,12 @@ class PreviewWorkspace(QWidget):
 
     def _sync_equal_lanes_button(self) -> None:
         if hasattr(self, "btn_equal_lanes"):
-            show = bool(self.has_data() and self._x_mode == "time" and self.canvas.has_custom_lane_heights())
+            opts = getattr(self, "_hud_optional_tools", set())
+            show = bool(
+                self.has_data()
+                and self._x_mode == "time"
+                and (self.canvas.has_custom_lane_heights() or "equal_lanes" in opts)
+            )
             if self.btn_equal_lanes.isVisible() != show:
                 self.btn_equal_lanes.setVisible(show)
                 self._position_floating_overlays()
@@ -7238,7 +7484,7 @@ class PreviewWorkspace(QWidget):
         if hex_c:
             self._on_style_color_changed(key, hex_c)
 
-    def _on_lane_style_requested(self, key: str, global_pos: QPoint) -> None:
+    def _open_curve_style_popover(self, key: str, global_pos: QPoint) -> None:
         if not key:
             return
         self.canvas.set_selected_key(key)
@@ -7246,6 +7492,57 @@ class PreviewWorkspace(QWidget):
         self.style_drawer.select_series(key)
         self.curve_popover.style_panel.select_series(key)
         self.curve_popover.show_near(global_pos)
+
+    def _on_lane_style_requested(self, key: str, global_pos: QPoint) -> None:
+        """点击泳道顶条或信号胶囊的 ···：打开综合信号设置菜单（曲线样式只是其中一项）。"""
+        self._show_signal_action_menu(key, global_pos)
+
+    def _show_signal_action_menu(self, key: str, global_pos: QPoint) -> None:
+        """统一信号动作菜单（泳道 ··· / 顶部芯片 ··· / 实时读数 / 游标详表）。"""
+        if not key:
+            return
+        self.canvas.set_selected_key(key)
+        vis = bool(self.canvas.is_key_visible(key))
+        is_comp = plot_signal_menu.is_computed_key(key)
+        menu = QMenu(self)
+        acts = plot_signal_menu.populate_signal_menu(
+            menu,
+            key=key,
+            visible=vis,
+            is_computed=is_comp,
+            can_style=self.has_data(),
+            can_y_range=self.has_data(),
+            can_display=True,
+            can_solo=(len(self.canvas.keys()) > 1),
+            can_hide=True,
+            can_xy=self.has_data(),
+            can_remove=True,
+        )
+        chosen = menu.exec(global_pos)
+        if chosen is None:
+            return
+        if chosen is acts.get("style"):
+            self._open_curve_style_popover(key, global_pos)
+        elif chosen is acts.get("color"):
+            self._on_lane_color_requested(key)
+        elif chosen is acts.get("y_range"):
+            self._open_y_range_for_key(key)
+        elif chosen is acts.get("display"):
+            self.selected_panel.display_settings_requested.emit(key)
+        elif chosen is acts.get("vis"):
+            self._on_chip_visibility_toggled(key, not vis)
+        elif chosen is acts.get("solo"):
+            self._on_lane_solo_requested(key)
+        elif chosen is acts.get("edit_computed"):
+            self.computed_edit_requested.emit(key)
+        elif chosen is acts.get("delete_computed"):
+            self.computed_delete_requested.emit(key)
+        elif chosen is acts.get("set_x"):
+            self.selected_panel.set_xy_x_requested.emit(key)
+        elif chosen is acts.get("set_y"):
+            self.selected_panel.set_xy_y_requested.emit(key)
+        elif chosen is acts.get("remove"):
+            self.remove_signals_requested.emit([key])
 
     def _show_hidden_signals_menu(self) -> None:
         hidden = [k for k in self.canvas.keys() if not self.canvas.is_key_visible(k)]
@@ -7280,8 +7577,7 @@ class PreviewWorkspace(QWidget):
             self.btn_hud_hidden_sigs.setText(str(hidden_cnt))
             self.btn_hud_hidden_sigs.setVisible(has_h)
             self._qp_hidden_sep.setVisible(has_h)
-        is_chip_mode = (self._x_mode == "xy") or (self.canvas.mode in ("multi_axis", "single_axis"))
-        show_strip = bool(self.has_data() and keys and is_chip_mode)
+        show_strip = bool(self.has_data() and keys)
         self.signal_chip_strip.setVisible(show_strip)
         if show_strip:
             items: list[dict] = []
@@ -7315,6 +7611,9 @@ class PreviewWorkspace(QWidget):
         else:
             if self.view_popover.isVisible():
                 self.view_popover.hide()
+            if self.legend_popover.isVisible():
+                self.legend_popover.hide()
+            self._return_selected_panel_to_right_pane()
             self._return_axis_panel_to_right_pane()
             self._legend_visible = True
             self._right_pane.setVisible(True)
@@ -7327,7 +7626,17 @@ class PreviewWorkspace(QWidget):
             self.btn_legend.setChecked(flag)
         finally:
             self.btn_legend.blockSignals(False)
+        self._sync_legend_toggle_icon()
         self._position_floating_overlays()
+
+    def _sync_legend_toggle_icon(self) -> None:
+        is_open = bool(self._legend_visible and self._right_pane.isVisible())
+        self.btn_legend.setIcon(
+            ui_icons.icon("panel-right-filled" if is_open else "panel-right", size=16)
+        )
+        self.btn_legend.setToolTip(
+            i18n.tr("收起右侧图例与视图栏") if is_open else i18n.tr("展开右侧图例与视图栏")
+        )
 
     def _on_single_cursor_toggled(self, checked: bool) -> None:
         if self._drawer_guard:
@@ -7342,44 +7651,57 @@ class PreviewWorkspace(QWidget):
         self._sync_drawer_buttons()
 
     def _sync_right_pane_layout(self) -> None:
-        """同步右侧栏「图例 · 已选信号」与「坐标轴与视图」折叠/展开高度，全折叠时严格置顶。"""
-        if self.axis_view_panel.parentWidget() is self.view_popover:
+        """同步右侧栏「图例 · 已选信号」与「坐标轴与视图」折叠/展开/弹出高度，全折叠时严格置顶。"""
+        sel_docked = self.selected_panel.parentWidget() is self._right_splitter
+        axis_docked = self.axis_view_panel.parentWidget() is self._right_splitter
+        if not sel_docked and self.legend_popover.isVisible():
+            self.legend_popover.sync_hosted_size()
+        if not axis_docked and self.view_popover.isVisible():
             self.view_popover.sync_hosted_size()
-            self._sync_drawer_buttons()
-            return
+
         header_h = 34
-        sel_col = self.selected_panel.is_collapsed()
-        axis_col = self.axis_view_panel.is_collapsed()
+        sel_col = self.selected_panel.is_collapsed() if sel_docked else True
+        axis_col = self.axis_view_panel.is_collapsed() if axis_docked else True
         drawer_open = self.drawer.isVisible() and self.drawer.is_open()
 
+        docked_widgets = [self._right_splitter.widget(i) for i in range(self._right_splitter.count())]
         cur_sizes = list(self._right_splitter.sizes())
-        if len(cur_sizes) >= 2:
-            if not sel_col and cur_sizes[0] > 60:
-                self._right_saved_heights["selected"] = int(cur_sizes[0])
-            if not axis_col and cur_sizes[1] > 60:
-                self._right_saved_heights["axis"] = int(cur_sizes[1])
-            if drawer_open and len(cur_sizes) >= 3 and cur_sizes[2] > 60:
-                self._right_saved_heights["drawer"] = int(cur_sizes[2])
+        for idx, w in enumerate(docked_widgets):
+            if idx >= len(cur_sizes):
+                continue
+            if w is self.selected_panel and not sel_col and cur_sizes[idx] > 60:
+                self._right_saved_heights["selected"] = int(cur_sizes[idx])
+            elif w is self.axis_view_panel and not axis_col and cur_sizes[idx] > 60:
+                self._right_saved_heights["axis"] = int(cur_sizes[idx])
+            elif w is self.drawer and drawer_open and cur_sizes[idx] > 60:
+                self._right_saved_heights["drawer"] = int(cur_sizes[idx])
 
-        if sel_col:
-            self.selected_panel.setMinimumHeight(header_h)
-            self.selected_panel.setMaximumHeight(header_h)
-        else:
-            self.selected_panel.setMinimumHeight(140)
-            self.selected_panel.setMaximumHeight(16777215)
+        if sel_docked:
+            if sel_col:
+                self.selected_panel.setMinimumHeight(header_h)
+                self.selected_panel.setMaximumHeight(header_h)
+            else:
+                self.selected_panel.setMinimumHeight(140)
+                self.selected_panel.setMaximumHeight(16777215)
 
-        if axis_col:
-            self.axis_view_panel.setMinimumHeight(header_h)
-            self.axis_view_panel.setMaximumHeight(header_h)
-        else:
-            self.axis_view_panel.setMinimumHeight(140)
-            self.axis_view_panel.setMaximumHeight(16777215)
+        if axis_docked:
+            if axis_col:
+                self.axis_view_panel.setMinimumHeight(header_h)
+                self.axis_view_panel.setMaximumHeight(header_h)
+            else:
+                self.axis_view_panel.setMinimumHeight(140)
+                self.axis_view_panel.setMaximumHeight(16777215)
 
-        if sel_col and axis_col and not drawer_open:
-            # 两栏全折叠且抽屉关闭：锁死 splitter 高度并展开底部占位，保证两标题栏紧贴顶部不往下跑
-            collapsed_h = header_h * 2 + self._right_splitter.handleWidth()
-            self._right_splitter.setMaximumHeight(collapsed_h)
-            self._right_splitter.setSizes([header_h, header_h, 0])
+        docked_sections = (1 if sel_docked else 0) + (1 if axis_docked else 0)
+        all_docked_collapsed = (not sel_docked or sel_col) and (not axis_docked or axis_col) and not drawer_open
+        if all_docked_collapsed:
+            collapsed_h = header_h * docked_sections + self._right_splitter.handleWidth() * max(0, docked_sections - 1)
+            self._right_splitter.setMaximumHeight(max(0, collapsed_h))
+            sizes_c = [
+                (header_h if w in (self.selected_panel, self.axis_view_panel) else 0)
+                for w in docked_widgets
+            ]
+            self._right_splitter.setSizes(sizes_c)
             self._right_bottom_fill.setVisible(True)
             self._right_pane_layout.setStretchFactor(self._right_splitter, 0)
             self._right_pane_layout.setStretchFactor(self._right_bottom_fill, 1)
@@ -7392,19 +7714,26 @@ class PreviewWorkspace(QWidget):
         self._right_splitter.setMaximumHeight(16777215)
 
         pane_h = self._right_pane.height() if self._right_pane.height() > 160 else 640
-        used = (header_h if sel_col else 0) + (header_h if axis_col else 0)
+        used = (header_h if (sel_docked and sel_col) else 0) + (header_h if (axis_docked and axis_col) else 0)
         expanded_indices: list[tuple[int, int]] = []
-        if not sel_col:
-            expanded_indices.append((0, max(160, self._right_saved_heights.get("selected", 360))))
-        if not axis_col:
-            expanded_indices.append((1, max(160, self._right_saved_heights.get("axis", 260))))
-        if drawer_open:
-            expanded_indices.append((2, max(180, self._right_saved_heights.get("drawer", 240))))
-        new_sizes = [header_h if sel_col else 0, header_h if axis_col else 0, 0]
+        new_sizes = [0] * len(docked_widgets)
+        for idx, w in enumerate(docked_widgets):
+            if w is self.selected_panel:
+                if sel_col:
+                    new_sizes[idx] = header_h
+                else:
+                    expanded_indices.append((idx, max(160, self._right_saved_heights.get("selected", 360))))
+            elif w is self.axis_view_panel:
+                if axis_col:
+                    new_sizes[idx] = header_h
+                else:
+                    expanded_indices.append((idx, max(160, self._right_saved_heights.get("axis", 260))))
+            elif w is self.drawer and drawer_open:
+                expanded_indices.append((idx, max(180, self._right_saved_heights.get("drawer", 240))))
         avail = max(len(expanded_indices) * 140, pane_h - used)
         weight_sum = max(1, sum(w for _, w in expanded_indices))
-        for idx, w in expanded_indices:
-            new_sizes[idx] = max(140, int(round(avail * w / weight_sum)))
+        for idx, weight in expanded_indices:
+            new_sizes[idx] = max(140, int(round(avail * weight / weight_sum)))
         self._right_splitter.setSizes(new_sizes)
         self._sync_drawer_buttons()
 
@@ -7493,12 +7822,18 @@ class PreviewWorkspace(QWidget):
         self._drawer_guard = True
         try:
             axis_open = (
-                bool(self.is_legend_visible() and not self.axis_view_panel.is_collapsed())
+                bool(
+                    self.is_legend_visible()
+                    and self.axis_view_panel.parentWidget() is self._right_splitter
+                    and not self.axis_view_panel.is_collapsed()
+                )
                 or self.view_popover.isVisible()
             )
             self.btn_single_cursor.setChecked(bool(self.canvas._single_cursor_enabled))  # noqa: SLF001
             self.btn_ab.setChecked(bool(self.canvas._ab_enabled))  # noqa: SLF001
             self.btn_style.setChecked(axis_open)
+            if hasattr(self, "btn_hud_legend_popout"):
+                self.btn_hud_legend_popout.setChecked(self.legend_popover.isVisible())
             self.selected_panel.set_style_open_state(axis_open)
         finally:
             self._drawer_guard = False
@@ -7548,6 +7883,212 @@ class PreviewWorkspace(QWidget):
         )
         self._sync_xy_controls()
         self._sync_ref_lines_panel()
+        self._sync_y_axes_panel()
+
+    def _collect_y_axes_info(self) -> list[dict]:
+        """收集当前视图所有可调 Y 轴元数据，供「坐标轴与视图」面板展示和编辑。"""
+        entries: list[dict] = []
+        if not self.has_data():
+            return entries
+        if self._x_mode == "xy":
+            series = self.xy_canvas.series_data()
+            y_label = (
+                str(series[0].get("name") or "Y")
+                if len(series) == 1
+                else i18n.tr("X-Y 纵轴")
+            )
+            y_ovr = self.xy_canvas.y_override()
+            lo, hi = y_ovr if y_ovr is not None else self.xy_canvas.y_range()
+            col = str(series[0].get("color") or "") if series else ""
+            entries.append({
+                "id": "__xy_y__",
+                "label": y_label,
+                "keys": [str(s.get("key") or "") for s in series if s.get("key")],
+                "lo": float(lo),
+                "hi": float(hi),
+                "locked": y_ovr is not None,
+                "color": col,
+            })
+            return entries
+
+        vis_keys = self.canvas.visible_keys()
+        if not vis_keys:
+            return entries
+        mode = self.canvas.mode
+        if mode == "single_axis":
+            lo, hi = self.canvas.effective_y_range(vis_keys[0])
+            locked = any(self.canvas.y_override(k) is not None for k in vis_keys)
+            entries.append({
+                "id": "__single__",
+                "label": i18n.tr("共享 Y 轴"),
+                "keys": list(vis_keys),
+                "lo": float(lo),
+                "hi": float(hi),
+                "locked": locked,
+                "color": self.canvas.style(vis_keys[0]).color,
+            })
+            return entries
+
+        if mode == "unit_lanes":
+            groups = self.canvas._unit_groups()  # noqa: SLF001
+            for g_idx, (unit, g_keys) in enumerate(groups):
+                if not g_keys:
+                    continue
+                lo, hi = self.canvas.effective_y_range(g_keys[0])
+                locked = any(self.canvas.y_override(k) is not None for k in g_keys)
+                lbl = f"[{unit}]" if unit else i18n.tr("无单位")
+                if len(g_keys) == 1:
+                    meta = self.canvas._signal_meta.get(g_keys[0]) or {}  # noqa: SLF001
+                    sname = str(meta.get("signal") or g_keys[0])
+                    lbl = f"{sname} [{unit}]" if unit else sname
+                entries.append({
+                    "id": f"unit:{g_idx}:{unit}",
+                    "label": lbl,
+                    "keys": list(g_keys),
+                    "lo": float(lo),
+                    "hi": float(hi),
+                    "locked": locked,
+                    "color": self.canvas.style(g_keys[0]).color,
+                })
+            return entries
+
+        if mode == "multi_axis":
+            axes, _mapping = self.canvas._multi_axes()  # noqa: SLF001
+            for a_idx, ax in enumerate(axes):
+                a_keys = list(ax.get("keys") or [])
+                if not a_keys:
+                    continue
+                lo, hi = self.canvas.effective_y_range(a_keys[0])
+                locked = any(self.canvas.y_override(k) is not None for k in a_keys)
+                lbl = str(ax.get("label") or "")
+                if not lbl:
+                    meta = self.canvas._signal_meta.get(a_keys[0]) or {}  # noqa: SLF001
+                    lbl = str(meta.get("signal") or a_keys[0])
+                aid = f"key:{a_keys[0]}" if len(a_keys) == 1 else f"grp:{a_idx}:{a_keys[0]}"
+                entries.append({
+                    "id": aid,
+                    "label": lbl,
+                    "keys": a_keys,
+                    "lo": float(lo),
+                    "hi": float(hi),
+                    "locked": locked,
+                    "color": self.canvas.style(a_keys[0]).color,
+                })
+            return entries
+
+        # lanes 模式：每条可见信号一条独立 Y 轴
+        for k in vis_keys:
+            meta = self.canvas._signal_meta.get(k) or {}  # noqa: SLF001
+            sname = str(meta.get("signal") or k)
+            unit = self.canvas.effective_unit(k)
+            lbl = f"{sname} [{unit}]" if unit else sname
+            lo, hi = self.canvas.effective_y_range(k)
+            entries.append({
+                "id": f"key:{k}",
+                "label": lbl,
+                "keys": [k],
+                "lo": float(lo),
+                "hi": float(hi),
+                "locked": self.canvas.y_override(k) is not None,
+                "color": self.canvas.style(k).color,
+            })
+        return entries
+
+    def _axis_id_for_keys(self, target_keys: list[str], entries: list[dict] | None = None) -> str:
+        axes = entries if entries is not None else self._collect_y_axes_info()
+        if not axes:
+            return ""
+        t_set = {str(k) for k in target_keys if k}
+        for a in axes:
+            if t_set and set(a.get("keys") or []) == t_set:
+                return str(a["id"])
+        for a in axes:
+            if t_set & set(a.get("keys") or []):
+                return str(a["id"])
+        return str(axes[0]["id"])
+
+    def _sync_y_axes_panel(self, *, selected_axis_id: str | None = None) -> list[dict]:
+        entries = self._collect_y_axes_info()
+        self._y_axes_cache = entries
+        self.axis_view_panel.set_y_axes(entries, selected_axis_id=selected_axis_id)
+        return entries
+
+    def _focus_y_range_in_axis_panel(
+        self,
+        axis_id: str,
+        *,
+        expand_panel: bool = True,
+        focus_input: bool = True,
+    ) -> None:
+        """展开「坐标轴与视图」并跳到指定 Y 轴的范围编辑框。"""
+        entries = self._sync_y_axes_panel(selected_axis_id=axis_id)
+        if not entries:
+            return
+        if expand_panel:
+            if self.view_popover.isVisible():
+                self.view_popover.raise_()
+                self.view_popover.activateWindow()
+            else:
+                if not self.is_legend_visible():
+                    self.set_legend_visible(True)
+                self.axis_view_panel.set_collapsed(False, emit=False)
+                self._sync_right_pane_layout()
+        elif self.is_legend_visible() and self.axis_view_panel.is_collapsed():
+            self.axis_view_panel.set_collapsed(False, emit=False)
+            self._sync_right_pane_layout()
+        self.axis_view_panel.select_y_axis(axis_id, focus_input=focus_input)
+        self._sync_drawer_buttons()
+
+    def _open_y_range_for_key(self, key: str) -> None:
+        entries = self._sync_y_axes_panel()
+        aid = self._axis_id_for_keys([key], entries)
+        if aid:
+            self._focus_y_range_in_axis_panel(aid, expand_panel=True, focus_input=True)
+
+    def _on_canvas_y_axis_clicked(self, y_hit) -> None:
+        if not y_hit:
+            return
+        _axis_label, y_keys, _rng, _locked = y_hit
+        entries = self._sync_y_axes_panel()
+        aid = self._axis_id_for_keys(list(y_keys or []), entries)
+        if aid:
+            self._focus_y_range_in_axis_panel(aid, expand_panel=False, focus_input=False)
+
+    def _on_xy_y_axis_clicked(self) -> None:
+        self._sync_y_axes_panel(selected_axis_id="__xy_y__")
+        self._focus_y_range_in_axis_panel("__xy_y__", expand_panel=False, focus_input=False)
+
+    def _on_axis_y_selected(self, axis_id: str) -> None:
+        entries = getattr(self, "_y_axes_cache", None) or self._collect_y_axes_info()
+        entry = next((a for a in entries if a["id"] == axis_id), None)
+        if entry and entry.get("keys"):
+            self.canvas.set_selected_key(entry["keys"][0])
+
+    def _on_axis_y_range_applied(self, axis_id: str, lo, hi) -> None:
+        entries = getattr(self, "_y_axes_cache", None) or self._collect_y_axes_info()
+        entry = next((a for a in entries if a["id"] == axis_id), None)
+        if entry is None:
+            return
+        if axis_id == "__xy_y__":
+            if lo is None or hi is None:
+                self.xy_canvas.set_y_override(None, None)
+            else:
+                self.xy_canvas.set_y_override(float(lo), float(hi))
+            self._sync_y_axes_panel(selected_axis_id="__xy_y__")
+            return
+        y_keys = list(entry.get("keys") or [])
+        if not y_keys:
+            return
+        if lo is None or hi is None:
+            self.canvas.set_y_override_keys(y_keys, None, None)
+        else:
+            self.canvas.set_y_override_keys(y_keys, float(lo), float(hi))
+        self._sync_style_drawer()
+        self._sync_y_axes_panel(selected_axis_id=axis_id)
+        self._emit_settings()
+        for popup in list(self._lane_popups):
+            if hasattr(popup, "refresh_shared_data"):
+                popup.refresh_shared_data()
 
     def _xy_candidate_items(self) -> list[dict]:
         """X-Y 轴可选信号列表：覆盖当前标签页全部已载入信号（含计算信号，不受 T-Y 隐藏状态限制）。"""
@@ -7952,6 +8493,42 @@ class PreviewWorkspace(QWidget):
         color_actions = plot_color_actions.populate_color_menu(
             menu, targets=color_targets, preferred_key=preferred_color_key
         )
+        # 计算信号编辑/删除公式入口（画布曲线 / 坐标轴右键均直达）
+        comp_candidates: list[str] = []
+        if y_axis_hit is not None:
+            comp_candidates.extend(k for k in y_axis_hit[1] if plot_signal_menu.is_computed_key(k))
+        if preferred_color_key and plot_signal_menu.is_computed_key(preferred_color_key):
+            comp_candidates.insert(0, preferred_color_key)
+        for k in (
+            [str(s.get("key") or "") for s in self.xy_canvas.series_data()] + ([self._xy_x_key] if self._xy_x_key else [])
+            if self._x_mode == "xy"
+            else self.canvas.visible_keys()
+        ):
+            if plot_signal_menu.is_computed_key(k) and k not in comp_candidates:
+                comp_candidates.append(k)
+        comp_edit_actions: dict = {}
+        comp_del_actions: dict = {}
+        if comp_candidates:
+            comp_pairs = [
+                (k, str((self.canvas._signal_meta.get(k) or {}).get("signal") or k))  # noqa: SLF001
+                for k in comp_candidates
+            ]
+            pref_comp = (
+                comp_candidates[0]
+                if (
+                    (preferred_color_key and plot_signal_menu.is_computed_key(preferred_color_key))
+                    or (y_axis_hit is not None and any(plot_signal_menu.is_computed_key(k) for k in y_axis_hit[1]))
+                )
+                else None
+            )
+            targets = (
+                [pair for pair in comp_pairs if pair[0] == pref_comp]
+                if pref_comp
+                else comp_pairs
+            )
+            comp_edit_actions, comp_del_actions = plot_signal_menu.populate_computed_formula_actions(
+                menu, computed_targets=targets
+            )
         hit_key, hit_y = self.canvas.hit_y_at(self.canvas._last_context_pos)  # noqa: SLF001
         ref_label = (
             f"在此添加平行参考线 (Y={_fmt_num(hit_y, 5)})…"
@@ -7966,27 +8543,12 @@ class PreviewWorkspace(QWidget):
         chosen = menu.exec(global_pos)
         if chosen is not None and chosen is act_set_yrange:
             if y_axis_hit is not None:
-                axis_label, y_keys, (cur_lo, cur_hi), is_locked = y_axis_hit
-                action, rng = plot_y_range.YAxisRangeDialog.prompt(
-                    self, axis_label=axis_label, current_lo=cur_lo, current_hi=cur_hi, is_locked=is_locked
-                )
-                if action == "set" and rng is not None:
-                    self.canvas.set_y_override_keys(y_keys, rng[0], rng[1])
-                    self._sync_style_drawer()
-                    self._emit_settings()
-                elif action == "auto":
-                    self.canvas.set_y_override_keys(y_keys, None, None)
-                    self._sync_style_drawer()
-                    self._emit_settings()
+                entries = self._sync_y_axes_panel()
+                aid = self._axis_id_for_keys(list(y_axis_hit[1] or []), entries)
+                if aid:
+                    self._focus_y_range_in_axis_panel(aid, expand_panel=True, focus_input=True)
             elif xy_y_hit is not None:
-                axis_label, (cur_lo, cur_hi), is_locked = xy_y_hit
-                action, rng = plot_y_range.YAxisRangeDialog.prompt(
-                    self, axis_label=axis_label, current_lo=cur_lo, current_hi=cur_hi, is_locked=is_locked
-                )
-                if action == "set" and rng is not None:
-                    self.xy_canvas.set_y_override(rng[0], rng[1])
-                elif action == "auto":
-                    self.xy_canvas.set_y_override(None, None)
+                self._focus_y_range_in_axis_panel("__xy_y__", expand_panel=True, focus_input=True)
         elif chosen is not None and chosen is act_auto_yrange:
             if y_axis_hit is not None:
                 self.canvas.set_y_override_keys(y_axis_hit[1], None, None)
@@ -7994,6 +8556,11 @@ class PreviewWorkspace(QWidget):
                 self._emit_settings()
             elif xy_y_hit is not None:
                 self.xy_canvas.set_y_override(None, None)
+                self._sync_y_axes_panel(selected_axis_id="__xy_y__")
+        elif chosen in comp_edit_actions:
+            self.computed_edit_requested.emit(comp_edit_actions[chosen])
+        elif chosen in comp_del_actions:
+            self.computed_delete_requested.emit(comp_del_actions[chosen])
         elif chosen in color_actions:
             self._on_lane_color_requested(color_actions[chosen])
         elif chosen is act_fit_all:
@@ -8081,6 +8648,7 @@ class PreviewWorkspace(QWidget):
             self._xy_bar.setVisible(False)
         self._sync_signal_chips()
         self._update_minimap_visibility()
+        self._sync_y_axes_panel()
         self._position_floating_overlays()
 
     def plot_xy_now(self) -> None:
@@ -8403,12 +8971,112 @@ class PreviewWorkspace(QWidget):
     def _on_style_minimap_toggled(self, checked: bool) -> None:
         self._minimap_user_pref = bool(checked)
         self._update_minimap_visibility()
+        self._sync_y_axes_panel()
+
+    def is_minimap_visible(self) -> bool:
+        return bool(self.minimap.isVisible())
+
+    def set_minimap_visible(self, visible: bool) -> None:
+        self._on_style_minimap_toggled(bool(visible))
+
+    def is_live_readouts_expanded(self) -> bool:
+        return bool(self.live_readouts.isVisible() and self.live_readouts.is_expanded())
+
+    def set_live_readouts_expanded(self, expanded: bool) -> None:
+        if not self.has_data():
+            return
+        self.live_readouts.setVisible(True)
+        self.live_readouts.set_expanded(bool(expanded))
+        self._position_floating_overlays()
+
+    def has_active_cursors(self) -> bool:
+        return bool(
+            self.canvas._single_cursor_enabled  # noqa: SLF001
+            or self.canvas._cursor_c is not None  # noqa: SLF001
+            or self.canvas._ab_enabled  # noqa: SLF001
+            or self.canvas._cursor_a is not None  # noqa: SLF001
+            or self.canvas._cursor_b is not None  # noqa: SLF001
+        )
+
+    def clear_all_cursors(self) -> None:
+        if self.canvas._ab_enabled or self.canvas._cursor_a is not None or self.canvas._cursor_b is not None:  # noqa: SLF001
+            self.canvas.set_ab_mode(False)
+        if self.canvas._single_cursor_enabled or self.canvas._cursor_c is not None:  # noqa: SLF001
+            self.canvas.set_single_cursor_mode(False)
+        if hasattr(self, "btn_ab_cursor"):
+            self.btn_ab_cursor.blockSignals(True)
+            self.btn_ab_cursor.setChecked(False)
+            self.btn_ab_cursor.blockSignals(False)
+        if hasattr(self, "btn_single_cursor"):
+            self.btn_single_cursor.blockSignals(True)
+            self.btn_single_cursor.setChecked(False)
+            self.btn_single_cursor.blockSignals(False)
+        self._sync_drawer_buttons()
+
+    def clear_all_ref_lines(self) -> None:
+        if not self.canvas.reference_lines():
+            return
+        self.canvas.set_reference_lines([])
+        self._sync_ref_lines_panel()
+        self._emit_settings()
+
+    def current_view_window(self) -> tuple[float, float] | None:
+        if not self.has_data():
+            return None
+        t0, t1 = self.canvas._view  # noqa: SLF001
+        if t1 > t0:
+            return (float(t0), float(t1))
+        f0, f1 = self.canvas._full  # noqa: SLF001
+        return (float(f0), float(f1)) if f1 > f0 else None
+
+    def signal_stats_rows(self) -> list[dict]:
+        rows: list[dict] = []
+        for key in self.canvas.keys():
+            meta = self.canvas._signal_meta.get(key) or {}  # noqa: SLF001
+            st = self.canvas.stats(key) or {}
+            style = self.canvas.style(key)
+            mn = st.get("vmin") if st.get("vmin") is not None else st.get("min")
+            mx = st.get("vmax") if st.get("vmax") is not None else st.get("max")
+            span = None
+            try:
+                if mn is not None and mx is not None:
+                    span = float(mx) - float(mn)
+            except (TypeError, ValueError):
+                span = None
+            ch = meta.get("channel")
+            msg = str(meta.get("message") or "")
+            is_comp = bool(meta.get("is_computed"))
+            if is_comp:
+                source = "ƒ"
+            elif ch is not None and msg:
+                source = f"Ch{ch} · {msg}"
+            elif ch is not None:
+                source = f"Ch{ch}"
+            else:
+                source = msg or "—"
+            unit = str(meta.get("unit") or "")
+            rows.append({
+                "key": key,
+                "label": str(meta.get("label") or meta.get("signal") or key),
+                "source": source,
+                "unit": unit,
+                "count": st.get("count"),
+                "min": mn,
+                "mean": st.get("mean"),
+                "max": mx,
+                "span": span,
+                "decimals": None,
+                "color": style.color,
+                "is_computed": is_comp,
+            })
+        return rows
 
     # ----------------------------------------------------------- Minimap 联动 ----
     def _on_canvas_viewport_changed(self, full_t0: float, full_t1: float,
                                     view_t0: float, view_t1: float) -> None:
         self.minimap.set_range(full_t0, full_t1, view_t0, view_t1)
         self._update_minimap_visibility()
+        self._sync_y_axes_panel()
 
     def _on_canvas_view_refreshed(self) -> None:
         if self.has_data():
@@ -8451,6 +9119,7 @@ class PreviewWorkspace(QWidget):
                 except Exception:
                     pass
         self._update_minimap_visibility()
+        self._sync_y_axes_panel()
 
     def _update_minimap_visibility(self) -> None:
         if not self.has_data() or not self.canvas.any_visible():
@@ -8603,6 +9272,7 @@ class PreviewWorkspace(QWidget):
             self._refresh_xy_view(reset_view=True)
         self._update_inline_notice()
         self._update_minimap_visibility()
+        self._sync_y_axes_panel()
         self._schedule_prefetch_poll()
         self._warm_pyramid_keys.update(self.canvas.active_keys())
         self._activate_keys(self.canvas.visible_keys())
@@ -8642,6 +9312,7 @@ class PreviewWorkspace(QWidget):
             self._refresh_xy_view(reset_view=True)
         self._update_inline_notice()
         self._update_minimap_visibility()
+        self._sync_y_axes_panel()
         self._emit_plot_state()
         self._emit_settings()
 
@@ -8739,6 +9410,7 @@ class PreviewWorkspace(QWidget):
         self._sync_style_drawer()
         self._update_inline_notice()
         self._update_minimap_visibility()
+        self._sync_y_axes_panel()
         self._emit_plot_state()
         self._emit_settings()
 
@@ -8757,6 +9429,7 @@ class PreviewWorkspace(QWidget):
         self._sync_style_drawer()
         self._update_inline_notice()
         self._update_minimap_visibility()
+        self._sync_y_axes_panel()
         self._emit_plot_state()
         self._emit_settings()
 
@@ -8771,6 +9444,7 @@ class PreviewWorkspace(QWidget):
         self._sync_style_drawer()
         self._update_inline_notice()
         self._update_minimap_visibility()
+        self._sync_y_axes_panel()
         self._emit_plot_state()
         self._emit_settings()
 
@@ -8800,6 +9474,7 @@ class PreviewWorkspace(QWidget):
         self._sync_style_drawer()
         self._update_inline_notice()
         self._update_minimap_visibility()
+        self._sync_y_axes_panel()
         self._emit_plot_state()
         self._emit_settings()
 
@@ -8934,6 +9609,7 @@ class PreviewWorkspace(QWidget):
             self._sync_style_drawer()
             self._update_inline_notice()
             self._update_minimap_visibility()
+            self._sync_y_axes_panel()
             self.clear_stale_notice()
             self._emit_plot_state()
             self._emit_settings()
@@ -9122,6 +9798,7 @@ class PreviewWorkspace(QWidget):
             self._sync_style_drawer()
             self._update_inline_notice()
             self._update_minimap_visibility()
+            self._sync_y_axes_panel()
             self._emit_plot_state()
         else:
             # 尚未打开会话：仅应用模式/配色/参考线/单位覆盖等视图配置
@@ -9846,6 +10523,8 @@ class PreviewWorkspace(QWidget):
             result["decimals_overrides"] = dec_ov
         if self._computed_specs:
             result["computed_signals"] = [s.to_dict() for s in self._computed_specs.values()]
+        if getattr(self, "_hud_optional_tools", None):
+            result["hud_tools"] = sorted(self._hud_optional_tools)
         return result
 
     def apply_plot_settings(self, settings: dict | None, *, defer_ui: bool = False) -> None:
@@ -9918,6 +10597,10 @@ class PreviewWorkspace(QWidget):
                     self._computed_specs[parsed_cs.key] = parsed_cs
             if not defer_ui and self._session is not None:
                 self.materialize_computed_signals()
+        if "hud_tools" in settings and isinstance(settings.get("hud_tools"), list):
+            self._hud_optional_tools = {str(t) for t in settings["hud_tools"] if isinstance(t, str)}
+            if not defer_ui:
+                self._apply_hud_tool_visibility()
         self.canvas._apply_settings_to_style(settings)  # noqa: SLF001
         if defer_ui:
             return
@@ -10080,15 +10763,30 @@ class PreviewWorkspace(QWidget):
             )
         self.btn_style.setIcon(ui_icons.icon("sliders-h", size=15))
         self.btn_export.setIcon(ui_icons.icon("export-up", size=14))
-        self.btn_legend.setIcon(ui_icons.icon("panel-right", size=16))
+        self._sync_legend_toggle_icon()
+        if hasattr(self, "btn_hud_legend_popout"):
+            self.btn_hud_legend_popout.setIcon(ui_icons.icon("popout", size=14))
+            self.btn_hud_legend_popout.setToolTip(i18n.tr("弹出独立图例浮窗"))
+        if hasattr(self, "btn_hud_copy_img"):
+            self.btn_hud_copy_img.setIcon(ui_icons.icon("image", size=14))
+            self.btn_hud_copy_img.setToolTip(i18n.tr("复制截图") + " (Ctrl+Shift+C)")
+        if hasattr(self, "btn_hud_customize"):
+            self.btn_hud_customize.setIcon(ui_icons.icon("more-v", size=14))
+            self.btn_hud_customize.setToolTip(i18n.tr("自定义底部工具栏图标"))
+        if hasattr(self, "legend_popover"):
+            self.legend_popover.apply_theme()
         self.btn_maximize.setIcon(
             ui_icons.icon("minimize" if self._maximized else "maximize", size=15)
         )
         if hasattr(self, "btn_hud_hidden_sigs"):
             self.btn_hud_hidden_sigs.setIcon(ui_icons.icon("eye-off", size=13))
+        self._act_copy_img.setIcon(ui_icons.icon("image", size=14))
         self._act_png.setIcon(ui_icons.icon("image", size=14))
         self._act_csv.setIcon(ui_icons.icon("table", size=14))
         self._act_html.setIcon(ui_icons.icon("file-chart", size=14))
+        self._act_fit_all_m.setIcon(ui_icons.icon("fit-all", size=14))
+        self._act_fit_x_m.setIcon(ui_icons.icon("fit-x", size=14))
+        self._act_fit_y_m.setIcon(ui_icons.icon("fit-y", size=14))
         self._empty_icon.setPixmap(ui_icons.icon("waveform", size=38, color=pal.icon_empty).pixmap(38, 38))
 
         is_dark = pal.mode == theme_tokens.DARK_MODE

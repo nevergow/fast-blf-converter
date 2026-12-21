@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -27,6 +28,7 @@ try:
     import i18n  # type: ignore
     import icons as ui_icons  # type: ignore
     import palettes as color_palettes  # type: ignore
+    import plot_y_range  # type: ignore
     import theme_tokens  # type: ignore
     from plot_format import (  # type: ignore
         TIME_FORMAT_CHOICES,
@@ -37,6 +39,7 @@ except ImportError:
     from gui import i18n  # type: ignore
     from gui import icons as ui_icons  # type: ignore
     from gui import palettes as color_palettes  # type: ignore
+    from gui import plot_y_range  # type: ignore
     from gui import theme_tokens  # type: ignore
     from gui.plot_format import (  # type: ignore
         TIME_FORMAT_CHOICES,
@@ -72,11 +75,14 @@ class AxisViewPanel(QFrame):
     """右侧栏平级可折叠分区：坐标轴与视图（X 轴时间口径 / X-Y 自定义轴 / 视图显示 / 平行参考线）。"""
 
     collapse_toggled = Signal(bool)
+    popout_requested = Signal()
     time_format_changed = Signal(str)
     minimap_toggled = Signal(bool)
     mean_toggled = Signal(bool)
     show_units_toggled = Signal(bool)
     palette_changed = Signal(str, bool)
+    y_axis_selected = Signal(str)
+    y_axis_range_applied = Signal(str, object, object)  # (axis_id, lo_or_none, hi_or_none)
     x_mode_changed = Signal(str)           # "time" | "xy"
     xy_signal_changed = Signal(str)        # x_key
     xy_y_signal_changed = Signal(str)      # primary y_key
@@ -101,6 +107,9 @@ class AxisViewPanel(QFrame):
         self._ref_count: int = 0
         self._palette_id: str = color_palettes.DEFAULT_PALETTE_ID
         self._pending_palette_id: str | None = None
+        self._y_axes: list[dict] = []
+        self._selected_y_axis_id: str = ""
+        self._yrange_guard: bool = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -124,6 +133,17 @@ class AxisViewPanel(QFrame):
         self.btn_collapse.clicked.connect(lambda: self.set_collapsed(not self._collapsed, emit=True))
         h_row.addWidget(self.btn_collapse, 0)
         h_row.addStretch(1)
+
+        self.btn_popout = QToolButton(header)
+        self.btn_popout.setObjectName("panelActionBtn")
+        self.btn_popout.setIcon(ui_icons.icon("popout", size=14))
+        self.btn_popout.setIconSize(QSize(14, 14))
+        self.btn_popout.setFixedSize(24, 24)
+        self.btn_popout.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_popout.setToolTip(i18n.tr("弹出为独立悬浮窗（关闭后自动回到右侧栏）"))
+        self.btn_popout.clicked.connect(self.popout_requested.emit)
+        h_row.addWidget(self.btn_popout, 0, Qt.AlignmentFlag.AlignVCenter)
+
         outer.addWidget(header, 0)
 
         # 紧凑双 Tab 切换条：融合「视图与坐标轴」与「参考线」
@@ -304,6 +324,86 @@ class AxisViewPanel(QFrame):
         sec_y = QLabel("Y 轴与显示", body)
         sec_y.setObjectName("drawerSectionTitle")
         lay.addWidget(sec_y)
+
+        # Y 轴范围设置卡（点击画布 Y 轴自动选中，右键「设置 Y 轴范围」直达此处）
+        self._y_range_card = QFrame(body)
+        self._y_range_card.setObjectName("axisYRangeCard")
+        yr_lay = QVBoxLayout(self._y_range_card)
+        yr_lay.setContentsMargins(8, 7, 8, 8)
+        yr_lay.setSpacing(6)
+
+        yr_hdr = QHBoxLayout()
+        yr_hdr.setContentsMargins(0, 0, 0, 0)
+        yr_hdr.setSpacing(4)
+        self._lbl_yrange_title = QLabel(i18n.tr("Y 轴范围"), self._y_range_card)
+        self._lbl_yrange_title.setObjectName("styleFieldLabel")
+        yr_hdr.addWidget(self._lbl_yrange_title, 0)
+        self._lbl_yrange_status = QLabel(i18n.tr("自动"), self._y_range_card)
+        self._lbl_yrange_status.setObjectName("axisYRangeBadge")
+        yr_hdr.addWidget(self._lbl_yrange_status, 0)
+        yr_hdr.addStretch(1)
+        self.btn_yrange_auto = QToolButton(self._y_range_card)
+        self.btn_yrange_auto.setObjectName("axisRefActionBtn")
+        self.btn_yrange_auto.setText(i18n.tr("恢复自动"))
+        self.btn_yrange_auto.setFixedHeight(20)
+        self.btn_yrange_auto.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_yrange_auto.setEnabled(False)
+        self.btn_yrange_auto.clicked.connect(self._on_yrange_auto_clicked)
+        yr_hdr.addWidget(self.btn_yrange_auto, 0)
+        yr_lay.addLayout(yr_hdr)
+
+        self.combo_y_axis = QComboBox(self._y_range_card)
+        self.combo_y_axis.setObjectName("styleTargetCombo")
+        self.combo_y_axis.setIconSize(QSize(10, 10))
+        self.combo_y_axis.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_y_axis.setMinimumContentsLength(8)
+        self.combo_y_axis.setMinimumWidth(0)
+        self.combo_y_axis.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.combo_y_axis.currentIndexChanged.connect(self._on_y_axis_combo_changed)
+        yr_lay.addWidget(self.combo_y_axis)
+
+        yr_inputs = QHBoxLayout()
+        yr_inputs.setContentsMargins(0, 0, 0, 0)
+        yr_inputs.setSpacing(4)
+        self.edit_y_min = QLineEdit(self._y_range_card)
+        self.edit_y_min.setObjectName("axisYRangeInput")
+        self.edit_y_min.setPlaceholderText(i18n.tr("最小值"))
+        self.edit_y_min.setFixedHeight(26)
+        self.edit_y_min.textChanged.connect(self._validate_y_range_inputs)
+        self.edit_y_min.returnPressed.connect(self._on_yrange_apply_clicked)
+        yr_inputs.addWidget(self.edit_y_min, 1)
+
+        lbl_sep = QLabel("–", self._y_range_card)
+        lbl_sep.setObjectName("styleFieldLabel")
+        lbl_sep.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        yr_inputs.addWidget(lbl_sep, 0)
+
+        self.edit_y_max = QLineEdit(self._y_range_card)
+        self.edit_y_max.setObjectName("axisYRangeInput")
+        self.edit_y_max.setPlaceholderText(i18n.tr("最大值"))
+        self.edit_y_max.setFixedHeight(26)
+        self.edit_y_max.textChanged.connect(self._validate_y_range_inputs)
+        self.edit_y_max.returnPressed.connect(self._on_yrange_apply_clicked)
+        yr_inputs.addWidget(self.edit_y_max, 1)
+
+        self.btn_yrange_apply = QToolButton(self._y_range_card)
+        self.btn_yrange_apply.setObjectName("axisYRangeApplyBtn")
+        self.btn_yrange_apply.setText(i18n.tr("应用"))
+        self.btn_yrange_apply.setFixedHeight(26)
+        self.btn_yrange_apply.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_yrange_apply.setEnabled(False)
+        self.btn_yrange_apply.clicked.connect(self._on_yrange_apply_clicked)
+        yr_inputs.addWidget(self.btn_yrange_apply, 0)
+        yr_lay.addLayout(yr_inputs)
+
+        self._lbl_yrange_err = QLabel("", self._y_range_card)
+        self._lbl_yrange_err.setObjectName("axisYRangeErr")
+        self._lbl_yrange_err.setWordWrap(True)
+        self._lbl_yrange_err.setVisible(False)
+        yr_lay.addWidget(self._lbl_yrange_err)
+
+        lay.addWidget(self._y_range_card)
 
         self.chk_mean = QCheckBox("叠加均值线", body)
         self.chk_mean.setChecked(True)
@@ -723,12 +823,158 @@ class AxisViewPanel(QFrame):
         val = str(self.combo_xy_style.itemData(index) or "scatter")
         self.xy_style_changed.emit(val)
 
+    def set_popout_button_visible(self, visible: bool) -> None:
+        self.btn_popout.setVisible(bool(visible))
+
+    def set_y_axes(self, axes: list[dict], *, selected_axis_id: str | None = None) -> None:
+        """同步当前视图全部可调 Y 轴及其范围，供点击坐标轴或右键编辑即时联动。"""
+        self._y_axes = [dict(a) for a in (axes or [])]
+        target_id = (
+            str(selected_axis_id)
+            if selected_axis_id is not None and str(selected_axis_id)
+            else self._selected_y_axis_id
+        )
+        valid_ids = [str(a.get("id") or "") for a in self._y_axes]
+        if target_id not in valid_ids:
+            target_id = valid_ids[0] if valid_ids else ""
+        axis_changed = (target_id != self._selected_y_axis_id) or (selected_axis_id is not None)
+        self._selected_y_axis_id = target_id
+
+        self._yrange_guard = True
+        try:
+            self.combo_y_axis.clear()
+            for a in self._y_axes:
+                aid = str(a.get("id") or "")
+                lbl = str(a.get("label") or aid)
+                col = str(a.get("color") or "")
+                if col:
+                    self.combo_y_axis.addItem(_color_dot_icon(col, 8), lbl, aid)
+                else:
+                    self.combo_y_axis.addItem(lbl, aid)
+            idx = self.combo_y_axis.findData(target_id)
+            if idx >= 0:
+                self.combo_y_axis.setCurrentIndex(idx)
+            has_axes = bool(self._y_axes)
+            self.combo_y_axis.setEnabled(has_axes)
+            self.edit_y_min.setEnabled(has_axes)
+            self.edit_y_max.setEnabled(has_axes)
+            editing_now = self.edit_y_min.hasFocus() or self.edit_y_max.hasFocus()
+            if axis_changed or not editing_now:
+                self._sync_selected_y_axis_fields()
+        finally:
+            self._yrange_guard = False
+        self._validate_y_range_inputs()
+
+    def select_y_axis(self, axis_id: str, *, focus_input: bool = False) -> bool:
+        """在面板中选中指定 Y 轴并滚动到 Y 轴范围编辑区；可选自动聚焦输入框。"""
+        aid = str(axis_id or "")
+        idx = self.combo_y_axis.findData(aid)
+        if idx < 0:
+            return False
+        self.set_active_tab("view")
+        if self._collapsed:
+            self.set_collapsed(False, emit=True)
+        self._yrange_guard = True
+        try:
+            self.combo_y_axis.setCurrentIndex(idx)
+            self._selected_y_axis_id = aid
+            self._sync_selected_y_axis_fields()
+        finally:
+            self._yrange_guard = False
+        self._validate_y_range_inputs()
+        self._scroll.ensureWidgetVisible(self._y_range_card, 0, 24)
+        if focus_input:
+            self.edit_y_min.setFocus(Qt.FocusReason.OtherFocusReason)
+            self.edit_y_min.selectAll()
+        return True
+
+    def selected_y_axis_id(self) -> str:
+        return self._selected_y_axis_id
+
+    def _current_y_axis_entry(self) -> dict | None:
+        for a in self._y_axes:
+            if str(a.get("id") or "") == self._selected_y_axis_id:
+                return a
+        return self._y_axes[0] if self._y_axes else None
+
+    def _sync_selected_y_axis_fields(self) -> None:
+        entry = self._current_y_axis_entry()
+        if entry is None:
+            self.edit_y_min.setText("")
+            self.edit_y_max.setText("")
+            self._lbl_yrange_status.setText(i18n.tr("自动"))
+            self._lbl_yrange_status.setProperty("locked", "false")
+            self.btn_yrange_auto.setEnabled(False)
+            self._lbl_yrange_err.setVisible(False)
+            return
+        lo = float(entry.get("lo", 0.0))
+        hi = float(entry.get("hi", 1.0))
+        locked = bool(entry.get("locked", False))
+        self.edit_y_min.setText(plot_y_range.format_bound(lo))
+        self.edit_y_max.setText(plot_y_range.format_bound(hi))
+        self._lbl_yrange_status.setText(i18n.tr("已锁定") if locked else i18n.tr("自动"))
+        self._lbl_yrange_status.setProperty("locked", "true" if locked else "false")
+        self._lbl_yrange_status.style().unpolish(self._lbl_yrange_status)
+        self._lbl_yrange_status.style().polish(self._lbl_yrange_status)
+        self.btn_yrange_auto.setEnabled(locked)
+        self._lbl_yrange_err.setVisible(False)
+
+    def _on_y_axis_combo_changed(self, index: int) -> None:
+        if self._yrange_guard:
+            return
+        aid = str(self.combo_y_axis.itemData(index) or "")
+        self._selected_y_axis_id = aid
+        self._yrange_guard = True
+        try:
+            self._sync_selected_y_axis_fields()
+        finally:
+            self._yrange_guard = False
+        self._validate_y_range_inputs()
+        if aid:
+            self.y_axis_selected.emit(aid)
+
+    def _validate_y_range_inputs(self) -> tuple[float, float] | None:
+        if not self._y_axes:
+            self.btn_yrange_apply.setEnabled(False)
+            self._lbl_yrange_err.setVisible(False)
+            return None
+        rng, err = plot_y_range.parse_y_range(self.edit_y_min.text(), self.edit_y_max.text())
+        if rng is None:
+            self.btn_yrange_apply.setEnabled(False)
+            self._lbl_yrange_err.setText(err)
+            self._lbl_yrange_err.setVisible(bool(self.edit_y_min.text().strip() or self.edit_y_max.text().strip()))
+            return None
+        self.btn_yrange_apply.setEnabled(True)
+        self._lbl_yrange_err.setVisible(False)
+        return rng
+
+    def _on_yrange_apply_clicked(self) -> None:
+        rng = self._validate_y_range_inputs()
+        if rng is None or not self._selected_y_axis_id:
+            return
+        self.y_axis_range_applied.emit(self._selected_y_axis_id, rng[0], rng[1])
+
+    def _on_yrange_auto_clicked(self) -> None:
+        if not self._selected_y_axis_id:
+            return
+        self.y_axis_range_applied.emit(self._selected_y_axis_id, None, None)
+
     def apply_theme(self) -> None:
         pal = theme_tokens.current()
         self._refresh_tab_labels()
         self.btn_collapse.setIcon(
             ui_icons.icon("chevron-right" if self._collapsed else "chevron-down", size=15)
         )
+        self.btn_popout.setIcon(ui_icons.icon("popout", size=14))
+        self.btn_popout.setToolTip(i18n.tr("弹出为独立悬浮窗（关闭后自动回到右侧栏）"))
+        self._lbl_yrange_title.setText(i18n.tr("Y 轴范围"))
+        self.btn_yrange_auto.setText(i18n.tr("恢复自动"))
+        self.btn_yrange_apply.setText(i18n.tr("应用"))
+        self.edit_y_min.setPlaceholderText(i18n.tr("最小值"))
+        self.edit_y_max.setPlaceholderText(i18n.tr("最大值"))
+        entry = self._current_y_axis_entry()
+        locked = bool(entry.get("locked", False)) if entry is not None else False
+        self._lbl_yrange_status.setText(i18n.tr("已锁定") if locked else i18n.tr("自动"))
         self.setStyleSheet(
             f"QFrame#axisViewPanel, QFrame#axisTabBar, QScrollArea#axisViewScroll, QWidget#axisViewBody "
             f"{{ background: {pal.surface}; border: none; }}"
@@ -736,6 +982,20 @@ class AxisViewPanel(QFrame):
             f"QLabel#drawerSectionTitle {{ color: {pal.text_muted}; font-size: 11px; "
             f"font-weight: 700; letter-spacing: 0.4px; }}"
             f"QLabel#styleFieldLabel {{ color: {pal.text_secondary}; font-size: 12px; }}"
+            f"QFrame#axisYRangeCard {{ background: {pal.surface_header}; border: 1px solid {pal.border}; "
+            f"border-radius: 6px; }}"
+            f"QLabel#axisYRangeBadge {{ color: {pal.text_muted}; background: {pal.control}; "
+            f"border: 1px solid {pal.border}; border-radius: 4px; font-size: 10px; padding: 1px 5px; }}"
+            f"QLabel#axisYRangeBadge[locked=\"true\"] {{ color: {pal.accent}; background: {pal.accent_soft_bg}; "
+            f"border-color: {pal.accent_soft_border}; font-weight: 600; }}"
+            f"QLineEdit#axisYRangeInput {{ background: {pal.surface}; color: {pal.text_primary}; "
+            f"border: 1px solid {pal.border}; border-radius: 4px; padding: 0px 6px; font-size: 11.5px; }}"
+            f"QLineEdit#axisYRangeInput:focus {{ border-color: {pal.accent}; }}"
+            f"QToolButton#axisYRangeApplyBtn {{ background: {pal.accent}; color: {pal.icon_on_primary}; "
+            f"border: 1px solid {pal.accent}; border-radius: 4px; font-size: 11.5px; font-weight: 600; padding: 0px 9px; }}"
+            f"QToolButton#axisYRangeApplyBtn:disabled {{ background: {pal.control}; color: {pal.text_muted}; "
+            f"border-color: {pal.border}; }}"
+            f"QLabel#axisYRangeErr {{ color: {pal.error}; font-size: 11px; }}"
             f"QLabel#axisRefEmpty {{ color: {pal.text_muted}; font-size: 11px; padding: 4px 0px; }}"
             f"QFrame#axisRefRow {{ background: {pal.surface_header}; border: 1px solid {pal.border}; "
             f"border-radius: 5px; }}"

@@ -277,6 +277,13 @@ class CheckStateDelegate(QStyledItemDelegate):
         px = er.left() + (er.width() - EYE_ICON_SIZE) / 2.0
         py = er.top() + (er.height() - EYE_ICON_SIZE) / 2.0
         painter.save()
+        if hovered:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(Qt.PenStyle.NoPen)
+            pill = QColor(pal.hover)
+            pill.setAlpha(180)
+            painter.setBrush(pill)
+            painter.drawRoundedRect(QRectF(er).adjusted(1.0, 1.0, -1.0, -1.0), 4.0, 4.0)
         painter.setOpacity(opacity)
         painter.drawPixmap(QPointF(px, py), pm)
         painter.restore()

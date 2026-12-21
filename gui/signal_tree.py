@@ -241,7 +241,7 @@ class SignalTreeView(QTreeView):
         if index.data(PLOT_VIS_ROLE) is None:
             return False
         state = index.data(Qt.ItemDataRole.CheckStateRole)
-        if state != Qt.CheckState.Checked:
+        if state not in (Qt.CheckState.Checked, Qt.CheckState.Checked.value):
             return False
         return CheckStateDelegate.eye_rect(self.visualRect(index)).contains(pos)
 

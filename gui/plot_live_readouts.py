@@ -83,6 +83,9 @@ class LiveReadoutPanel(QFrame):
     expanded_changed = Signal(bool)
     capture_requested = Signal(str, float)
     color_requested = Signal(str)
+    menu_requested = Signal(str, QPoint)
+    computed_edit_requested = Signal(str)
+    computed_delete_requested = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -185,10 +188,25 @@ class LiveReadoutPanel(QFrame):
         key = self.model.row_key(index.row())
         if not key:
             return
+        gpos = self.table.viewport().mapToGlobal(pos)
+        if self.receivers("2menu_requested(QString,QPoint)") > 0:
+            self.menu_requested.emit(key, gpos)
+            return
         menu = QMenu(self.table)
         act_color = menu.addAction(i18n.tr("修改曲线颜色") + "…")
-        if menu.exec(self.table.viewport().mapToGlobal(pos)) is act_color:
+        act_edit = None
+        act_del = None
+        if key.startswith("calc/"):
+            menu.addSeparator()
+            act_edit = menu.addAction(i18n.tr("编辑计算公式 (ƒ)…"))
+            act_del = menu.addAction(i18n.tr("删除计算信号"))
+        chosen = menu.exec(gpos)
+        if chosen is act_color:
             self.color_requested.emit(key)
+        elif act_edit is not None and chosen is act_edit:
+            self.computed_edit_requested.emit(key)
+        elif act_del is not None and chosen is act_del:
+            self.computed_delete_requested.emit(key)
 
     def update_payload(self, payload: dict) -> None:
         self._payload = payload or {}
@@ -215,7 +233,7 @@ class LiveReadoutPanel(QFrame):
 
     def apply_theme(self) -> None:
         pal = theme_tokens.current()
-        self.toggle.setText(i18n.tr("实时读数"))
+        i18n.set_text(self.toggle, "实时读数")
         self.capture_a.setText(i18n.tr("设为 A"))
         self.capture_b.setText(i18n.tr("设为 B"))
         for button in (self.capture_a, self.capture_b):

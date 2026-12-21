@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 try:
+    import i18n  # type: ignore
     import icons as ui_icons  # type: ignore
     import palettes as color_palettes  # type: ignore
     import theme_tokens  # type: ignore
@@ -57,6 +58,7 @@ try:
     )
     from plot_signal_panel import TriStateCheckBox  # type: ignore
 except ImportError:
+    from gui import i18n  # type: ignore
     from gui import icons as ui_icons  # type: ignore
     from gui import palettes as color_palettes  # type: ignore
     from gui import theme_tokens  # type: ignore
@@ -122,6 +124,9 @@ class SelectedSignalsPanel(QFrame):
     order_changed = Signal(list)
     locate_requested = Signal(str)
     collapse_toggled = Signal(bool)
+    popout_requested = Signal()
+    pin_toggled = Signal(bool)
+    y_range_requested = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -131,6 +136,7 @@ class SelectedSignalsPanel(QFrame):
         self._order: list[str] = []
         self._session_active: bool = False
         self._collapsed: bool = False
+        self._pinned: bool = True
         self._guard: bool = False
         self._palette_id: str = color_palettes.DEFAULT_PALETTE_ID
         self._last_cursor_payload: dict | None = None
@@ -188,7 +194,30 @@ class SelectedSignalsPanel(QFrame):
         self.btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_clear.setToolTip("清空全部已选信号")
         self.btn_clear.clicked.connect(self.clear_all_requested.emit)
-        h_row.addWidget(self.btn_clear, 0)
+        h_row.addWidget(self.btn_clear, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.btn_popout = QToolButton(header)
+        self.btn_popout.setObjectName("panelActionBtn")
+        self.btn_popout.setIcon(ui_icons.icon("popout", size=14))
+        self.btn_popout.setIconSize(QSize(14, 14))
+        self.btn_popout.setFixedSize(24, 24)
+        self.btn_popout.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_popout.setToolTip(i18n.tr("弹出为独立悬浮窗（关闭后自动回到右侧栏）"))
+        self.btn_popout.clicked.connect(self.popout_requested.emit)
+        h_row.addWidget(self.btn_popout, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.btn_pin = QToolButton(header)
+        self.btn_pin.setObjectName("pinDrawerBtn")
+        self.btn_pin.setCheckable(True)
+        self.btn_pin.setChecked(True)
+        self.btn_pin.setText("")
+        self.btn_pin.setIcon(ui_icons.icon("pin-filled", size=14))
+        self.btn_pin.setIconSize(QSize(14, 14))
+        self.btn_pin.setFixedSize(26, 26)
+        self.btn_pin.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_pin.setToolTip(i18n.tr("固定右侧栏（取消固定后点击波形区自动收起）"))
+        self.btn_pin.toggled.connect(self._on_pin_toggled)
+        h_row.addWidget(self.btn_pin, 0, Qt.AlignmentFlag.AlignVCenter)
 
         outer.addWidget(header, 0)
 
@@ -228,6 +257,7 @@ class SelectedSignalsPanel(QFrame):
         self.list.color_pick_requested.connect(self._pick_color)
         self.list.style_requested.connect(self.style_requested.emit)
         self.list.style_requested_at.connect(self.style_requested_at.emit)
+        self.list.menu_requested_at.connect(self._on_row_more_clicked)
         self.list.remove_requested.connect(self.remove_requested.emit)
         self.list.signal_selected.connect(self.signal_selected.emit)
         self.list.signal_hovered.connect(self.signal_hovered.emit)
@@ -606,6 +636,15 @@ class SelectedSignalsPanel(QFrame):
                 self.list.viewport().update()
             self.color_changed.emit(key, hex_col)
 
+    def _on_row_more_clicked(self, key: str, global_pos: QPoint) -> None:
+        """点击图例行内 ···：弹出与右键一致的完整信号设置菜单。"""
+        item = self._items_by_key.get(key)
+        if item is None:
+            return
+        self.list.setCurrentItem(item)
+        local_pos = self.list.viewport().mapFromGlobal(global_pos)
+        self._on_context_menu(local_pos)
+
     def _on_context_menu(self, pos: QPoint) -> None:
         item = self.list.itemAt(pos)
         menu = QMenu(self)
@@ -631,12 +670,14 @@ class SelectedSignalsPanel(QFrame):
             act_solo = None
             act_color = None
             act_style = None
+            act_yrange = None
             act_group = None
             act_ungroup = None
             act_rename_grp = None
             if self._session_active:
                 act_solo = menu.addAction(ui_icons.icon("waveform", size=14), "仅看此曲线（独奏）")
                 act_style = menu.addAction(ui_icons.icon("gear", size=14), "曲线样式 / Y 轴 / 异常值剔除…")
+                act_yrange = menu.addAction(ui_icons.icon("fit-y", size=14), i18n.tr("设置 Y 轴范围…"))
             if key:
                 act_color = menu.addAction(ui_icons.icon("sliders-h", size=14), "快速修改颜色…")
             act_display = menu.addAction(ui_icons.icon("sliders-h", size=14), "显示设置（自定义单位 / 小数位）…")
@@ -697,6 +738,9 @@ class SelectedSignalsPanel(QFrame):
                 self.signal_selected.emit(key)
                 self.style_requested_at.emit(key, gpos)
                 self.style_requested.emit(key)
+            elif act_yrange is not None and chosen is act_yrange and key:
+                self.signal_selected.emit(key)
+                self.y_range_requested.emit(key)
             elif act_color is not None and chosen is act_color and key:
                 self._pick_color(key)
             elif chosen is act_display and key:
@@ -807,6 +851,48 @@ class SelectedSignalsPanel(QFrame):
                 return
         super().dropEvent(event)
 
+    def set_popout_button_visible(self, visible: bool) -> None:
+        self.btn_popout.setVisible(bool(visible))
+
+    def set_pin_visible(self, visible: bool) -> None:
+        self.btn_pin.setVisible(bool(visible))
+
+    def is_pinned(self) -> bool:
+        return bool(self._pinned)
+
+    def set_pinned(self, pinned: bool, *, emit: bool = False) -> None:
+        flag = bool(pinned)
+        self._pinned = flag
+        if self.btn_pin.isChecked() != flag:
+            self.btn_pin.blockSignals(True)
+            try:
+                self.btn_pin.setChecked(flag)
+            finally:
+                self.btn_pin.blockSignals(False)
+        self._sync_pin_icon()
+        if emit:
+            self.pin_toggled.emit(flag)
+
+    def _on_pin_toggled(self, checked: bool) -> None:
+        self._pinned = bool(checked)
+        self._sync_pin_icon()
+        self.pin_toggled.emit(self._pinned)
+
+    def _sync_pin_icon(self) -> None:
+        pal = theme_tokens.current()
+        self.btn_pin.setIcon(
+            ui_icons.icon(
+                "pin-filled" if self._pinned else "pin",
+                size=14,
+                color=pal.accent_soft_text if self._pinned else None,
+            )
+        )
+        self.btn_pin.setToolTip(
+            i18n.tr("右侧栏已固定（点击取消固定，点击画布将自动收起）")
+            if self._pinned
+            else i18n.tr("固定右侧栏（当前取消固定：点击画布自动收起）")
+        )
+
     def apply_theme(self) -> None:
         pal = theme_tokens.current()
         mono = '"JetBrains Mono", "SF Mono", "Menlo", "Consolas", monospace'
@@ -815,6 +901,9 @@ class SelectedSignalsPanel(QFrame):
         )
         self.btn_style_toggle.setIcon(ui_icons.icon("gear", size=15))
         self.btn_clear.setIcon(ui_icons.icon("trash", size=15))
+        self.btn_popout.setIcon(ui_icons.icon("popout", size=14))
+        self.btn_popout.setToolTip(i18n.tr("弹出为独立悬浮窗（关闭后自动回到右侧栏）"))
+        self._sync_pin_icon()
         self._cursor_bar.setStyleSheet(
             f"QFrame#legendCursorBar {{ background: {pal.accent_soft_bg}; "
             f"border-bottom: 1px solid {pal.accent_soft_border}; }}"

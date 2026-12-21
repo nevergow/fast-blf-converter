@@ -279,6 +279,7 @@ class _CursorReadoutRow(QFrame):
     """单条可见信号的游标读数行（悬停高亮对应曲线，零额外内核查询）。"""
 
     hovered = Signal(str)
+    context_menu_requested = Signal(str, object)
 
     def __init__(self, key: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -391,11 +392,16 @@ class _CursorReadoutRow(QFrame):
         self.hovered.emit("")
         super().leaveEvent(event)
 
+    def contextMenuEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        self.context_menu_requested.emit(self.key, event.globalPos())
+        event.accept()
+
 
 class CursorReadoutDrawer(QWidget):
     """右侧 A/B 游标结构化读数面板（适配 ~304px SlideDrawer，展示全部可见信号）。"""
 
     row_hovered = Signal(str)
+    row_menu_requested = Signal(str, object)
     clear_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -587,6 +593,7 @@ class CursorReadoutDrawer(QWidget):
         for idx, key in enumerate(self._row_order):
             row = _CursorReadoutRow(key, self._body)
             row.hovered.connect(self.row_hovered.emit)
+            row.context_menu_requested.connect(self.row_menu_requested.emit)
             # 插入到 empty_lbl 之后、stretch 之前
             self._body_layout.insertWidget(idx + 1, row)
             self._rows[key] = row

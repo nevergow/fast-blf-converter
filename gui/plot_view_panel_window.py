@@ -30,11 +30,12 @@ class ViewRefFloatingWindow(QFrame):
     COLLAPSED_HOST_H = 34
     DEFAULT_WIDTH = 344
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, title_key: str = "视图与参考线") -> None:
         super().__init__(parent, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
         self.setObjectName("viewStylePopover")
         self.setFixedWidth(self.DEFAULT_WIDTH)
         self.setMaximumHeight(540)
+        self._title_key: str = str(title_key or "视图与参考线")
         self._hosted: QWidget | None = None
         self._stay_on_top: bool = False
         self._drag_offset: QPoint | None = None
@@ -54,7 +55,7 @@ class ViewRefFloatingWindow(QFrame):
         hdr.setContentsMargins(10, 0, 6, 0)
         hdr.setSpacing(6)
 
-        self._lbl_title = QLabel(i18n.tr("视图与参考线"), self._title_bar)
+        self._lbl_title = QLabel(i18n.tr(self._title_key), self._title_bar)
         self._lbl_title.setObjectName("floatingPanelTitle")
         hdr.addWidget(self._lbl_title, 1)
 
@@ -165,6 +166,16 @@ class ViewRefFloatingWindow(QFrame):
         self.show()
         self.raise_()
 
+    def show_near(self, anchor_global: QPoint) -> None:
+        self.sync_hosted_size()
+        if not self._user_moved:
+            target = QPoint(anchor_global.x() - self.width() - 8, anchor_global.y() + 6)
+            self.move(self._clamp_to_screen(target))
+        else:
+            self.move(self._clamp_to_screen(self.pos()))
+        self.show()
+        self.raise_()
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton and event.position().y() <= self.TITLE_BAR_H:
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
@@ -196,7 +207,7 @@ class ViewRefFloatingWindow(QFrame):
 
     def apply_theme(self) -> None:
         pal = theme_tokens.current()
-        self._lbl_title.setText(i18n.tr("视图与参考线"))
+        self._lbl_title.setText(i18n.tr(self._title_key))
         self.btn_pin.setText(i18n.tr("置顶"))
         self.btn_pin.setToolTip(i18n.tr("窗口置顶显示"))
         self.btn_close.setToolTip(i18n.tr("关闭"))

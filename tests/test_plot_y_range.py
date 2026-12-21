@@ -85,7 +85,7 @@ def test_custom_y_axis_range_context_menu_lock_and_reset(app, recording, tmp_pat
         session = core.open_plot_session(cfg)
         _mount(ws, app, session=session, cfg=cfg, keys=KEYS)
 
-        # 1. Lanes view: right-click first Y-axis band -> set custom range -> stays locked across X zoom/fit_x
+        # 1. Lanes view: right-click first Y-axis band -> expands AxisViewPanel & jumps to inline Y-range editor
         bands = ws.canvas._y_axis_bands()
         assert len(bands) >= 2
         _aid0, keys0, band0 = bands[0]
@@ -94,29 +94,35 @@ def test_custom_y_axis_range_context_menu_lock_and_reset(app, recording, tmp_pat
         y_pt0 = QPoint(round(band0.center().x()), round(band0.center().y()))
         ws.canvas._last_context_pos = y_pt0.toPointF()
 
-        def fill_and_accept(dlg):
-            assert isinstance(dlg, plot_y_range.YAxisRangeDialog)
-            dlg.edit_min.setText("100")
-            dlg.edit_max.setText("50")
-            assert not dlg.btn_ok.isEnabled()
-            dlg.edit_min.setText("-20")
-            dlg.edit_max.setText("80")
-            assert dlg.btn_ok.isEnabled()
-            QTest.mouseClick(dlg.btn_ok, Qt.MouseButton.LeftButton)
-
-        seen = _drive_yrange_modal(
-            lambda: _click_menu_action(
-                lambda: ws._on_canvas_context_menu(ws.canvas.mapToGlobal(y_pt0)),
-                lambda menu: next(
-                    (a for a in menu.actions() if ("设置 Y 轴范围" in a.text() or "Set Y-Axis Range" in a.text())),
-                    None,
-                ),
+        _click_menu_action(
+            lambda: ws._on_canvas_context_menu(ws.canvas.mapToGlobal(y_pt0)),
+            lambda menu: next(
+                (a for a in menu.actions() if ("设置 Y 轴范围" in a.text() or "Set Y-Axis Range" in a.text())),
+                None,
             ),
-            fill_and_accept,
         )
-        assert seen
+        app.processEvents()
+        avp = ws.axis_view_panel
+        assert avp.isVisible()
+        assert (not avp.is_collapsed()) or ws.view_popover.isVisible()
+        avp.edit_y_min.setText("100")
+        avp.edit_y_max.setText("50")
+        QTest.mouseClick(avp.btn_yrange_apply, Qt.MouseButton.LeftButton)
+        app.processEvents()
+        assert ws.canvas.y_override(k0) is None
+        avp.edit_y_min.setText("-20")
+        avp.edit_y_max.setText("80")
+        QTest.mouseClick(avp.btn_yrange_apply, Qt.MouseButton.LeftButton)
+        app.processEvents()
         assert ws.canvas.y_override(k0) == (-20.0, 80.0)
         assert ws.canvas.effective_y_range(k0) == (-20.0, 80.0)
+
+        # Clicking second Y-axis band selects it in AxisViewPanel and displays its current range
+        y_pt1 = QPoint(round(band1.center().x()), round(band1.center().y()))
+        QTest.mouseClick(ws.canvas, Qt.MouseButton.LeftButton, pos=y_pt1)
+        app.processEvents()
+        cur_entry = avp._current_y_axis_entry()
+        assert cur_entry is not None and k1 in list(cur_entry.get("keys") or [])
 
         # Lock second lane too, verify X zoom & fit_x preserve both locks
         ws.canvas.set_y_override_keys([k1], 5.0, 15.0)
@@ -132,12 +138,11 @@ def test_custom_y_axis_range_context_menu_lock_and_reset(app, recording, tmp_pat
         assert ws.canvas.y_override(k1) == (5.0, 15.0)
 
         # Right-click second Y-axis band -> "Restore Auto Range" resets second axis
-        y_pt1 = QPoint(round(band1.center().x()), round(band1.center().y()))
         ws.canvas._last_context_pos = y_pt1.toPointF()
         _click_menu_action(
             lambda: ws._on_canvas_context_menu(ws.canvas.mapToGlobal(y_pt1)),
             lambda menu: next(
-                (a for a in menu.actions() if ("恢复自动范围" in a.text() or "Restore Auto Range" in a.text())),
+                (a for a in menu.actions() if ("恢复自动范围" in a.text() or "Restore Auto Range" in a.text() or "Reset Auto Range" in a.text())),
                 None,
             ),
         )
@@ -164,7 +169,7 @@ def test_custom_y_axis_range_context_menu_lock_and_reset(app, recording, tmp_pat
             app.processEvents()
             assert all(ws.canvas.y_override(k) is None for k in mkeys)
 
-        # 3. X-Y view: right-click Y-axis -> set custom range -> stays locked -> double-click Y-axis resets
+        # 3. X-Y view: right-click Y-axis -> jumps to AxisViewPanel inline editor -> set custom range -> double-click resets
         ws.set_xy_signal(PLAIN)
         ws.set_xy_y_signal(STANDARD)
         ws.plot_xy_now()
@@ -173,22 +178,18 @@ def test_custom_y_axis_range_context_menu_lock_and_reset(app, recording, tmp_pat
         xy_y_pt = QPoint(round(xy_rect.left() * 0.5), round(xy_rect.center().y()))
         ws.xy_canvas._last_context_pos = xy_y_pt.toPointF()
 
-        def fill_xy(dlg):
-            dlg.edit_min.setText("0")
-            dlg.edit_max.setText("50")
-            QTest.mouseClick(dlg.btn_ok, Qt.MouseButton.LeftButton)
-
-        seen_xy = _drive_yrange_modal(
-            lambda: _click_menu_action(
-                lambda: ws._on_canvas_context_menu(ws.xy_canvas.mapToGlobal(xy_y_pt)),
-                lambda menu: next(
-                    (a for a in menu.actions() if ("设置 Y 轴范围" in a.text() or "Set Y-Axis Range" in a.text())),
-                    None,
-                ),
+        _click_menu_action(
+            lambda: ws._on_canvas_context_menu(ws.xy_canvas.mapToGlobal(xy_y_pt)),
+            lambda menu: next(
+                (a for a in menu.actions() if ("设置 Y 轴范围" in a.text() or "Set Y-Axis Range" in a.text())),
+                None,
             ),
-            fill_xy,
         )
-        assert seen_xy
+        app.processEvents()
+        avp.edit_y_min.setText("0")
+        avp.edit_y_max.setText("50")
+        QTest.mouseClick(avp.btn_yrange_apply, Qt.MouseButton.LeftButton)
+        app.processEvents()
         assert ws.xy_canvas.y_override() == (0.0, 50.0)
         assert ws.xy_canvas._view_y == [0.0, 50.0]
 

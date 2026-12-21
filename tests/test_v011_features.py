@@ -760,9 +760,9 @@ def test_item10_ux_polish(qapp, tmp_path, monkeypatch):
         assert dlg.selected_preset().name == "低温热管理方案"
         dlg.close()
 
-        # ShortcutsDialog 构造不崩
+        # ShortcutsDialog 构造不崩（支持中英双语标题）
         sc_dlg = gui_main.ShortcutsDialog(win)
-        assert sc_dlg.windowTitle() == "快捷键与操作速查"
+        assert sc_dlg.windowTitle() == gui_main.i18n.tr("快捷键与操作速查")
         sc_dlg.close()
 
         # 移出信号后通过撤销恢复

@@ -344,6 +344,7 @@ class _SelectedSignalList(QListWidget):
     color_pick_requested = Signal(str)
     style_requested = Signal(str)
     style_requested_at = Signal(str, QPoint)
+    menu_requested_at = Signal(str, QPoint)
     remove_requested = Signal(list)
     signal_selected = Signal(str)
     signal_hovered = Signal(str)
@@ -415,8 +416,7 @@ class _SelectedSignalList(QListWidget):
                     rect = self.visualItemRect(item)
                     gr = _SelectedSignalDelegate.gear_rect(rect)
                     gpos = self.viewport().mapToGlobal(gr.center())
-                    self.style_requested_at.emit(key, gpos)
-                    self.style_requested.emit(key)
+                    self.menu_requested_at.emit(key, gpos)
                     event.accept()
                     return
                 if part == "remove" and key:

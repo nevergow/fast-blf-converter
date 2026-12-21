@@ -725,6 +725,52 @@ def _draw_glyph(painter: QPainter, name: str, color: QColor, size: float) -> Non
         painter.drawEllipse(QPointF(19.0, 12.0), 1.7, 1.7)
         painter.drawLine(QPointF(3.5, 6.0), QPointF(3.5, 18.0))
 
+    elif name in ("panel-left", "panel-left-filled", "panel-right", "panel-right-filled"):
+        # 镜像对称的左右侧栏展开/折叠图标（空心=已收起，半透明实心侧条=已展开）
+        is_left = name.startswith("panel-left")
+        filled = name.endswith("-filled")
+        outer = QRectF(3.2, 4.2, 17.6, 15.6)
+        div_x = 9.2 if is_left else 14.8
+        if filled:
+            fill_c = QColor(color)
+            fill_c.setAlpha(68)
+            painter.save()
+            clip_p = QPainterPath()
+            clip_p.addRoundedRect(outer, 2.6, 2.6)
+            painter.setClipPath(clip_p)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(fill_c)
+            if is_left:
+                painter.drawRect(QRectF(outer.left(), outer.top(), div_x - outer.left(), outer.height()))
+            else:
+                painter.drawRect(QRectF(div_x, outer.top(), outer.right() - div_x, outer.height()))
+            painter.restore()
+        painter.drawRoundedRect(outer, 2.6, 2.6)
+        painter.drawLine(QPointF(div_x, outer.top() + 0.4), QPointF(div_x, outer.bottom() - 0.4))
+        # 侧栏内两条精致微缩行线，增强面板识别度且左右完全镜像
+        lx1, lx2 = (5.3, 7.3) if is_left else (16.7, 18.7)
+        painter.drawLine(QPointF(lx1, 9.2), QPointF(lx2, 9.2))
+        painter.drawLine(QPointF(lx1, 13.0), QPointF(lx2, 13.0))
+
+    elif name == "popout":
+        # 弹出独立浮窗图标（窗口框 + 右上角外逸箭头）
+        p = QPainterPath()
+        p.moveTo(13.2, 4.8)
+        p.lineTo(6.4, 4.8)
+        p.quadTo(4.5, 4.8, 4.5, 6.7)
+        p.lineTo(4.5, 17.6)
+        p.quadTo(4.5, 19.5, 6.4, 19.5)
+        p.lineTo(17.3, 19.5)
+        p.quadTo(19.2, 19.5, 19.2, 17.6)
+        p.lineTo(19.2, 10.8)
+        painter.drawPath(p)
+        painter.drawLine(QPointF(11.6, 12.4), QPointF(19.5, 4.5))
+        arr = QPainterPath()
+        arr.moveTo(14.6, 4.5)
+        arr.lineTo(19.5, 4.5)
+        arr.lineTo(19.5, 9.4)
+        painter.drawPath(arr)
+
     painter.restore()
 
 

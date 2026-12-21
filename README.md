@@ -43,7 +43,7 @@ Fast BLF Converter started as a solution to batch conversion of vehicle test log
 - **Offline reports** — Share interactive HTML reports that colleagues can open in a browser to explore waveforms and statistics.
 - **AI and automation** — Use the CLI, Agent Skill, or MCP. Even with millions of samples in a log, an AI assistant can query the peak value, when an event occurred, and how long it lasted. Calculations run locally, saving tokens by keeping raw log data out of the model's context.
 
-**v1.0.2** adds AI tools, a live readout table, Y-axis range locking, and separate windows for individual waveform lanes. [Full release notes](docs/releases/v1.0.2.md)
+**v1.0.3** introduces a commercial-grade 8-menu desktop architecture with Signal Statistics and About dialogs, 10 waveform & sidebar UX upgrades (macOS trackpad pinch zoom, inline Y-axis range editor, pop-out/re-dock floating panels, universal computed-signal editing, and unified collapsible signal chips), plus refined bilingual typography. [Full release notes](docs/releases/v1.0.3.md)
 
 ## Performance benchmarks
 
