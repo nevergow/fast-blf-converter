@@ -1,10 +1,10 @@
-# Fast BLF Converter — 当前交接（2026-12-21 19:45 CST）
+# Fast BLF Converter — 当前交接（2026-12-21 20:19 CST）
 
 执行协议见 `docs/EXECUTION_PROTOCOL.md`，任务清单与验收标准见 `docs/ROADMAP.md`，编码规范见 `docs/CODING_AGENT.md`。历史切片 `docs/tasks/step*.md` 不作为本轮 TODO。
 
 ## 1. 当前工作状态
 
-- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。已完成 0、1、2、3 阶段及 4.1–4.6；下一任务 4.7。最近功能提交 `fd940a3`，HEAD / ahead 数以 `git status` 和 `git log` 为准。
+- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。**第 0、1、2、3、4 阶段（含 4.1–4.7）已全部验收通过、独立提交并推送到 GitHub**。最近功能提交 `383b063`，HEAD / ahead 数以 `git status` 和 `git log` 为准。
 - 2026-12-21 用户明确授权每项验收通过后本地提交并推送到 GitHub。同步更新本地 `docs/EXECUTION_PROTOCOL.md` 第 11 节旧 push 规则，保留其余原始内容及未跟踪状态；Roadmap 持久化新授权。
 - 旧 scratch worktree `/Users/wuzeqin/.hermes/cache/scratch/blf-review.ytQB08/tree`（detached `636d02e`）仍保留 5 个原始未提交文件。其备份 `.git/blf-perf-work-checkpoint.fAV8ob/` 已逐文件比较一致，2.0a/b 已从备份移至主仓继续开发。旧 worktree 未修改。
 - 完整 2.4M CAN 帧数据备份 `.git/blf-perf-fixture.rN4xmL/`，包括 BLF、DBC 和带 SHA256 的 manifest。可用 `tests/make_plot_perf_fixture.py --out-dir <dir>` 重建。压测数据不入 Git。
@@ -148,4 +148,6 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 - **4.3 无界面 CLI：`find-events`**（commit `4470f22`）：Rust `PlotSession.find_events` + `cli/cmd_events.py`；`sol-43-cli-events/run-6dr24zb1` 通过。
 - **4.4 无界面 CLI：`slice`**（commit `7bc00a6`）：`cli/cmd_slice.py`；`sol-44-cli-slice/run-9ynbmb21` 通过。
 - **4.5 无界面 CLI：`export-report`**（commit `b589c8c`）：`gui/report_html.py`、`cli/cmd_export.py`；`sol-45-cli-export/run-68o0z2z7` 通过。
-- **4.6 通用 AI 配套 `SKILL.md`**（commit `fd940a3`）：新增 `skills/fast-blf-analysis/SKILL.md` 及参数契约校验测试 `tests/test_ai_skill_doc.py`（2/2）；全量门禁 `sol-46-ai-skill/run-p891sflr` Rust 201+4、Pytest 141/141、Acceptance 56/56、9 项离屏自检全部通过。下一项 4.7 极薄 MCP Server 封装 + 文档 + 综合自动化测试。
+- **4.6 通用 AI 配套 `SKILL.md`**（commit `fd940a3`）：`skills/fast-blf-analysis/SKILL.md`、`tests/test_ai_skill_doc.py`；`sol-46-ai-skill/run-p891sflr` 通过。
+- **4.7 极薄 MCP Server + 文档 + 端到端测试**（commit `383b063`）：新增纯标准库 stdio MCP Server `cli/mcp_server.py`（及 `python -m cli mcp`）、接入指南 `docs/AI_MCP_GUIDE.md`、综合测试 `tests/test_ai_mcp_server.py`（3/3，覆盖 5 工具 Schema、真实子进程 JSON-RPC 2.0 握手与全工具调用/错误处理、CLI 与 MCP 输出一致性及紧凑字节预算）。最终全量门禁 `sol-47-ai-mcp-final/run-p3wx7zvs`：Rust 201+4、Pytest 144/144、Acceptance 56/56、9 项离屏自检、Git guard 全部通过（rc=0）。
+- **Final Checkpoint — 本轮 Roadmap 第 0–4 阶段全部完成并推送 `origin/main`**。后续如需实施下一版本（N1–N11），参见 `docs/ROADMAP.md#下一版本规划`。

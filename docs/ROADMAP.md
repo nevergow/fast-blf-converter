@@ -18,7 +18,7 @@
 | 第一阶段 | 4 个 Bug 修复 | [x] 已完成并提交（main `533202f`，未 push） |
 | 第二阶段 | 性能基线 + 4 项优化 + 复测 | [x] 2.0–2.5 全部验收并提交 |
 | 第三阶段 | 9 项 UI 交互升级/新功能 | [x] 3.1–3.9 全部验收并提交 |
-| 第四阶段 | AI CLI / SKILL / MCP / 测试 | [ ] 进行中（4.1–4.6 已完成，下一项 4.7） |
+| 第四阶段 | AI CLI / SKILL / MCP / 测试 | [x] 4.1–4.7 全部验收并提交 |
 
 阶段总览：原需求共 **4 个阶段**；另加第 0 阶段临时修复（会话中 Neil 确认先修基线失败）。
 - 第一阶段：4 个 Bug
@@ -214,9 +214,12 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
   - 新增 `skills/fast-blf-analysis/SKILL.md`（含标准 Agent Skill YAML frontmatter），完整指导外部 Agent（DeepSeek、Claude Code、Codex、Cursor 等）按 `inspect → stats/eval & find-events → 必要时 slice → export-report` 四步低 Token 漏斗调用 Rust 无界面 CLI 或等效 MCP 工具，并给出统一 JSON Schema v1.0 契约与错误码说明。
   - 实现：`skills/fast-blf-analysis/SKILL.md`；commit `fd940a3`；
   - 测试：`tests/test_ai_skill_doc.py`（2/2，自动校验 frontmatter、流程契约及全部文档参数与 `cli.main.build_parser()` 一致）；全量门禁 `sol-46-ai-skill/run-p891sflr`：Rust 201+4、Pytest 141/141、Acceptance 56/56、9 项离屏自检全部通过（Git guard 差异仅为外部并行提交 `38beb3a`，本项文件零漂移）。
-- [ ] 4.7 极薄 MCP Server 封装 + 文档 + 自动化测试
-  - 直接调用上述 CLI/核心函数，暴露同样的 5 个工具；附最小接入说明文档，供支持 MCP 的桌面端客户端接入；
-  - 为 CLI 的 5 个子命令及 MCP 工具定义编写合成数据自动化测试，确保输出 JSON 体积精简、格式稳定。
+- [x] 4.7 极薄 MCP Server 封装 + 文档 + 自动化测试
+  - 新增纯 Python 标准库 JSON-RPC 2.0 stdio MCP Server（`cli/mcp_server.py`，亦可通过 `python -m cli mcp` 启动），零额外第三方依赖、零重复计算，直接转发至 `cli.cmd_*` 共享服务并暴露同等 5 个工具（`blf_inspect`、`blf_stats_eval`、`blf_find_events`、`blf_slice`、`blf_export_report`），保持与未来 v2 服务的统一边界；
+  - 附最小接入说明文档 `docs/AI_MCP_GUIDE.md`（覆盖 CLI 速查与 Claude Desktop / Cursor / Codex 等客户端 stdio 配置）；同步修正 `skills/fast-blf-analysis/SKILL.md` 的顶层字段与错误码描述；
+  - 新增端到端合成数据自动化测试 `tests/test_ai_mcp_server.py`（3/3：5 工具 JSON Schema 校验、真实子进程 stdio JSON-RPC 2.0 握手与全部 5 工具及错误处理测试、CLI 与 MCP 输出逐字段一致及紧凑 JSON 字节上限校验）。
+  - 实现：`cli/mcp_server.py`、`cli/main.py`、`docs/AI_MCP_GUIDE.md`、`skills/fast-blf-analysis/SKILL.md`、`tests/test_ai_mcp_server.py`；commit `383b063`；
+  - 测试：全量门禁 `sol-47-ai-mcp-final/run-p3wx7zvs`：Rust 201+4、Pytest 144/144、Acceptance 56/56、9 项离屏自检、Git guard 全部通过（exit 0）。
 
 ---
 
@@ -236,4 +239,4 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
 
 ## 当前执行入口（给接手的 Agent）
 
-第四阶段 4.1–4.6 已完成并提交（最新 `fd940a3`）。下一项 4.7（极薄 MCP Server 封装 + 文档 + 自动化测试），按执行协议持续推进。每项通过完整门禁后按用户授权同步 GitHub。
+本轮 Roadmap 第 0–4 阶段（4 个 Bug + 性能基线与优化 2.0–2.5 + 9 项 UI 功能 3.1–3.9 + AI CLI / SKILL / MCP 4.1–4.7）已全部验收通过、独立提交并同步推送至 `origin/main`（最新功能提交 `383b063`）。后续可按需从下一版本规划 N1 起实施。
