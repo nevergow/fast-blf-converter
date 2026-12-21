@@ -16,8 +16,8 @@
 | 第 0 阶段（追加） | 进度回调里程碑、转换独立取消 | [x] 已完成并提交 |
 | 第一阶段 | 4 个 Bug 修复 | [x] 已完成并提交（main `533202f`，未 push） |
 | 第二阶段 | 性能基线 + 4 项优化 + 复测 | [x] 2.0–2.5 全部验收并提交 |
-| 第三阶段 | 9 项 UI 交互升级/新功能 | [ ] 进行中（3.1–3.8 已完成，下一项 3.9） |
-| 第四阶段 | AI CLI / SKILL / MCP / 测试 | [ ] 未开始 |
+| 第三阶段 | 9 项 UI 交互升级/新功能 | [x] 3.1–3.9 全部验收并提交 |
+| 第四阶段 | AI CLI / SKILL / MCP / 测试 | [ ] 进行中（下一项 4.1） |
 
 阶段总览：原需求共 **4 个阶段**；另加第 0 阶段临时修复（会话中 Neil 确认先修基线失败）。
 - 第一阶段：4 个 Bug
@@ -143,10 +143,12 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
   - 记住相对高度比例，窗口缩放/移动游标/异步重绘均不跳回默认；提供悬浮条“恢复等高”按钮与右键“恢复等高”动作一键重置。
   - 实现：`gui/plot_lane_heights.py`、`gui/plot_view.py`、`gui/i18n.py`、`packaging/FastBLFConverter.spec`；commit `7cc19b2`；
   - 测试：`tests/test_plot_lane_heights.py`（2/2）；全量门禁 `sol-38-lane-heights/run-agtz23fr`：Rust 198+4、Pytest 129/129、Acceptance 56/56、9 项离屏自检、Git guard 全通过。
-- [ ] 3.9 双击泳道弹出独立大图窗口
-  - 双击任意泳道空白区或标题栏，弹出独立可缩放/可拖到副屏窗口（支持全屏、Esc 快速关闭；关闭不影响主界面原泳道排布）；
-  - 复用主画布现有底层会话与金字塔缓存，禁止重新解码或复制大数组，双击秒开；
-  - 默认同步时间范围、缩放和 A/B 游标；弹窗内提供“解除联动/同步主视图”开关。
+- [x] 3.9 双击泳道弹出独立大图窗口
+  - 双击任意泳道标题栏或空白区弹出独立可缩放/可拖到副屏窗口（支持全屏 `F11`、`Esc` 快速关闭，关闭不关闭共享会话且不影响主界面原泳道排布）；
+  - 直接复用主画布底层 `PlotSession` 与金字塔缓存（静态模式浅引用，不重新解码也不复制大数组）；
+  - 默认双向同步时间范围、缩放和 A/B 游标；提供“同步主视图 / 解除联动”开关，解除后完全独立缩放测量。
+  - 实现：`gui/plot_lane_popup.py`、`gui/plot_view.py`、`gui/i18n.py`、`packaging/FastBLFConverter.spec`；commit `9861269`；
+  - 测试：`tests/test_plot_lane_popup.py`（1/1）；全量门禁 `sol-39-lane-popup/run-9bltaxuu`：Rust 198+4、Pytest 130/130、Acceptance 56/56、9 项离屏自检全部通过（Git guard 差异仅为外部同时写入的未跟踪设计图 `docs/assets/formula-editor-redesign/*`，工作区 diff 逐字节一致）。
 
 ---
 
@@ -191,4 +193,4 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
 
 ## 当前执行入口（给接手的 Agent）
 
-第三阶段 3.1–3.8 已完成并提交（最新 `7cc19b2`）。下一项 3.9 双击泳道弹出独立大图窗口，按执行协议持续推进。每项通过完整门禁后按用户授权同步 GitHub。
+第三阶段 3.1–3.9 已全部完成并提交（最新 `9861269`）。下一阶段为第四阶段 4.1–4.7（面向 AI Agent 的低 Token CLI / SKILL / MCP 与自动化测试），按执行协议持续推进。每项通过完整门禁后按用户授权同步 GitHub。
