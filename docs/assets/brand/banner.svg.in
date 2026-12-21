@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="420" viewBox="0 0 1600 420">
+  <defs>
+    <linearGradient id="fade" x1="0" x2="1" y1="0" y2="0">
+      <stop offset="0.12" stop-color="$bg"/>
+      <stop offset="1" stop-color="$bg" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="1600" height="420" fill="$bg"/>
+  <g transform="translate(58 96) scale(1.78125)">
+    $icon
+  </g>
+  <g>
+    <path stroke="$red" stroke-width="5" d="M326 134H360"/>
+    <text x="378" y="142" fill="$blue" font-family="Menlo" font-size="22" font-weight="bold">CAN / CAN FD   ·   BLF / DAT</text>
+    <text x="320" y="234" fill="$ink" font-family="Avenir Next" font-size="76" font-weight="bold">Fast BLF Converter</text>
+    <text x="325" y="301" fill="$sub" font-family="$font" font-size="$size">$subtitle</text>
+  </g>
+  <g fill="none" stroke="$grid">
+    <path stroke-width="1.4" d="$grid_lines"/>
+    <path stroke="$tick" stroke-width="1.5" d="$ticks"/>
+  </g>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke="$blue" stroke-width="6" d="M1050 301 C1100 301 1120 273 1160 273 S1226 302 1268 284 S1312 258 1344 239 S1424 161 1484 161 S1560 187 1612 187"/>
+    <path stroke="$ink" stroke-width="8" d="M1050 221 C1096 221 1110 184 1150 184 S1194 210 1220 210 C1270 210 1286 119 1344 119 C1421 119 1446 281 1515 281 S1580 234 1614 234"/>
+  </g>
+  <rect x="1038" y="0" width="148" height="420" fill="url(#fade)"/>
+  <path fill="$red" d="M1331 65 H1357 Q1362 65 1359 69 L1347 82 Q1344 85 1341 82 L1329 69 Q1326 65 1331 65Z"/>
+  <g stroke="$bg" stroke-width="5">
+    <circle cx="1344" cy="119" r="14" fill="$red"/>
+    <circle cx="1344" cy="239" r="14" fill="$blue"/>
+  </g>
+</svg>

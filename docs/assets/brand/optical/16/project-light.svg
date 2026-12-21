@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#FFFEFA"/>
+      <stop offset="1" stop-color="#EFEFEB"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#paper)" d="M24 4H84L116 36V112Q116 124 104 124H24Q12 124 12 112V16Q12 4 24 4Z"/>
+  <path fill="#C9C5BA" d="M87 6V23Q87 29 93 29H110Z"/>
+  <path d="M24 4H84L116 36V112Q116 124 104 124H24Q12 124 12 112V16Q12 4 24 4Z" stroke="#99968E" stroke-linecap="round" stroke-linejoin="round" stroke-width="8" fill="none"/>
+  <path d="M34 100H94" stroke="#837F77" stroke-linecap="round" stroke-linejoin="round" stroke-width="8" fill="none"/>
+  <rect x="72" y="90" width="16" height="20" rx="3" fill="#1C1B19"/>
+  <g transform="translate(64 52) scale(0.757) translate(-64 -64)">
+    <path fill="#D04D24" d="M42 16H86L64 36Z"/>
+    <path d="M23 103C57 103 72 55 105 55" stroke="#206890" stroke-linecap="round" stroke-linejoin="round" stroke-width="13" fill="none"/>
+    <path d="M23 76C38 69 47 58 64 58C81 58 90 69 105 76" stroke="#1C1B19" stroke-linecap="round" stroke-linejoin="round" stroke-width="16.5" fill="none"/>
+  </g>
+</svg>
