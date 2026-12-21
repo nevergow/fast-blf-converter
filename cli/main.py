@@ -6,6 +6,7 @@ import sys
 from typing import Sequence
 
 from cli.cmd_events import run_find_events
+from cli.cmd_export import parse_annotations, run_export_report
 from cli.cmd_inspect import run_inspect
 from cli.cmd_slice import run_slice
 from cli.cmd_stats import run_stats_or_eval
@@ -118,6 +119,30 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Maximum envelope buckets to return (default {DEFAULT_SLICE_POINTS}, max 200).",
     )
     p_slice.add_argument("--time-format", default="relative_s", choices=["relative_s", "relative_ms", "unix_s"], help="Time axis unit.")
+
+    p_exp = sub.add_parser(
+        "export-report",
+        help="Export offline interactive HTML report or Parquet/CSV with AI title, conclusion, and annotations.",
+    )
+    _add_common_source_args(p_exp, dbc_required=True)
+    p_exp.add_argument("--output", required=True, metavar="PATH", help="Output HTML file path or directory for CSV/Parquet.")
+    p_exp.add_argument("--format", dest="export_format", default="html", choices=["html", "csv", "parquet"], help="Output format (default html).")
+    p_exp.add_argument("--signal", action="append", default=[], help="Optional signal keys/names to include (default all).")
+    p_exp.add_argument("--title", default="", help="Report title written into the exported report.")
+    p_exp.add_argument("--conclusion", default="", help="AI analysis conclusion written into the report.")
+    p_exp.add_argument(
+        "--annotation",
+        action="append",
+        default=[],
+        help="Event annotation as JSON object or 'start:end:label[:note]' (repeatable).",
+    )
+    p_exp.add_argument("--annotations-json", default="", help="JSON array string or path to JSON file of event annotations.")
+    p_exp.add_argument("--start", type=float, default=None, help="Optional window start time.")
+    p_exp.add_argument("--end", type=float, default=None, help="Optional window end time.")
+    p_exp.add_argument("--time-format", default="relative_s", choices=["relative_s", "relative_ms", "unix_s", "absolute"], help="Time axis unit.")
+    p_exp.add_argument("--buckets", type=int, default=1200, help="Bucket count for offline HTML report (default 1200).")
+    p_exp.add_argument("--resample-hz", type=float, default=None, help="Optional resampling rate (Hz) for CSV/Parquet export.")
+    p_exp.add_argument("--merge-messages", action="store_true", help="Merge messages into one wide table (CSV/Parquet).")
     return parser
 
 
@@ -177,6 +202,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                 end_s=args.end,
                 max_points=args.max_points,
                 time_format=args.time_format,
+            )
+        elif cmd == "export-report":
+            ann = parse_annotations(args.annotation, args.annotations_json)
+            payload = run_export_report(
+                blf_paths=args.blf,
+                dbc_specs=args.dbc,
+                output=args.output,
+                fmt=args.export_format,
+                signals=args.signal or None,
+                title=args.title or None,
+                conclusion=args.conclusion or None,
+                annotations=ann,
+                start_s=args.start,
+                end_s=args.end,
+                time_format=args.time_format,
+                buckets=args.buckets,
+                resample_hz=args.resample_hz,
+                split_by_message=not bool(args.merge_messages),
             )
         else:
             raise CliError(ERR_BAD_ARGS, f"Unknown command: {cmd}")

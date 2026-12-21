@@ -1069,7 +1069,42 @@ def _header_html(meta: dict, plot_data: dict, series: list[dict]) -> str:
         alerts.append(f"<div class='alert alert-warn'><b>警告：</b>"
                       f"{_html.escape('；'.join(str(w) for w in warnings))}</div>")
     alert_html = f"<div class='alerts'>{''.join(alerts)}</div>" if alerts else ""
-    return f"<div class='kpi-grid'>{cards}</div>{alert_html}"
+    ai_blocks: list[str] = []
+    conclusion = str(meta.get("conclusion") or "").strip()
+    if conclusion:
+        body_html = _html.escape(conclusion).replace("\n", "<br>")
+        ai_blocks.append(
+            "<div class='alert' style='border-left:3px solid var(--accent);background:var(--surface)'>"
+            f"<b>分析结论：</b><div style='margin-top:4px;line-height:1.5'>{body_html}</div></div>"
+        )
+    annotations = list(meta.get("annotations") or [])
+    if annotations:
+        ann_rows: list[str] = []
+        for idx, ann in enumerate(annotations, start=1):
+            if not isinstance(ann, dict):
+                continue
+            s_val = _finite_float(ann.get("start"))
+            e_val = _finite_float(ann.get("end"))
+            t_txt = _fmt_num(s_val, 4) if s_val is not None else "—"
+            if e_val is not None and (s_val is None or abs(e_val - s_val) > 1e-9):
+                t_txt = f"{t_txt} → {_fmt_num(e_val, 4)}"
+            lbl = _html.escape(str(ann.get("label") or f"事件 #{idx}"))
+            note = _html.escape(str(ann.get("note") or ""))
+            peak_v = _finite_float(ann.get("peak"))
+            peak_txt = _fmt_num(peak_v, 4) if peak_v is not None else "—"
+            ann_rows.append(
+                f"<tr><td class='mono'>{idx}</td><td class='mono'>{_html.escape(t_txt)}</td>"
+                f"<td><b>{lbl}</b></td><td class='mono'>{peak_txt}</td><td>{note}</td></tr>"
+            )
+        if ann_rows:
+            ai_blocks.append(
+                "<div class='card' style='margin-top:10px;padding:10px 14px'>"
+                "<div style='font-weight:700;margin-bottom:6px'>事件标注</div>"
+                "<table class='stats-table'><thead><tr><th>#</th><th>时间窗</th><th>标签</th><th>峰值</th><th>说明</th></tr></thead>"
+                f"<tbody>{''.join(ann_rows)}</tbody></table></div>"
+            )
+    ai_html = "".join(ai_blocks)
+    return f"<div class='kpi-grid'>{cards}</div>{alert_html}{ai_html}"
 
 
 def _unique_series_names(series: list[dict]) -> list[str]:
@@ -1200,6 +1235,7 @@ def build_report_html(plot_data: dict, meta: dict | None = None,
         "t_max": t_max,
         "t_min_str": plot_data.get("t_min_str"),
         "t_max_str": plot_data.get("t_max_str"),
+        "annotations": list(meta.get("annotations") or []),
     }
 
     title = str(meta.get("title") or "Fast BLF Converter · 数据预览报告")
