@@ -61,7 +61,11 @@
 
 ### 阶段 B：公式编辑器改版、Toolbox 接口骨架、统一适配与阶段发布（N8–N11、B1）
 
-- [ ] **N8 公式编辑器界面改版（依赖 N4）。** 按已确认的 [带图开发需求](tasks/formula_editor_redesign.md) 实现紧凑深浅双主题、行内引用标签、信号/函数拖拽及补全、代码格式化、函数用途及用法摘要、可折叠函数分组、模板保存/检索/应用/管理。计算变量使用 N4 的稳定引用和依赖核心，变量库、DBC 待绑定、恢复、自动重算及保存入口按扩展设计确认后实施。已有预览/导出公式入口、旧预设、工作区及真实计算链路兼容。N4 验收后即可实施，不依赖阶段 C 的台架数据或 `.fbc`；C 阶段再把新增外部信号接入已完成的编辑器。
+- [ ] **N8 公式编辑器界面改版（依赖 N4）。** 实现紧凑深浅双主题、行内引用标签、信号/函数拖拽及补全、代码格式化、函数用途及用法摘要、可折叠函数分组、模板保存/检索/应用/管理。计算变量使用 N4 的稳定引用和依赖核心，变量库、DBC 待绑定、恢复、自动重算及保存入口按扩展设计确认后实施。已有预览/导出公式入口、旧预设、工作区及真实计算链路兼容。N4 验收后即可实施，不依赖阶段 C 的台架数据或 `.fbc`；C 阶段再把新增外部信号接入已完成的编辑器。
+  - **开发需求和视觉设计依据（实施 N8 前必须完整阅读）：** [`docs/tasks/formula_editor_redesign.md`](tasks/formula_editor_redesign.md)。该 Markdown 是经过多轮交互确认的带图原始需求，包含最终布局、交互流程、模板与变量扩展设计及第 8/9 节验收要求。
+  - **图片阅读版：** [`docs/tasks/formula_editor_redesign.pdf`](tasks/formula_editor_redesign.pdf)，已嵌入全部 10 张效果图。Markdown 预览不显示图片时直接阅读 PDF，或从原始 PNG 文件独立核对。
+  - **原始设计图：** 仓库 `docs/assets/formula-editor-redesign/` 内的 [浅色函数页](assets/formula-editor-redesign/01-functions-light.png)、[深色函数页](assets/formula-editor-redesign/02-functions-dark.png)、[信号页](assets/formula-editor-redesign/03-signals.png)、[拖拽](assets/formula-editor-redesign/04-drag-insert.png)、[引用详情](assets/formula-editor-redesign/05-signal-detail.png)、[智能补全](assets/formula-editor-redesign/06-autocomplete.png)、[保存模板](assets/formula-editor-redesign/07-save-template.png)、[模板库](assets/formula-editor-redesign/08-template-library.png)、[变量库](assets/formula-editor-redesign/09-variable-library.png)、[存为变量](assets/formula-editor-redesign/10-save-variable.png)。
+  - **视觉验收：** 按 Markdown 中对应设计图实现各状态、控件层级、紧凑双栏比例、行内标签和双主题。开发前实际查看每张相关效果图，完成后使用真实 GUI 入口逐一对照截图，并验证拖拽、格式化、复用模板、计算变量和 DBC 重绑定等行为。
 - [ ] **N9 极简 Toolbox 插件骨架（依赖 N2–N7）。** 交付 `mapping.json` 校验器与可复用模板（标准角色、DBC 内容指纹/信号 key、单位换算、电流正负号翻转、AI 置信度及待人工复核项），支持外部 AI 调 `inspect` 生成或修订初稿；实现可信插件注册、参数 Schema、标准化只读数据上下文、纯计算算子及标准表格/图表/波形跳转接口。提供一个最简通用示例插件验证真实调用，专业电池算法和业务 UI 留在 D1。
 - [ ] **N10 v2 SKILL、MCP 及 Toolbox 统一适配（依赖 N7、N9）。** 扩展现有 v1 `SKILL.md`、stdio MCP Server、CLI，按契约固化 `inspect → 必要时 render → filter/derive/aggregate/detect → export` 工作流，复用相同计算和 Schema。MCP 客户端支持时直接返回 PNG image content block，否则返回可访问的本地文件及紧凑 JSON；验证兼容、截断和错误映射。Toolbox 示例算子由 GUI、CLI、MCP 调用同一实现，数值结果与错误一致。
 - [ ] **B1 打包与阶段发版（依赖 N1–N10；打包后执行 N11 阶段门槛）。** 将 `cli/` 模块与 `skills/` 资源纳入 `packaging/FastBLFConverter.spec`，提供冻结态可独立启动的 console CLI / stdio MCP 入口及 `--help`，保持 GUI 应用 windowed / onedir 便携形态。技能、Schema 与最小客户端接入文档随包可访问，验证不安装 Python 的 Windows/macOS 目标环境也能使用。真实桌面验证窗口、拖拽、主题、操作手感与原有核心功能；通过后整理版本号、变更日志、阶段 Tag / Release 和产物校验，按发布流程交付。
