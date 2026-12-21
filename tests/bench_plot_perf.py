@@ -13,13 +13,14 @@ import math
 import os
 from pathlib import Path
 import platform
-import resource
 import statistics
 import sys
 import tempfile
 import threading
 import time
 from unittest.mock import patch
+from plot_perf_memory import rss_peak
+from plot_perf_stability import stability_probe
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -32,10 +33,6 @@ def distribution(ns):
     return {"count": len(values), "mean_ms": statistics.mean(values),
             **{f"p{p}_ms": values[math.ceil(p * len(values) / 100) - 1]
                for p in (50, 95, 99)}}
-
-
-def rss_peak():
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
 
 
 class Probe:
@@ -348,7 +345,7 @@ def run(args, manifest, workdir):
             assert final_refinement["applied"] == refinement_after["applied"] + 1
             signature = canvas._view_cache_sig(canvas.waveform_pixel_budget())
             assert all(canvas._tab_cache_store[k][0] == signature for k in canvas.waveform_viewport_keys())
-            return {"schema_version": 1, "frame_count": manifest["frame_count"], "signal_count": len(keys),
+            result = {"schema_version": 1, "frame_count": manifest["frame_count"], "signal_count": len(keys),
                     "fixture_sha256": manifest["sha256"], "repeat": args.repeat,
                     "window": {"size": [win.width(), win.height()], "canvas": [canvas.width(), canvas.height()],
                                "viewport": [ws.scroll.viewport().width(), ws.scroll.viewport().height()],
@@ -360,6 +357,30 @@ def run(args, manifest, workdir):
                                          "measured_counts": {k: refinement_after[k] - refinement_before[k] for k in refinement_after},
                                          "stale_request_test": {"result": "passed", **{k: final_refinement[k] - refinement_after[k] for k in final_refinement}}},
                     "rss_peak_bytes": rss_peak()}
+            if args.stability_cycles:
+                def cycle():
+                    bar = ws.scroll.verticalScrollBar()
+                    assert bar.maximum() > 0
+                    actions = (
+                        (lambda: wheel(120), True), (lambda: wheel(-120), True),
+                        (lambda: pan(1), True), (lambda: pan(-1), True),
+                        (lambda: QTest.mouseMove(canvas, position(.35)), False),
+                        (lambda: QTest.mouseMove(canvas, position(.55)), False),
+                        (lambda: drag_cursor("A", 1), False), (lambda: drag_cursor("A", -1), False),
+                        (lambda: drag_cursor("B", -1), False), (lambda: drag_cursor("B", 1), False),
+                        (lambda: bar.setValue(bar.maximum()), False), (lambda: bar.setValue(0), False),
+                    )
+                    for action, query in actions:
+                        marker = probe.mark()
+                        action()
+                        settle(app, probe, canvas, marker, query)
+
+                result["stability"] = stability_probe(
+                    app, ws, canvas, session, probe, cycle,
+                    lambda: verify_spikes(session, manifest, bounds, canvas.waveform_pixel_budget()),
+                    cycles=args.stability_cycles,
+                )
+            return result
         finally:
             win.close()
             app.processEvents()
@@ -373,10 +394,12 @@ def main():
     parser.add_argument("--height", type=int, default=900)
     parser.add_argument("--scale", type=float, default=1.0)
     parser.add_argument("--repeat", type=int, default=20)
+    parser.add_argument("--stability-cycles", type=int, default=0,
+                        help="cycles per stability round (3 rounds after timing, 0 disables)")
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
     args.fixture_dir = args.fixture_dir.resolve()
-    assert args.repeat > 0 and args.scale > 0
+    assert args.repeat > 0 and args.scale > 0 and args.stability_cycles >= 0
     manifest = json.loads((args.fixture_dir / "manifest.json").read_text())
     for kind, digest in manifest["sha256"].items():
         with (args.fixture_dir / f"plot_perf.{kind}").open("rb") as stream:

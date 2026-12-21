@@ -13,7 +13,7 @@ def test_benchmark_records_real_queries_paints_and_spikes(tmp_path):
     output = tmp_path / "result.json"
     benchmark = Path(__file__).with_name("bench_plot_perf.py")
     subprocess.run([sys.executable, str(benchmark), "--fixture-dir", str(fixture),
-                    "--output", str(output), "--repeat", "2", "--smoke"],
+                    "--output", str(output), "--repeat", "2", "--smoke", "--stability-cycles", "1"],
                    check=True, capture_output=True, text=True, timeout=120)
     result = json.loads(output.read_text())
     assert (result["frame_count"], result["signal_count"]) == (384, 24)
@@ -21,6 +21,11 @@ def test_benchmark_records_real_queries_paints_and_spikes(tmp_path):
     assert result["window"]["mode"] == "lanes"
     assert result["environment"]["qt_platform"] == "offscreen"
     assert result["rss_peak_bytes"] > 0
+    stability = result["stability"]
+    assert stability["cache_invariants"] == "passed" and stability["golden_spikes_after_repeats"] == 24
+    assert len(stability["samples"]) == 3 and stability["warmup"]["rss_current_bytes"] > 0
+    assert stability["after_clear_session"]["pyramid_bytes"] == 0
+    assert stability["after_clear_session"]["waveform_caches"] == 0
     for name in ("zoom", "pan", "hover", "cursor_a", "cursor_b"):
         operation = result["operations"][name]
         assert operation["samples"] == 2 and operation["paint_count"] >= 2
