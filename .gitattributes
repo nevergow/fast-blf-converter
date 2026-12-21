@@ -2,3 +2,6 @@
 # 否则 Windows runner 上 autocrlf 会 LF→CRLF，导致产物与 NOTICE 记录的 sha256 不一致。
 gui/assets/*.js -text
 gui/assets/*.min.js -text
+
+# 开发需求 PDF 为二进制文件，保持跨平台工作区中的图片和 xref 偏移完整。
+docs/tasks/*.pdf binary
