@@ -4,7 +4,7 @@
 
 ## 1. 当前工作状态
 
-- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。已完成 0、1、2 阶段；下一任务 3.1。最近性能验收提交 `44fc3a0`，HEAD / ahead 数以 `git status` 和 `git log` 为准。
+- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。已完成 0、1、2 阶段及 3.1；下一任务 3.2。最近功能提交 `850fba7`，HEAD / ahead 数以 `git status` 和 `git log` 为准。
 - 2026-12-21 用户明确授权每项验收通过后本地提交并推送到 GitHub。同步更新本地 `docs/EXECUTION_PROTOCOL.md` 第 11 节旧 push 规则，保留其余原始内容及未跟踪状态；Roadmap 持久化新授权。
 - 旧 scratch worktree `/Users/wuzeqin/.hermes/cache/scratch/blf-review.ytQB08/tree`（detached `636d02e`）仍保留 5 个原始未提交文件。其备份 `.git/blf-perf-work-checkpoint.fAV8ob/` 已逐文件比较一致，2.0a/b 已从备份移至主仓继续开发。旧 worktree 未修改。
 - 完整 2.4M CAN 帧数据备份 `.git/blf-perf-fixture.rN4xmL/`，包括 BLF、DBC 和带 SHA256 的 manifest。可用 `tests/make_plot_perf_fixture.py --out-dir <dir>` 重建。压测数据不入 Git。
@@ -126,4 +126,8 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 
 - 全部交互的完成延迟 P50/P95/P99 显著下降，100 次 Hover/A/B 绘制静态层全命中。主压测 RSS 峰值 338.0→353.8 MiB，当前数据只代表统一 Qt offscreen 环境；FPS 为绘制时间倒数估算，完整结果见 JSON。
 - 额外 3 轮 × 4 个循环，每循环 12 次交互（144 次），另有 1 个预热循环。48/48 高清精化成功，24/24 黄金尖峰再校验通过。金字塔 20.343 MiB、波形/标签/几何缓存 8/15/8、backing 3.494 MiB 完全稳定。RSS 当前值预热 354.06、三轮 358.03/358.06/358.45 MiB；Python live heap 0.590→0.666 MiB。正常 `clear_session()` 后金字塔、活动信号、波形/标签/几何/backing 全部归零，Python live heap 0.187 MiB；RSS 仍约 358.45 MiB（进程分配器/Qt 驻留内存），未观察到持续明显增长或 OOM；本次测试范围为上述固定循环。
-- `sol-final-perf/targeted.log` smoke 1/1，比较器测试 1/1；`sol-final-perf-acceptance/run-t99doxgg` Rust 198+4、Pytest 113/113、Acceptance 56/56、9 项离屏自检、Git guard 全通过。下一项 3.1 全视图统一实时读数面板。
+- `sol-final-perf/targeted.log` smoke 1/1，比较器测试 1/1；`sol-final-perf-acceptance/run-t99doxgg` Rust 198+4、Pytest 113/113、Acceptance 56/56、9 项离屏自检、Git guard 全通过。
+
+## 12. 第三阶段进度
+
+- **3.1 全视图统一实时读数面板**（commit `850fba7`）：`gui/plot_live_readouts.py`（底部可折叠表格与摘要条、设为 A/B）、`gui/plot_xy_readout.py`（X-Y 零重解码最近样本时间检索）、同步 `gui/plot_view.py`、`gui/plot_xy.py`、`gui/i18n.py`、`packaging/FastBLFConverter.spec`。`tests/test_plot_live_readouts.py` 2/2 覆盖 5 种视图、枚举文本、双游标同步与清空重置；全量门禁 `sol-31-live-readouts/run-d7eiflvb` Rust 198+4、Pytest 115/115、Acceptance 56/56、9 项离屏自检与 Git guard 全通过。下一项 3.2 全视图通用曲线颜色修改入口。
