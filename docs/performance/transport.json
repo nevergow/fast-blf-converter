@@ -1,0 +1,2892 @@
+{
+  "schema_version": 1,
+  "frame_count": 2400000,
+  "signal_count": 24,
+  "fixture_sha256": {
+    "blf": "58ed82e20cf927a2e5a4cca01548002ef1e44805995de650375429e6696a0750",
+    "dbc": "bb3f7234ba94183fc60047b0f867b4d329ccbda18ed488df35ff4e607b8023a3"
+  },
+  "repeat": 20,
+  "window": {
+    "size": [
+      1440,
+      900
+    ],
+    "canvas": [
+      1109,
+      2782
+    ],
+    "viewport": [
+      1109,
+      826
+    ],
+    "device_pixel_ratio": 1.0,
+    "mode": "lanes"
+  },
+  "environment": {
+    "platform": "macOS-26.5.2-arm64-arm-64bit",
+    "python": "3.12.7",
+    "pyside": "6.12.0",
+    "core_version": "1.0.1",
+    "qt_platform": "offscreen"
+  },
+  "cold_start": {
+    "samples": 1,
+    "view_calls": 3,
+    "paint_count": 5,
+    "rust_query": {
+      "count": 3,
+      "mean_ms": 0.5581386666666667,
+      "p50_ms": 0.337958,
+      "p95_ms": 1.035167,
+      "p99_ms": 1.035167
+    },
+    "pyo3_transfer": {
+      "count": 3,
+      "mean_ms": 0.008736,
+      "p50_ms": 0.008959,
+      "p95_ms": 0.014208,
+      "p99_ms": 0.014208
+    },
+    "view_wall": {
+      "count": 3,
+      "mean_ms": 0.6092223333333333,
+      "p50_ms": 0.397209,
+      "p95_ms": 1.047916,
+      "p99_ms": 1.047916
+    },
+    "qt_paint_including_path_build": {
+      "count": 5,
+      "mean_ms": 15.7941916,
+      "p50_ms": 10.147167,
+      "p95_ms": 40.015541,
+      "p99_ms": 40.015541
+    },
+    "path_build": {
+      "count": 37,
+      "mean_ms": 0.6280305405405405,
+      "p50_ms": 0.4555,
+      "p95_ms": 1.273584,
+      "p99_ms": 1.410917
+    },
+    "geometry_cache_hits": 0,
+    "geometry_empty": 1,
+    "backing_builds": 5,
+    "backing_hits": 0,
+    "background_view_calls": 0,
+    "rust_query_per_interaction": {
+      "count": 1,
+      "mean_ms": 1.674416,
+      "p50_ms": 1.674416,
+      "p95_ms": 1.674416,
+      "p99_ms": 1.674416
+    },
+    "pyo3_transfer_per_interaction": {
+      "count": 1,
+      "mean_ms": 0.026208,
+      "p50_ms": 0.026208,
+      "p95_ms": 0.026208,
+      "p99_ms": 0.026208
+    },
+    "qt_paint_per_interaction": {
+      "count": 1,
+      "mean_ms": 78.970958,
+      "p50_ms": 78.970958,
+      "p95_ms": 78.970958,
+      "p99_ms": 78.970958
+    },
+    "event_dispatch": null,
+    "geometry_calls": 38,
+    "first_paint_latency": {
+      "count": 1,
+      "mean_ms": 145.793208,
+      "p50_ms": 145.793208,
+      "p95_ms": 145.793208,
+      "p99_ms": 145.793208
+    },
+    "settled_latency": {
+      "count": 1,
+      "mean_ms": 256.247583,
+      "p50_ms": 256.247583,
+      "p95_ms": 256.247583,
+      "p99_ms": 256.247583
+    },
+    "fps_estimate_from_mean_paint": 63.31441490174147,
+    "rss_peak_bytes": 357646336,
+    "queries": [
+      {
+        "width": 1025,
+        "range": [
+          0.0,
+          2.0
+        ],
+        "requested_keys": 8,
+        "array_encoding": "f64-native",
+        "series": 8,
+        "buckets": 351,
+        "truncated": false,
+        "gui_thread": true,
+        "rust_query": 337958,
+        "pyo3_transfer": 14208
+      },
+      {
+        "width": 240,
+        "range": [
+          0.0,
+          3999.998332977295
+        ],
+        "requested_keys": 3,
+        "array_encoding": "f64-native",
+        "series": 3,
+        "buckets": 240,
+        "truncated": false,
+        "gui_thread": true,
+        "rust_query": 1035167,
+        "pyo3_transfer": 3041
+      },
+      {
+        "width": 1025,
+        "range": [
+          0.0,
+          2.0
+        ],
+        "requested_keys": 7,
+        "array_encoding": "f64-native",
+        "series": 7,
+        "buckets": 351,
+        "truncated": false,
+        "gui_thread": true,
+        "rust_query": 301291,
+        "pyo3_transfer": 8959
+      }
+    ]
+  },
+  "operations": {
+    "zoom": {
+      "samples": 20,
+      "view_calls": 40,
+      "paint_count": 40,
+      "rust_query": {
+        "count": 40,
+        "mean_ms": 7.24784375,
+        "p50_ms": 7.464292,
+        "p95_ms": 11.3345,
+        "p99_ms": 12.268959
+      },
+      "pyo3_transfer": {
+        "count": 40,
+        "mean_ms": 0.035601025,
+        "p50_ms": 0.031583,
+        "p95_ms": 0.057083,
+        "p99_ms": 0.060958
+      },
+      "view_wall": {
+        "count": 40,
+        "mean_ms": 8.749199025,
+        "p50_ms": 7.780125,
+        "p95_ms": 12.736584,
+        "p99_ms": 12.820542
+      },
+      "qt_paint_including_path_build": {
+        "count": 40,
+        "mean_ms": 113.1005156,
+        "p50_ms": 53.265459,
+        "p95_ms": 190.622458,
+        "p99_ms": 196.327125
+      },
+      "path_build": {
+        "count": 320,
+        "mean_ms": 2.20563580625,
+        "p50_ms": 2.63975,
+        "p95_ms": 3.101542,
+        "p99_ms": 3.520875
+      },
+      "geometry_cache_hits": 0,
+      "geometry_empty": 0,
+      "backing_builds": 40,
+      "backing_hits": 0,
+      "background_view_calls": 20,
+      "rust_query_per_interaction": {
+        "count": 20,
+        "mean_ms": 14.4956875,
+        "p50_ms": 14.88575,
+        "p95_ms": 19.701875,
+        "p99_ms": 20.678293
+      },
+      "pyo3_transfer_per_interaction": {
+        "count": 20,
+        "mean_ms": 0.07120205,
+        "p50_ms": 0.068958,
+        "p95_ms": 0.088458,
+        "p99_ms": 0.088833
+      },
+      "qt_paint_per_interaction": {
+        "count": 20,
+        "mean_ms": 226.2010312,
+        "p50_ms": 225.269666,
+        "p95_ms": 239.423042,
+        "p99_ms": 239.873834
+      },
+      "event_dispatch": {
+        "count": 20,
+        "mean_ms": 10.38751455,
+        "p50_ms": 9.911042,
+        "p95_ms": 14.072333,
+        "p99_ms": 15.608084
+      },
+      "geometry_calls": 320,
+      "first_paint_latency": {
+        "count": 20,
+        "mean_ms": 52.48449585,
+        "p50_ms": 54.188334,
+        "p95_ms": 61.890834,
+        "p99_ms": 62.254709
+      },
+      "settled_latency": {
+        "count": 20,
+        "mean_ms": 300.66823115,
+        "p50_ms": 299.451042,
+        "p95_ms": 310.128583,
+        "p99_ms": 314.08
+      },
+      "fps_estimate_from_mean_paint": 8.84169267217735,
+      "rss_peak_bytes": 361103360,
+      "queries": [
+        {
+          "width": 400,
+          "range": [
+            719.2972612042681,
+            3279.2961943097375
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 7421458,
+          "pyo3_transfer": 58292
+        },
+        {
+          "width": 1025,
+          "range": [
+            719.2972612042681,
+            3279.2961943097375
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 7464292,
+          "pyo3_transfer": 29875
+        },
+        {
+          "width": 400,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 8403084,
+          "pyo3_transfer": 46625
+        },
+        {
+          "width": 1025,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 7922833,
+          "pyo3_transfer": 27916
+        },
+        {
+          "width": 400,
+          "range": [
+            719.2972612042681,
+            3279.2961943097375
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 8414042,
+          "pyo3_transfer": 49125
+        },
+        {
+          "width": 1025,
+          "range": [
+            719.2972612042681,
+            3279.2961943097375
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 7883333,
+          "pyo3_transfer": 29084
+        },
+        {
+          "width": 400,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 8303250,
+          "pyo3_transfer": 31042
+        },
+        {
+          "width": 1025,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 7714166,
+          "pyo3_transfer": 36417
+        },
+        {
+          "width": 400,
+          "range": [
+            719.2972612042681,
+            3279.2961943097375
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 3220292,
+          "pyo3_transfer": 45250
+        },
+        {
+          "width": 1025,
+          "range": [
+            719.2972612042681,
+            3279.2961943097375
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 6057375,
+          "pyo3_transfer": 24125
+        },
+        {
+          "width": 400,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 4401125,
+          "pyo3_transfer": 46667
+        },
+        {
+          "width": 1025,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 6247584,
+          "pyo3_transfer": 30833
+        },
+        {
+          "width": 400,
+          "range": [
+            719.2972612042681,
+            3279.2961943097375
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 3913875,
+          "pyo3_transfer": 25500
+        },
+        {
+          "width": 1025,
+          "range": [
+            719.2972612042681,
+            3279.2961943097375
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 6105125,
+          "pyo3_transfer": 28333
+        },
+        {
+          "width": 400,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 11289917,
+          "pyo3_transfer": 31250
+        },
+        {
+          "width": 1025,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 6321750,
+          "pyo3_transfer": 35166
+        },
+        {
+          "width": 400,
+          "range": [
+            719.2972612042681,
+            3279.2961943097375
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 8409334,
+          "pyo3_transfer": 51791
+        },
+        {
+          "width": 1025,
+          "range": [
+            719.2972612042681,
+            3279.2961943097375
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 12268959,
+          "pyo3_transfer": 37042
+        },
+        {
+          "width": 400,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 6180666,
+          "pyo3_transfer": 23666
+        },
+        {
+          "width": 1025,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 8859250,
+          "pyo3_transfer": 36500
+        },
+        {
+          "width": 400,
+          "range": [
+            719.2972612042681,
+            3279.2961943097375
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 6010458,
+          "pyo3_transfer": 39208
+        },
+        {
+          "width": 1025,
+          "range": [
+            719.2972612042681,
+            3279.2961943097375
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 8139083,
+          "pyo3_transfer": 29750
+        },
+        {
+          "width": 400,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 3559125,
+          "pyo3_transfer": 32084
+        },
+        {
+          "width": 1025,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 6084084,
+          "pyo3_transfer": 33500
+        },
+        {
+          "width": 400,
+          "range": [
+            719.2972612042681,
+            3279.2961943097375
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 2779000,
+          "pyo3_transfer": 24042
+        },
+        {
+          "width": 1025,
+          "range": [
+            719.2972612042681,
+            3279.2961943097375
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 6038750,
+          "pyo3_transfer": 31583
+        },
+        {
+          "width": 400,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 11334500,
+          "pyo3_transfer": 17459
+        },
+        {
+          "width": 1025,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 8367375,
+          "pyo3_transfer": 27333
+        },
+        {
+          "width": 400,
+          "range": [
+            719.2972612042681,
+            3279.2961943097375
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 5668000,
+          "pyo3_transfer": 60958
+        },
+        {
+          "width": 1025,
+          "range": [
+            719.2972612042681,
+            3279.2961943097375
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 8219416,
+          "pyo3_transfer": 27500
+        },
+        {
+          "width": 400,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 7642875,
+          "pyo3_transfer": 44666
+        },
+        {
+          "width": 1025,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 8190000,
+          "pyo3_transfer": 30500
+        },
+        {
+          "width": 400,
+          "range": [
+            719.2972612042681,
+            3279.2961943097375
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 5183416,
+          "pyo3_transfer": 41500
+        },
+        {
+          "width": 1025,
+          "range": [
+            719.2972612042681,
+            3279.2961943097375
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 8122833,
+          "pyo3_transfer": 24167
+        },
+        {
+          "width": 400,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 7250000,
+          "pyo3_transfer": 35292
+        },
+        {
+          "width": 1025,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 8783417,
+          "pyo3_transfer": 28792
+        },
+        {
+          "width": 400,
+          "range": [
+            719.2972612042681,
+            3279.2961943097375
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 5845416,
+          "pyo3_transfer": 57083
+        },
+        {
+          "width": 1025,
+          "range": [
+            719.2972612042681,
+            3279.2961943097375
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 8277125,
+          "pyo3_transfer": 30833
+        },
+        {
+          "width": 400,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 5926708,
+          "pyo3_transfer": 47709
+        },
+        {
+          "width": 1025,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 11690459,
+          "pyo3_transfer": 35583
+        }
+      ]
+    },
+    "pan": {
+      "samples": 20,
+      "view_calls": 40,
+      "paint_count": 40,
+      "rust_query": {
+        "count": 40,
+        "mean_ms": 7.968832325,
+        "p50_ms": 7.959708,
+        "p95_ms": 9.779417,
+        "p99_ms": 19.887167
+      },
+      "pyo3_transfer": {
+        "count": 40,
+        "mean_ms": 0.036934425,
+        "p50_ms": 0.0325,
+        "p95_ms": 0.057291,
+        "p99_ms": 0.076
+      },
+      "view_wall": {
+        "count": 40,
+        "mean_ms": 10.24018545,
+        "p50_ms": 10.568291,
+        "p95_ms": 12.753333,
+        "p99_ms": 20.10725
+      },
+      "qt_paint_including_path_build": {
+        "count": 40,
+        "mean_ms": 112.5289084,
+        "p50_ms": 46.167,
+        "p95_ms": 188.904333,
+        "p99_ms": 191.5845
+      },
+      "path_build": {
+        "count": 320,
+        "mean_ms": 2.219131259375,
+        "p50_ms": 2.318292,
+        "p95_ms": 3.294583,
+        "p99_ms": 3.531917
+      },
+      "geometry_cache_hits": 0,
+      "geometry_empty": 0,
+      "backing_builds": 40,
+      "backing_hits": 0,
+      "background_view_calls": 20,
+      "rust_query_per_interaction": {
+        "count": 20,
+        "mean_ms": 15.93766465,
+        "p50_ms": 15.647375,
+        "p95_ms": 18.749667,
+        "p99_ms": 27.688292
+      },
+      "pyo3_transfer_per_interaction": {
+        "count": 20,
+        "mean_ms": 0.07386885,
+        "p50_ms": 0.072084,
+        "p95_ms": 0.101333,
+        "p99_ms": 0.111001
+      },
+      "qt_paint_per_interaction": {
+        "count": 20,
+        "mean_ms": 225.0578168,
+        "p50_ms": 225.230167,
+        "p95_ms": 232.865749,
+        "p99_ms": 232.943209
+      },
+      "event_dispatch": {
+        "count": 20,
+        "mean_ms": 12.66479385,
+        "p50_ms": 12.772334,
+        "p95_ms": 17.396875,
+        "p99_ms": 30.090708
+      },
+      "geometry_calls": 320,
+      "first_paint_latency": {
+        "count": 20,
+        "mean_ms": 55.07894185,
+        "p50_ms": 56.891209,
+        "p95_ms": 62.471834,
+        "p99_ms": 75.26925
+      },
+      "settled_latency": {
+        "count": 20,
+        "mean_ms": 301.09347925,
+        "p50_ms": 299.624916,
+        "p95_ms": 310.432958,
+        "p99_ms": 322.711167
+      },
+      "fps_estimate_from_mean_paint": 8.886605355180002,
+      "rss_peak_bytes": 361545728,
+      "queries": [
+        {
+          "width": 400,
+          "range": [
+            343.414491026343,
+            3543.41315740818
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 7406709,
+          "pyo3_transfer": 41500
+        },
+        {
+          "width": 1025,
+          "range": [
+            343.414491026343,
+            3543.41315740818
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 11342958,
+          "pyo3_transfer": 30584
+        },
+        {
+          "width": 400,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 9054417,
+          "pyo3_transfer": 48292
+        },
+        {
+          "width": 1025,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 8088208,
+          "pyo3_transfer": 32125
+        },
+        {
+          "width": 400,
+          "range": [
+            343.414491026343,
+            3543.41315740818
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 9779417,
+          "pyo3_transfer": 41333
+        },
+        {
+          "width": 1025,
+          "range": [
+            343.414491026343,
+            3543.41315740818
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 7959708,
+          "pyo3_transfer": 26959
+        },
+        {
+          "width": 400,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 7663000,
+          "pyo3_transfer": 57291
+        },
+        {
+          "width": 1025,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 7984375,
+          "pyo3_transfer": 29875
+        },
+        {
+          "width": 400,
+          "range": [
+            343.414491026343,
+            3543.41315740818
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 7527000,
+          "pyo3_transfer": 46125
+        },
+        {
+          "width": 1025,
+          "range": [
+            343.414491026343,
+            3543.41315740818
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 7931750,
+          "pyo3_transfer": 34583
+        },
+        {
+          "width": 400,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 19887167,
+          "pyo3_transfer": 55917
+        },
+        {
+          "width": 1025,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 7801125,
+          "pyo3_transfer": 55084
+        },
+        {
+          "width": 400,
+          "range": [
+            343.414491026343,
+            3543.41315740818
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 3779667,
+          "pyo3_transfer": 17708
+        },
+        {
+          "width": 1025,
+          "range": [
+            343.414491026343,
+            3543.41315740818
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 8461666,
+          "pyo3_transfer": 29292
+        },
+        {
+          "width": 400,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 5041625,
+          "pyo3_transfer": 19334
+        },
+        {
+          "width": 1025,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 6181417,
+          "pyo3_transfer": 30166
+        },
+        {
+          "width": 400,
+          "range": [
+            343.414491026343,
+            3543.41315740818
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 6897791,
+          "pyo3_transfer": 17667
+        },
+        {
+          "width": 1025,
+          "range": [
+            343.414491026343,
+            3543.41315740818
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 6570291,
+          "pyo3_transfer": 30625
+        },
+        {
+          "width": 400,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 9418542,
+          "pyo3_transfer": 46958
+        },
+        {
+          "width": 1025,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 7971625,
+          "pyo3_transfer": 24792
+        },
+        {
+          "width": 400,
+          "range": [
+            343.414491026343,
+            3543.41315740818
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 4635792,
+          "pyo3_transfer": 33209
+        },
+        {
+          "width": 1025,
+          "range": [
+            343.414491026343,
+            3543.41315740818
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 8269875,
+          "pyo3_transfer": 29125
+        },
+        {
+          "width": 400,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 5423625,
+          "pyo3_transfer": 18666
+        },
+        {
+          "width": 1025,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 7656208,
+          "pyo3_transfer": 32000
+        },
+        {
+          "width": 400,
+          "range": [
+            343.414491026343,
+            3543.41315740818
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 5282833,
+          "pyo3_transfer": 47833
+        },
+        {
+          "width": 1025,
+          "range": [
+            343.414491026343,
+            3543.41315740818
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 8548042,
+          "pyo3_transfer": 32500
+        },
+        {
+          "width": 400,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 9135334,
+          "pyo3_transfer": 35875
+        },
+        {
+          "width": 1025,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 8291125,
+          "pyo3_transfer": 30000
+        },
+        {
+          "width": 400,
+          "range": [
+            343.414491026343,
+            3543.41315740818
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 8381042,
+          "pyo3_transfer": 49667
+        },
+        {
+          "width": 1025,
+          "range": [
+            343.414491026343,
+            3543.41315740818
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 7985959,
+          "pyo3_transfer": 26542
+        },
+        {
+          "width": 400,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 8102791,
+          "pyo3_transfer": 37750
+        },
+        {
+          "width": 1025,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 8683000,
+          "pyo3_transfer": 27250
+        },
+        {
+          "width": 400,
+          "range": [
+            343.414491026343,
+            3543.41315740818
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 8642458,
+          "pyo3_transfer": 61250
+        },
+        {
+          "width": 1025,
+          "range": [
+            343.414491026343,
+            3543.41315740818
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 7939791,
+          "pyo3_transfer": 27917
+        },
+        {
+          "width": 400,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 8369625,
+          "pyo3_transfer": 55292
+        },
+        {
+          "width": 1025,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 7638875,
+          "pyo3_transfer": 35375
+        },
+        {
+          "width": 400,
+          "range": [
+            343.414491026343,
+            3543.41315740818
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 7541959,
+          "pyo3_transfer": 76000
+        },
+        {
+          "width": 1025,
+          "range": [
+            343.414491026343,
+            3543.41315740818
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 7969209,
+          "pyo3_transfer": 25333
+        },
+        {
+          "width": 400,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 400,
+          "truncated": false,
+          "gui_thread": true,
+          "rust_query": 5894125,
+          "pyo3_transfer": 45667
+        },
+        {
+          "width": 1025,
+          "range": [
+            399.6095895579265,
+            3599.6082559397632
+          ],
+          "requested_keys": 8,
+          "array_encoding": "f64-native",
+          "series": 8,
+          "buckets": 1025,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 7613167,
+          "pyo3_transfer": 33916
+        }
+      ]
+    },
+    "hover": {
+      "samples": 20,
+      "view_calls": 20,
+      "paint_count": 20,
+      "rust_query": {
+        "count": 20,
+        "mean_ms": 0.45152705,
+        "p50_ms": 0.430833,
+        "p95_ms": 0.628959,
+        "p99_ms": 0.746208
+      },
+      "pyo3_transfer": {
+        "count": 20,
+        "mean_ms": 0.02959165,
+        "p50_ms": 0.031166,
+        "p95_ms": 0.038667,
+        "p99_ms": 0.040791
+      },
+      "view_wall": {
+        "count": 20,
+        "mean_ms": 6.39982705,
+        "p50_ms": 6.436292,
+        "p95_ms": 6.487166,
+        "p99_ms": 6.508375
+      },
+      "qt_paint_including_path_build": {
+        "count": 20,
+        "mean_ms": 6.05126045,
+        "p50_ms": 7.242708,
+        "p95_ms": 7.573417,
+        "p99_ms": 8.2175
+      },
+      "path_build": null,
+      "geometry_cache_hits": 0,
+      "geometry_empty": 0,
+      "backing_builds": 0,
+      "backing_hits": 20,
+      "background_view_calls": 20,
+      "rust_query_per_interaction": {
+        "count": 20,
+        "mean_ms": 0.45152705,
+        "p50_ms": 0.430833,
+        "p95_ms": 0.628959,
+        "p99_ms": 0.746208
+      },
+      "pyo3_transfer_per_interaction": {
+        "count": 20,
+        "mean_ms": 0.02959165,
+        "p50_ms": 0.031166,
+        "p95_ms": 0.038667,
+        "p99_ms": 0.040791
+      },
+      "qt_paint_per_interaction": {
+        "count": 20,
+        "mean_ms": 6.05126045,
+        "p50_ms": 7.242708,
+        "p95_ms": 7.573417,
+        "p99_ms": 8.2175
+      },
+      "event_dispatch": {
+        "count": 20,
+        "mean_ms": 4.9620833,
+        "p50_ms": 4.773459,
+        "p95_ms": 7.012,
+        "p99_ms": 10.30875
+      },
+      "geometry_calls": 0,
+      "first_paint_latency": {
+        "count": 20,
+        "mean_ms": 14.5144709,
+        "p50_ms": 15.05875,
+        "p95_ms": 18.147292,
+        "p99_ms": 22.908625
+      },
+      "settled_latency": {
+        "count": 20,
+        "mean_ms": 30.06068755,
+        "p50_ms": 30.5645,
+        "p95_ms": 33.908625,
+        "p99_ms": 39.045458
+      },
+      "fps_estimate_from_mean_paint": 165.25482719885244,
+      "rss_peak_bytes": 361644032,
+      "queries": [
+        {
+          "width": 9,
+          "range": [
+            1507.9018105974894,
+            1535.9993598632811
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 299459,
+          "pyo3_transfer": 30375
+        },
+        {
+          "width": 9,
+          "range": [
+            2147.901543873857,
+            2175.9990931396487
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 608416,
+          "pyo3_transfer": 38667
+        },
+        {
+          "width": 9,
+          "range": [
+            1507.9018105974894,
+            1535.9993598632811
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 606916,
+          "pyo3_transfer": 31917
+        },
+        {
+          "width": 9,
+          "range": [
+            2147.901543873857,
+            2175.9990931396487
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 564750,
+          "pyo3_transfer": 40791
+        },
+        {
+          "width": 9,
+          "range": [
+            1507.9018105974894,
+            1535.9993598632811
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 592125,
+          "pyo3_transfer": 31166
+        },
+        {
+          "width": 9,
+          "range": [
+            2147.901543873857,
+            2175.9990931396487
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 430833,
+          "pyo3_transfer": 30709
+        },
+        {
+          "width": 9,
+          "range": [
+            1507.9018105974894,
+            1535.9993598632811
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 242416,
+          "pyo3_transfer": 16584
+        },
+        {
+          "width": 9,
+          "range": [
+            2147.901543873857,
+            2175.9990931396487
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 408042,
+          "pyo3_transfer": 14417
+        },
+        {
+          "width": 9,
+          "range": [
+            1507.9018105974894,
+            1535.9993598632811
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 247417,
+          "pyo3_transfer": 14291
+        },
+        {
+          "width": 9,
+          "range": [
+            2147.901543873857,
+            2175.9990931396487
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 347875,
+          "pyo3_transfer": 31125
+        },
+        {
+          "width": 9,
+          "range": [
+            1507.9018105974894,
+            1535.9993598632811
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 402042,
+          "pyo3_transfer": 35833
+        },
+        {
+          "width": 9,
+          "range": [
+            2147.901543873857,
+            2175.9990931396487
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 380000,
+          "pyo3_transfer": 30292
+        },
+        {
+          "width": 9,
+          "range": [
+            1507.9018105974894,
+            1535.9993598632811
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 481125,
+          "pyo3_transfer": 37125
+        },
+        {
+          "width": 9,
+          "range": [
+            2147.901543873857,
+            2175.9990931396487
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 357459,
+          "pyo3_transfer": 18834
+        },
+        {
+          "width": 9,
+          "range": [
+            1507.9018105974894,
+            1535.9993598632811
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 319625,
+          "pyo3_transfer": 23000
+        },
+        {
+          "width": 9,
+          "range": [
+            2147.901543873857,
+            2175.9990931396487
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 477208,
+          "pyo3_transfer": 33375
+        },
+        {
+          "width": 9,
+          "range": [
+            1507.9018105974894,
+            1535.9993598632811
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 628959,
+          "pyo3_transfer": 33333
+        },
+        {
+          "width": 9,
+          "range": [
+            2147.901543873857,
+            2175.9990931396487
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 443541,
+          "pyo3_transfer": 34875
+        },
+        {
+          "width": 9,
+          "range": [
+            1507.9018105974894,
+            1535.9993598632811
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 746208,
+          "pyo3_transfer": 32166
+        },
+        {
+          "width": 9,
+          "range": [
+            2147.901543873857,
+            2175.9990931396487
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 446125,
+          "pyo3_transfer": 32958
+        }
+      ]
+    },
+    "cursor_a": {
+      "samples": 20,
+      "view_calls": 23,
+      "paint_count": 40,
+      "rust_query": {
+        "count": 23,
+        "mean_ms": 0.4935671304347826,
+        "p50_ms": 0.46,
+        "p95_ms": 0.644875,
+        "p99_ms": 1.444625
+      },
+      "pyo3_transfer": {
+        "count": 23,
+        "mean_ms": 0.029065304347826088,
+        "p50_ms": 0.031292,
+        "p95_ms": 0.041792,
+        "p99_ms": 0.045167
+      },
+      "view_wall": {
+        "count": 23,
+        "mean_ms": 1.1101249130434783,
+        "p50_ms": 0.811291,
+        "p95_ms": 2.453084,
+        "p99_ms": 2.7405
+      },
+      "qt_paint_including_path_build": {
+        "count": 40,
+        "mean_ms": 6.833894825,
+        "p50_ms": 5.834625,
+        "p95_ms": 8.907167,
+        "p99_ms": 9.323667
+      },
+      "path_build": null,
+      "geometry_cache_hits": 0,
+      "geometry_empty": 0,
+      "backing_builds": 0,
+      "backing_hits": 40,
+      "background_view_calls": 23,
+      "rust_query_per_interaction": {
+        "count": 20,
+        "mean_ms": 0.5676022000000001,
+        "p50_ms": 0.467,
+        "p95_ms": 1.341957,
+        "p99_ms": 1.444625
+      },
+      "pyo3_transfer_per_interaction": {
+        "count": 20,
+        "mean_ms": 0.0334251,
+        "p50_ms": 0.031417,
+        "p95_ms": 0.045167,
+        "p99_ms": 0.074709
+      },
+      "qt_paint_per_interaction": {
+        "count": 20,
+        "mean_ms": 13.66778965,
+        "p50_ms": 13.984083,
+        "p95_ms": 14.951084,
+        "p99_ms": 16.650792
+      },
+      "event_dispatch": {
+        "count": 20,
+        "mean_ms": 8.51989595,
+        "p50_ms": 8.794041,
+        "p95_ms": 10.648375,
+        "p99_ms": 10.836667
+      },
+      "geometry_calls": 0,
+      "first_paint_latency": {
+        "count": 20,
+        "mean_ms": 20.30770625,
+        "p50_ms": 21.244125,
+        "p95_ms": 23.151542,
+        "p99_ms": 23.5655
+      },
+      "settled_latency": {
+        "count": 20,
+        "mean_ms": 29.84356675,
+        "p50_ms": 30.925417,
+        "p95_ms": 33.715292,
+        "p99_ms": 34.035541
+      },
+      "fps_estimate_from_mean_paint": 146.32943959596275,
+      "rss_peak_bytes": 361824256,
+      "queries": [
+        {
+          "width": 9,
+          "range": [
+            1186.3409690000951,
+            1214.4385182658868
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 458791,
+          "pyo3_transfer": 22417
+        },
+        {
+          "width": 9,
+          "range": [
+            2784.779327231803,
+            2812.876876497595
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 343083,
+          "pyo3_transfer": 24084
+        },
+        {
+          "width": 9,
+          "range": [
+            1223.8043680211508,
+            1251.9019172869425
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 277000,
+          "pyo3_transfer": 14291
+        },
+        {
+          "width": 9,
+          "range": [
+            2784.779327231803,
+            2812.876876497595
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 263083,
+          "pyo3_transfer": 13917
+        },
+        {
+          "width": 9,
+          "range": [
+            1186.3409690000951,
+            1214.4385182658868
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 644875,
+          "pyo3_transfer": 31417
+        },
+        {
+          "width": 9,
+          "range": [
+            1223.8043680211508,
+            1251.9019172869425
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 461459,
+          "pyo3_transfer": 29750
+        },
+        {
+          "width": 9,
+          "range": [
+            1186.3409690000951,
+            1214.4385182658868
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 1444625,
+          "pyo3_transfer": 31292
+        },
+        {
+          "width": 9,
+          "range": [
+            1223.8043680211508,
+            1251.9019172869425
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 611542,
+          "pyo3_transfer": 33167
+        },
+        {
+          "width": 9,
+          "range": [
+            1186.3409690000951,
+            1214.4385182658868
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 460000,
+          "pyo3_transfer": 32625
+        },
+        {
+          "width": 9,
+          "range": [
+            1223.8043680211508,
+            1251.9019172869425
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 377584,
+          "pyo3_transfer": 23041
+        },
+        {
+          "width": 9,
+          "range": [
+            1186.3409690000951,
+            1214.4385182658868
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 447834,
+          "pyo3_transfer": 28500
+        },
+        {
+          "width": 9,
+          "range": [
+            1223.8043680211508,
+            1251.9019172869425
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 477750,
+          "pyo3_transfer": 31250
+        },
+        {
+          "width": 9,
+          "range": [
+            1186.3409690000951,
+            1214.4385182658868
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 504083,
+          "pyo3_transfer": 22708
+        },
+        {
+          "width": 9,
+          "range": [
+            1223.8043680211508,
+            1251.9019172869425
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 481084,
+          "pyo3_transfer": 31334
+        },
+        {
+          "width": 9,
+          "range": [
+            1186.3409690000951,
+            1214.4385182658868
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 403750,
+          "pyo3_transfer": 41792
+        },
+        {
+          "width": 9,
+          "range": [
+            1223.8043680211508,
+            1251.9019172869425
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 450417,
+          "pyo3_transfer": 31917
+        },
+        {
+          "width": 9,
+          "range": [
+            1186.3409690000951,
+            1214.4385182658868
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 472208,
+          "pyo3_transfer": 31875
+        },
+        {
+          "width": 9,
+          "range": [
+            1223.8043680211508,
+            1251.9019172869425
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 286292,
+          "pyo3_transfer": 16625
+        },
+        {
+          "width": 9,
+          "range": [
+            1186.3409690000951,
+            1214.4385182658868
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 559125,
+          "pyo3_transfer": 34791
+        },
+        {
+          "width": 9,
+          "range": [
+            1223.8043680211508,
+            1251.9019172869425
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 395083,
+          "pyo3_transfer": 45167
+        },
+        {
+          "width": 9,
+          "range": [
+            1186.3409690000951,
+            1214.4385182658868
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 451834,
+          "pyo3_transfer": 33250
+        },
+        {
+          "width": 9,
+          "range": [
+            1223.8043680211508,
+            1251.9019172869425
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 467000,
+          "pyo3_transfer": 30875
+        },
+        {
+          "width": 9,
+          "range": [
+            1186.3409690000951,
+            1214.4385182658868
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 613542,
+          "pyo3_transfer": 32417
+        }
+      ]
+    },
+    "cursor_b": {
+      "samples": 20,
+      "view_calls": 20,
+      "paint_count": 40,
+      "rust_query": {
+        "count": 20,
+        "mean_ms": 0.47968964999999997,
+        "p50_ms": 0.428125,
+        "p95_ms": 0.562708,
+        "p99_ms": 1.406667
+      },
+      "pyo3_transfer": {
+        "count": 20,
+        "mean_ms": 0.0305752,
+        "p50_ms": 0.030792,
+        "p95_ms": 0.033792,
+        "p99_ms": 0.036375
+      },
+      "view_wall": {
+        "count": 20,
+        "mean_ms": 0.9657957,
+        "p50_ms": 0.744208,
+        "p95_ms": 2.027875,
+        "p99_ms": 2.046541
+      },
+      "qt_paint_including_path_build": {
+        "count": 40,
+        "mean_ms": 7.0350677500000005,
+        "p50_ms": 6.121625,
+        "p95_ms": 8.794625,
+        "p99_ms": 11.111208
+      },
+      "path_build": null,
+      "geometry_cache_hits": 0,
+      "geometry_empty": 0,
+      "backing_builds": 0,
+      "backing_hits": 40,
+      "background_view_calls": 20,
+      "rust_query_per_interaction": {
+        "count": 20,
+        "mean_ms": 0.47968964999999997,
+        "p50_ms": 0.428125,
+        "p95_ms": 0.562708,
+        "p99_ms": 1.406667
+      },
+      "pyo3_transfer_per_interaction": {
+        "count": 20,
+        "mean_ms": 0.0305752,
+        "p50_ms": 0.030792,
+        "p95_ms": 0.033792,
+        "p99_ms": 0.036375
+      },
+      "qt_paint_per_interaction": {
+        "count": 20,
+        "mean_ms": 14.0701355,
+        "p50_ms": 14.113083,
+        "p95_ms": 14.754417,
+        "p99_ms": 15.749583
+      },
+      "event_dispatch": {
+        "count": 20,
+        "mean_ms": 9.6072188,
+        "p50_ms": 9.353917,
+        "p95_ms": 11.545625,
+        "p99_ms": 13.984166
+      },
+      "geometry_calls": 0,
+      "first_paint_latency": {
+        "count": 20,
+        "mean_ms": 22.3045626,
+        "p50_ms": 21.510292,
+        "p95_ms": 26.845083,
+        "p99_ms": 34.572458
+      },
+      "settled_latency": {
+        "count": 20,
+        "mean_ms": 31.736874999999998,
+        "p50_ms": 31.371208,
+        "p95_ms": 37.458583,
+        "p99_ms": 41.440375
+      },
+      "fps_estimate_from_mean_paint": 142.1450418867679,
+      "rss_peak_bytes": 361873408,
+      "queries": [
+        {
+          "width": 9,
+          "range": [
+            2750.4378781291684,
+            2778.53542739496
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 426542,
+          "pyo3_transfer": 31459
+        },
+        {
+          "width": 9,
+          "range": [
+            2787.9012771502244,
+            2815.998826416016
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 451375,
+          "pyo3_transfer": 36375
+        },
+        {
+          "width": 9,
+          "range": [
+            2750.4378781291684,
+            2778.53542739496
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 458917,
+          "pyo3_transfer": 32375
+        },
+        {
+          "width": 9,
+          "range": [
+            2787.9012771502244,
+            2815.998826416016
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 537292,
+          "pyo3_transfer": 30084
+        },
+        {
+          "width": 9,
+          "range": [
+            2750.4378781291684,
+            2778.53542739496
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 436375,
+          "pyo3_transfer": 32292
+        },
+        {
+          "width": 9,
+          "range": [
+            2787.9012771502244,
+            2815.998826416016
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 1406667,
+          "pyo3_transfer": 32041
+        },
+        {
+          "width": 9,
+          "range": [
+            2750.4378781291684,
+            2778.53542739496
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 470625,
+          "pyo3_transfer": 32625
+        },
+        {
+          "width": 9,
+          "range": [
+            2787.9012771502244,
+            2815.998826416016
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 393583,
+          "pyo3_transfer": 32167
+        },
+        {
+          "width": 9,
+          "range": [
+            2750.4378781291684,
+            2778.53542739496
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 391042,
+          "pyo3_transfer": 27417
+        },
+        {
+          "width": 9,
+          "range": [
+            2787.9012771502244,
+            2815.998826416016
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 353417,
+          "pyo3_transfer": 23000
+        },
+        {
+          "width": 9,
+          "range": [
+            2750.4378781291684,
+            2778.53542739496
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 417625,
+          "pyo3_transfer": 33209
+        },
+        {
+          "width": 9,
+          "range": [
+            2787.9012771502244,
+            2815.998826416016
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 428125,
+          "pyo3_transfer": 30041
+        },
+        {
+          "width": 9,
+          "range": [
+            2750.4378781291684,
+            2778.53542739496
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 518375,
+          "pyo3_transfer": 33792
+        },
+        {
+          "width": 9,
+          "range": [
+            2787.9012771502244,
+            2815.998826416016
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 293166,
+          "pyo3_transfer": 30792
+        },
+        {
+          "width": 9,
+          "range": [
+            2750.4378781291684,
+            2778.53542739496
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 517917,
+          "pyo3_transfer": 30083
+        },
+        {
+          "width": 9,
+          "range": [
+            2787.9012771502244,
+            2815.998826416016
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 433750,
+          "pyo3_transfer": 30209
+        },
+        {
+          "width": 9,
+          "range": [
+            2750.4378781291684,
+            2778.53542739496
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 400125,
+          "pyo3_transfer": 30250
+        },
+        {
+          "width": 9,
+          "range": [
+            2787.9012771502244,
+            2815.998826416016
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 385125,
+          "pyo3_transfer": 26917
+        },
+        {
+          "width": 9,
+          "range": [
+            2750.4378781291684,
+            2778.53542739496
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 311042,
+          "pyo3_transfer": 22667
+        },
+        {
+          "width": 9,
+          "range": [
+            2787.9012771502244,
+            2815.998826416016
+          ],
+          "requested_keys": 16,
+          "array_encoding": "f64-native",
+          "series": 16,
+          "buckets": 9,
+          "truncated": false,
+          "gui_thread": false,
+          "rust_query": 562708,
+          "pyo3_transfer": 33709
+        }
+      ]
+    }
+  },
+  "golden_spikes": [
+    {
+      "key": "ch1/Message_180/Voltage",
+      "kind": "max",
+      "value": 300.0
+    },
+    {
+      "key": "ch1/Message_180/Voltage",
+      "kind": "min",
+      "value": -300.0
+    },
+    {
+      "key": "ch1/Message_180/Current",
+      "kind": "max",
+      "value": 30.0
+    },
+    {
+      "key": "ch1/Message_180/Current",
+      "kind": "min",
+      "value": -30.0
+    },
+    {
+      "key": "ch1/Message_181/Voltage",
+      "kind": "max",
+      "value": 300.0
+    },
+    {
+      "key": "ch1/Message_181/Voltage",
+      "kind": "min",
+      "value": -300.0
+    },
+    {
+      "key": "ch1/Message_181/Current",
+      "kind": "max",
+      "value": 30.0
+    },
+    {
+      "key": "ch1/Message_181/Current",
+      "kind": "min",
+      "value": -30.0
+    },
+    {
+      "key": "ch1/Message_182/Voltage",
+      "kind": "max",
+      "value": 300.0
+    },
+    {
+      "key": "ch1/Message_182/Voltage",
+      "kind": "min",
+      "value": -300.0
+    },
+    {
+      "key": "ch1/Message_182/Current",
+      "kind": "max",
+      "value": 30.0
+    },
+    {
+      "key": "ch1/Message_182/Current",
+      "kind": "min",
+      "value": -30.0
+    },
+    {
+      "key": "ch1/Message_183/Voltage",
+      "kind": "max",
+      "value": 300.0
+    },
+    {
+      "key": "ch1/Message_183/Voltage",
+      "kind": "min",
+      "value": -300.0
+    },
+    {
+      "key": "ch1/Message_183/Current",
+      "kind": "max",
+      "value": 30.0
+    },
+    {
+      "key": "ch1/Message_183/Current",
+      "kind": "min",
+      "value": -30.0
+    },
+    {
+      "key": "ch1/Message_184/Voltage",
+      "kind": "max",
+      "value": 300.0
+    },
+    {
+      "key": "ch1/Message_184/Voltage",
+      "kind": "min",
+      "value": -300.0
+    },
+    {
+      "key": "ch1/Message_184/Current",
+      "kind": "max",
+      "value": 30.0
+    },
+    {
+      "key": "ch1/Message_184/Current",
+      "kind": "min",
+      "value": -30.0
+    },
+    {
+      "key": "ch1/Message_185/Voltage",
+      "kind": "max",
+      "value": 300.0
+    },
+    {
+      "key": "ch1/Message_185/Voltage",
+      "kind": "min",
+      "value": -300.0
+    },
+    {
+      "key": "ch1/Message_185/Current",
+      "kind": "max",
+      "value": 30.0
+    },
+    {
+      "key": "ch1/Message_185/Current",
+      "kind": "min",
+      "value": -30.0
+    }
+  ],
+  "async_refinement": {
+    "background_view_calls": 103,
+    "measured_counts": {
+      "started": 40,
+      "applied": 40,
+      "discarded": 0,
+      "failed": 0
+    },
+    "stale_request_test": {
+      "result": "passed",
+      "started": 2,
+      "applied": 1,
+      "discarded": 1,
+      "failed": 0
+    }
+  },
+  "rss_peak_bytes": 362905600
+}

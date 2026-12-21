@@ -23,6 +23,14 @@ class QueryRecorder:
         self.scopes.append((width, None))
         return self.session.view(t0, t1, width)
 
+    def view_keys_packed(self, t0, t1, width, keys):
+        self.scopes.append((width, set(keys)))
+        return self.session.view_keys_packed(t0, t1, width, keys)
+
+    def view_packed(self, t0, t1, width):
+        self.scopes.append((width, None))
+        return self.session.view_packed(t0, t1, width)
+
 
 def test_scoped_native_views_preserve_extrema_and_active_signals(tmp_path):
     manifest = generate(tmp_path / "fixture", 64)

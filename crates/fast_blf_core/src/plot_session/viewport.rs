@@ -3,12 +3,31 @@
 use super::{catch_session_panic, perf_timing, time_axis::axis_to_pylist, PlotSession};
 use perf_timing::{elapsed_ns, PerfTiming};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub(super) fn includes_key(keys: Option<&BTreeSet<String>>, key: &str) -> bool {
     keys.is_none_or(|keys| keys.contains(key))
+}
+
+fn float_column<'py>(
+    py: Python<'py>,
+    values: &[f64],
+    packed: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    if !packed {
+        return Ok(PyList::new(py, values.iter().copied())?.into_any());
+    }
+    // Native-endian IEEE-754 bytes, including NaN and signed zero. Python
+    // owns the immutable storage and can cast a memoryview without copying.
+    let bytes = PyBytes::new_with(py, std::mem::size_of_val(values), |buffer| {
+        for (chunk, value) in buffer.chunks_exact_mut(8).zip(values) {
+            chunk.copy_from_slice(&value.to_ne_bytes());
+        }
+        Ok(())
+    })?;
+    Ok(bytes.into_any())
 }
 
 impl PlotSession {
@@ -19,6 +38,7 @@ impl PlotSession {
         t1: f64,
         width_px: usize,
         keys: Option<BTreeSet<String>>,
+        packed: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         let measure = perf_timing::enabled();
         let mut timing = measure.then(|| PerfTiming::new(true));
@@ -31,7 +51,10 @@ impl PlotSession {
         })?;
         let transfer_start = measure.then(std::time::Instant::now);
         let out = PyDict::new(py);
-        out.set_item("t", PyList::new(py, view.t.iter().copied())?)?;
+        out.set_item("t", float_column(py, &view.t, packed)?)?;
+        if packed {
+            out.set_item("_array_encoding", "f64-native")?;
+        }
         let series = PyList::empty(py);
         for item in &view.series {
             let dict = PyDict::new(py);
@@ -39,9 +62,9 @@ impl PlotSession {
             if let Some(&idx) = self.inner.catalog_by_key.get(&item.key) {
                 dict.set_item("frame_id", self.inner.catalog[idx].frame_id)?;
             }
-            dict.set_item("min", PyList::new(py, item.min.iter().copied())?)?;
-            dict.set_item("max", PyList::new(py, item.max.iter().copied())?)?;
-            dict.set_item("mean", PyList::new(py, item.mean.iter().copied())?)?;
+            dict.set_item("min", float_column(py, &item.min, packed)?)?;
+            dict.set_item("max", float_column(py, &item.max, packed)?)?;
+            dict.set_item("mean", float_column(py, &item.mean, packed)?)?;
             if let Some((t, v)) = item.left {
                 dict.set_item("left", PyList::new(py, [t, v])?)?;
             }

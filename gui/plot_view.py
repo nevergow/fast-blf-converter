@@ -62,6 +62,7 @@ try:
     from plot_refinement import LatestViewRefiner  # type: ignore
     import plot_render_buffer  # type: ignore
     import plot_resolution  # type: ignore
+    import plot_transport  # type: ignore
     import plot_viewport  # type: ignore
     from plot_enum_query import EnumSampleQuery  # type: ignore
     import theme_tokens  # type: ignore
@@ -76,6 +77,7 @@ except ImportError:
     from gui.plot_refinement import LatestViewRefiner  # type: ignore
     from gui import plot_render_buffer  # type: ignore
     from gui import plot_resolution  # type: ignore
+    from gui import plot_transport  # type: ignore
     from gui import plot_viewport  # type: ignore
     from gui.plot_enum_query import EnumSampleQuery  # type: ignore
     from gui import theme_tokens  # type: ignore
@@ -626,10 +628,10 @@ class PlotCanvas(QWidget):
             items.append({
                 "key": key,
                 "color": self.style(key).color,
-                "times": list(cache.times),
-                "mins": list(cache.mins),
-                "maxs": list(cache.maxs),
-                "means": list(cache.means),
+                "times": cache.times,
+                "mins": cache.mins,
+                "maxs": cache.maxs,
+                "means": cache.means,
                 "lo": lo,
                 "hi": hi,
             })
@@ -1201,15 +1203,11 @@ class PlotCanvas(QWidget):
             self._invalidate_layout()
 
     def _cache_from_view(self, result: dict) -> dict[str, SeriesCache]:
-        raw_times = list(result.get("t") or [])
         # P0 修复：当会话口径为 unix_s 时，内核返回的 t 为绝对 Unix 秒，而画布内部 _view
         # 始终使用 [0, span] 相对秒空间，必须统一减去 _raw_min 避免波形与读数偏移到画布外。
         use_offset = (self._time_format == "unix_s" and self._raw_min != 0.0)
         offset = self._raw_min if use_offset else 0.0
-        if use_offset and raw_times:
-            times = [float(v) - offset for v in raw_times]
-        else:
-            times = [float(v) for v in raw_times]
+        times = plot_transport.time_column(result.get("t"), offset)
 
         def _parse_anchor(raw) -> tuple[float, float] | None:
             if not raw or len(raw) < 2:
@@ -1229,9 +1227,9 @@ class PlotCanvas(QWidget):
                 continue
             cache[key] = SeriesCache(
                 key, times,
-                list(item.get("min") or []),
-                list(item.get("max") or []),
-                list(item.get("mean") or []),
+                plot_transport.numeric_column(item.get("min")),
+                plot_transport.numeric_column(item.get("max")),
+                plot_transport.numeric_column(item.get("mean")),
                 left_anchor=_parse_anchor(item.get("left")),
                 right_anchor=_parse_anchor(item.get("right")),
             )
@@ -2611,13 +2609,18 @@ class PlotCanvas(QWidget):
         if not (_finite(lo) and _finite(hi)):
             cache = self._cache.get(key)
             if cache is not None:
-                vals = [float(v) for v in (cache.mins + cache.maxs) if _finite(v)]
-                if not vals:
+                lo = hi = None
+                for column in (cache.mins, cache.maxs):
+                    for value in column:
+                        if _finite(value):
+                            number = float(value)
+                            lo = number if lo is None else min(lo, number)
+                            hi = number if hi is None else max(hi, number)
+                if lo is None:
                     for anchor in (cache.left_anchor, cache.right_anchor):
                         if anchor is not None and math.isfinite(anchor[1]):
-                            vals.append(float(anchor[1]))
-                if vals:
-                    lo, hi = min(vals), max(vals)
+                            lo = anchor[1] if lo is None else min(lo, anchor[1])
+                            hi = anchor[1] if hi is None else max(hi, anchor[1])
         if not (_finite(lo) and _finite(hi)):
             return 0.0, 1.0
         lo_f, hi_f = float(lo), float(hi)
@@ -7983,7 +7986,7 @@ class PreviewWorkspace(QWidget):
                     if full_t1 > full_t0 and self.canvas.visible_keys():
                         ov = plot_viewport.query_view(self._session, float(full_t0), float(full_t1), 240,
                                                       self.canvas.visible_keys()[:3])
-                        times = list(ov.get("t") or [])
+                        times = plot_transport.numeric_column(ov.get("t"))
                         series_map = {
                             str(s.get("key")): s
                             for s in (ov.get("series") or [])
@@ -7999,9 +8002,9 @@ class PreviewWorkspace(QWidget):
                                 "key": key,
                                 "color": self.canvas.style(key).color,
                                 "times": times,
-                                "mins": list(s.get("min") or []),
-                                "maxs": list(s.get("max") or []),
-                                "means": list(s.get("mean") or []),
+                                "mins": plot_transport.numeric_column(s.get("min")),
+                                "maxs": plot_transport.numeric_column(s.get("max")),
+                                "means": plot_transport.numeric_column(s.get("mean")),
                                 "lo": lo,
                                 "hi": hi,
                             })

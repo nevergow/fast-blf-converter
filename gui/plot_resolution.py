@@ -5,8 +5,10 @@ import math
 
 try:
     from plot_format import MAX_FETCH_WIDTH, _finite
+    from plot_transport import PackedColumn
 except ImportError:
     from gui.plot_format import MAX_FETCH_WIDTH, _finite
+    from gui.plot_transport import PackedColumn
 
 
 def pixel_budget(width: float, device_pixel_ratio: float = 1.0) -> int:
@@ -30,11 +32,13 @@ def envelope_points(times, mins, maxs, means, t0: float, t1: float, pixels: int)
     current = None
     count = 0
     total = 0.0
+    packed = all(isinstance(column, (PackedColumn, memoryview)) for column in (times, mins, maxs, means))
+    finite = math.isfinite if packed else _finite
     for t, vmin, vmax, vmean in zip(times, mins, maxs, means):
-        if not (_finite(t) and _finite(vmin) and _finite(vmax)):
+        if not (finite(t) and finite(vmin) and finite(vmax)):
             continue
         t, low, high = float(t), float(vmin), float(vmax)
-        mean = float(vmean) if _finite(vmean) else (low + high) * 0.5
+        mean = float(vmean) if finite(vmean) else (low + high) * 0.5
         point = (t, low, high, mean)
         if t < t0:
             before = point

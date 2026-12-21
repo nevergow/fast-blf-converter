@@ -74,6 +74,7 @@ a = Analysis(
         "plot_refinement",
         "plot_render_buffer",
         "plot_resolution",
+        "plot_transport",
         "plot_viewport",
         "plot_xy",
         "plot_readout_panels",

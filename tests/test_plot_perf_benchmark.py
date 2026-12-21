@@ -27,6 +27,8 @@ def test_benchmark_records_real_queries_paints_and_spikes(tmp_path):
         assert operation["qt_paint_including_path_build"]["p95_ms"] > 0
         assert operation["qt_paint_per_interaction"]["count"] == 2
         assert operation["event_dispatch"]["count"] == 2
+        assert all(q["array_encoding"] == "f64-native" and q["buckets"] <= q["width"]
+                   for q in operation["queries"])
         if name in ("zoom", "pan"):
             assert operation["view_calls"] >= 2
             assert operation["rust_query"]["p50_ms"] > 0

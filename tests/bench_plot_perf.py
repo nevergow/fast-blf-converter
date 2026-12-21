@@ -59,6 +59,12 @@ class Probe:
             def view_keys(self, *args, **kwargs):
                 return self._timed_view(native.view_keys, *args, **kwargs)
 
+            def view_packed(self, *args, **kwargs):
+                return self._timed_view(native.view_packed, *args, **kwargs)
+
+            def view_keys_packed(self, *args, **kwargs):
+                return self._timed_view(native.view_keys_packed, *args, **kwargs)
+
             def _timed_view(self, method, *args, **kwargs):
                 if (probe.refine_gate is not None and args[2] > 9
                         and threading.get_ident() != probe.gui_thread):
@@ -70,10 +76,13 @@ class Probe:
                 result = method(*args, **kwargs)
                 ended = time.perf_counter_ns()
                 timing = result["_perf_ns"]
+                encoding = result.get("_array_encoding", "list")
                 probe.queries.append({"start": started, "end": ended,
                                       "width": args[2], "range": list(args[:2]),
                                       "requested_keys": len(args[3]) if len(args) > 3 else None,
-                                      "series": len(result["series"]), "buckets": len(result["t"]),
+                                      "array_encoding": encoding,
+                                      "series": len(result["series"]),
+                                      "buckets": len(result["t"]) // (8 if encoding == "f64-native" else 1),
                                       "truncated": result["truncated"],
                                       "gui_thread": threading.get_ident() == probe.gui_thread, **timing})
                 return result
@@ -166,7 +175,8 @@ def summarize(samples):
 
 def verify_spikes(session, manifest, bounds, width):
     """Check every independent spike in the overview and its exact local window."""
-    full = session.view(*bounds, width)
+    from gui.plot_transport import query_view
+    full = query_view(session, *bounds, width)
     series = {row["key"]: row for row in full["series"]}
     assert len(series) == 24 and not full["truncated"]
     checked = []
@@ -177,7 +187,7 @@ def verify_spikes(session, manifest, bounds, width):
             return reducer(v for v in row[kind] if v is not None and math.isfinite(v))
         assert math.isclose(extrema(series[key]), expected, abs_tol=1e-8), spike
         center = bounds[0] + spike["relative_us"] / 1e6
-        narrow = session.view(center - .015, center + .015, width)
+        narrow = query_view(session, center - .015, center + .015, width)
         local = next(row for row in narrow["series"] if row["key"] == key)
         assert not narrow["truncated"] and math.isclose(extrema(local), expected, abs_tol=1e-8), spike
         checked.append({"key": key, "kind": kind, "value": expected})

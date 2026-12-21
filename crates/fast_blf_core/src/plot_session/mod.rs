@@ -2328,7 +2328,7 @@ impl PlotSession {
         t1: f64,
         width_px: usize,
     ) -> PyResult<Bound<'py, PyDict>> {
-        self.view_for_keys(py, t0, t1, width_px, None)
+        self.view_for_keys(py, t0, t1, width_px, None, false)
     }
 
     /// Query a subset of active signals without changing the session or pyramids.
@@ -2340,7 +2340,35 @@ impl PlotSession {
         width_px: usize,
         keys: Vec<String>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        self.view_for_keys(py, t0, t1, width_px, Some(keys.into_iter().collect()))
+        self.view_for_keys(
+            py, t0, t1, width_px, Some(keys.into_iter().collect()), false,
+        )
+    }
+
+    /// Same view as `view`, with t/min/max/mean in native-endian f64 byte buffers.
+    /// Columns are immutable and can be read using memoryview(column).cast("d").
+    pub fn view_packed<'py>(
+        &self,
+        py: Python<'py>,
+        t0: f64,
+        t1: f64,
+        width_px: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.view_for_keys(py, t0, t1, width_px, None, true)
+    }
+
+    /// Packed equivalent of `view_keys`, retaining the same metadata and anchors.
+    pub fn view_keys_packed<'py>(
+        &self,
+        py: Python<'py>,
+        t0: f64,
+        t1: f64,
+        width_px: usize,
+        keys: Vec<String>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.view_for_keys(
+            py, t0, t1, width_px, Some(keys.into_iter().collect()), true,
+        )
     }
 
     pub fn stats<'py>(

@@ -13,6 +13,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -565,10 +566,10 @@ class SeriesCache:
     """一个信号在当前窗口的抽稀数组（引用同一份 ``times`` 时零拷贝）。"""
 
     key: str
-    times: list
-    mins: list
-    maxs: list
-    means: list
+    times: Sequence[float]
+    mins: Sequence[float | None]
+    maxs: Sequence[float | None]
+    means: Sequence[float | None]
     left_anchor: tuple[float, float] | None = None
     right_anchor: tuple[float, float] | None = None
 

@@ -11,8 +11,10 @@ from PySide6.QtCore import QPoint, QRect, QRectF
 
 try:
     from plot_format import SeriesCache
+    from plot_transport import query_view
 except ImportError:
     from gui.plot_format import SeriesCache
+    from gui.plot_transport import query_view
 
 
 def viewport_rect(canvas, scroll) -> QRectF:
@@ -28,12 +30,6 @@ def lane_keys(groups, clip: QRectF) -> list[str]:
     return [key for keys, rect in groups
             if rect.bottom() >= clip.top() - 2 and rect.top() <= clip.bottom() + 2
             for key in keys]
-
-
-def query_view(session, t0, t1, width, keys=None):
-    if keys is not None and hasattr(session, "view_keys"):
-        return session.view_keys(t0, t1, width, list(keys))
-    return session.view(t0, t1, width)
 
 
 def point_sampler(session, bounds, width, line_styles, sample_at_time):
@@ -52,8 +48,8 @@ def point_sampler(session, bounds, width, line_styles, sample_at_time):
         for time in times:
             index = max(0, min(width - 1, floor((time - t0) / bucket)))
             start, stop = max(0, index - 4), min(width, index + 5)
-            result = session.view_keys(t0 + start * bucket, t0 + stop * bucket,
-                                       stop - start, list(keys))
+            result = query_view(session, t0 + start * bucket, t0 + stop * bucket,
+                                stop - start, keys)
             axis = result.get("t", [])
             series = {item["key"]: item for item in result.get("series", [])}
             for key in keys:

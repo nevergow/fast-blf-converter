@@ -118,13 +118,19 @@ class DelayedSession:
         return getattr(self.session, name)
 
     def view(self, t0, t1, width):
+        return self._view(self.session.view, t0, t1, width)
+
+    def view_packed(self, t0, t1, width):
+        return self._view(self.session.view_packed, t0, t1, width)
+
+    def _view(self, method, t0, t1, width):
         if get_ident() != self.gui_thread:
             self.background_ranges.append((t0, t1, width))
             if self.block:
                 self.block = False
                 self.started.set()
                 assert self.release.wait(10)
-        return self.session.view(t0, t1, width)
+        return method(t0, t1, width)
 
 
 def test_native_refinement_is_nonblocking_and_only_latest_applies(app, tmp_path):
