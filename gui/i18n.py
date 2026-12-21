@@ -250,6 +250,8 @@ ZH_TO_EN: dict[str, str] = {
     "浏览…": "Browse…",
     "选择固定输出目录": "Choose Fixed Output Folder",
     "已保存为默认导出配置": "Saved as default export configuration",
+    "复制截图": "Copy Screenshot",
+    "已复制到剪贴板": "Copied to clipboard",
     "参考线": "Ref Lines",
     "视图": "View",
     "+ 信号": "+ Signals",

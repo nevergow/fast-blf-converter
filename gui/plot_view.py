@@ -61,6 +61,7 @@ try:
     import plot_format  # type: ignore
     from plot_refinement import LatestViewRefiner  # type: ignore
     import plot_render_buffer  # type: ignore
+    import plot_clipboard  # type: ignore
     import plot_color_actions  # type: ignore
     import plot_resolution  # type: ignore
     import plot_transport  # type: ignore
@@ -79,6 +80,7 @@ except ImportError:
     from gui import plot_format  # type: ignore
     from gui.plot_refinement import LatestViewRefiner  # type: ignore
     from gui import plot_render_buffer  # type: ignore
+    from gui import plot_clipboard  # type: ignore
     from gui import plot_color_actions  # type: ignore
     from gui import plot_resolution  # type: ignore
     from gui import plot_transport  # type: ignore
@@ -409,6 +411,7 @@ class PlotCanvas(QWidget):
         self._tab_cache_store: dict[str, tuple[tuple, SeriesCache]] = {}
         self._viewport_requested: set[str] = set()
         self._full_render = False
+        self._screenshot_mode = False
         self._viewport_timer = QTimer(self)
         self._viewport_timer.setSingleShot(True)
         self._viewport_timer.timeout.connect(self._sync_viewport_scope)
@@ -3579,41 +3582,42 @@ class PlotCanvas(QWidget):
         painter.drawRect(QRectF(0.0, hdr.top(), 4.5, hdr.height()))
         self._lane_action_rects.append(("color", key, color_rect))
 
-        # 右端微按钮区：[S] [👁] [···]
+        # 右端微按钮区：[S] [👁] [···]（高分辨率截图模式自动剔除按钮）
         btn_y = hdr.top() + (LANE_HEADER_H - 20.0) * 0.5
-        more_rect = QRectF(w - 30.0, btn_y, 22.0, 20.0)
-        eye_rect = QRectF(w - 56.0, btn_y, 22.0, 20.0)
         solo_rect = QRectF(w - 82.0, btn_y, 22.0, 20.0)
-        self._lane_action_rects.append(("style", key, more_rect))
-        self._lane_action_rects.append(("hide", key, eye_rect))
-        self._lane_action_rects.append(("solo", key, solo_rect))
+        if not self._screenshot_mode:
+            more_rect = QRectF(w - 30.0, btn_y, 22.0, 20.0)
+            eye_rect = QRectF(w - 56.0, btn_y, 22.0, 20.0)
+            self._lane_action_rects.append(("style", key, more_rect))
+            self._lane_action_rects.append(("hide", key, eye_rect))
+            self._lane_action_rects.append(("solo", key, solo_rect))
 
-        # 绘制 [S] 独奏
-        is_solo = (len(self.visible_keys()) == 1 and len(self._keys) > 1 and self._visible.get(key, True))
-        painter.setPen(QPen(QColor(pal.accent if is_solo else pal.border_hover), 1.0))
-        painter.setBrush(QColor(pal.accent_soft_bg if is_solo else pal.control))
-        painter.drawRoundedRect(solo_rect, 4.0, 4.0)
-        s_font = _scaled_font(self.font(), -2.2, weight=QFont.Weight.Bold)
-        painter.setFont(s_font)
-        painter.setPen(QColor(pal.accent_soft_text if is_solo else pal.text_secondary))
-        painter.drawText(solo_rect, int(Qt.AlignmentFlag.AlignCenter), "S")
+            # 绘制 [S] 独奏
+            is_solo = (len(self.visible_keys()) == 1 and len(self._keys) > 1 and self._visible.get(key, True))
+            painter.setPen(QPen(QColor(pal.accent if is_solo else pal.border_hover), 1.0))
+            painter.setBrush(QColor(pal.accent_soft_bg if is_solo else pal.control))
+            painter.drawRoundedRect(solo_rect, 4.0, 4.0)
+            s_font = _scaled_font(self.font(), -2.2, weight=QFont.Weight.Bold)
+            painter.setFont(s_font)
+            painter.setPen(QColor(pal.accent_soft_text if is_solo else pal.text_secondary))
+            painter.drawText(solo_rect, int(Qt.AlignmentFlag.AlignCenter), "S")
 
-        # 绘制 [👁] 隐藏按钮
-        eye_pm = ui_icons.pixmap("eye", size=13, color=pal.icon_normal)
-        painter.drawPixmap(
-            QPointF(eye_rect.center().x() - 6.5, eye_rect.center().y() - 6.5),
-            eye_pm,
-        )
+            # 绘制 [👁] 隐藏按钮
+            eye_pm = ui_icons.pixmap("eye", size=13, color=pal.icon_normal)
+            painter.drawPixmap(
+                QPointF(eye_rect.center().x() - 6.5, eye_rect.center().y() - 6.5),
+                eye_pm,
+            )
 
-        # 绘制 [···] 曲线调参按钮
-        more_pm = ui_icons.pixmap("more", size=13, color=pal.icon_normal)
-        painter.drawPixmap(
-            QPointF(more_rect.center().x() - 6.5, more_rect.center().y() - 6.5),
-            more_pm,
-        )
+            # 绘制 [···] 曲线调参按钮
+            more_pm = ui_icons.pixmap("more", size=13, color=pal.icon_normal)
+            painter.drawPixmap(
+                QPointF(more_rect.center().x() - 6.5, more_rect.center().y() - 6.5),
+                more_pm,
+            )
 
-        # 实时读数 / 统计区（紧靠微按钮左侧，等宽数字）
-        right_edge = solo_rect.left() - 10.0
+        # 实时读数 / 统计区（紧靠微按钮左侧，等宽数字；截图模式下贴右缘）
+        right_edge = (w - 12.0) if self._screenshot_mode else (solo_rect.left() - 10.0)
         lo, hi = self._y_range(key)
         dec = self.effective_decimals(key)
         readout_segments = plot_enum.lane_values(
@@ -6343,6 +6347,8 @@ class PreviewWorkspace(QWidget):
         bar.addWidget(self.btn_style)
 
         self._export_menu = QMenu(self)
+        self._act_copy_img = self._export_menu.addAction(i18n.tr("复制截图") + " (Ctrl+Shift+C)")
+        self._act_copy_img.triggered.connect(self.copy_waveform_screenshot)
         self._act_png = self._export_menu.addAction("保存波形截图 (PNG)")
         self._act_png.triggered.connect(self.export_view_png)
         self._act_csv = self._export_menu.addAction("导出当前时间窗口 (CSV)")
@@ -6629,6 +6635,7 @@ class PreviewWorkspace(QWidget):
         # ---- 悬浮控件 1：顶部居中游标实时读数条（开启游尺/游标时显身） ----
         self.cursor_float_strip = CursorFloatStrip(main_col)
         self.cursor_float_strip.clear_requested.connect(self._clear_all_cursors)
+        self._clipboard_toast = plot_clipboard.ClipboardToast(main_col)
 
         # ---- 悬浮控件 2：左下快捷胶囊（+ 信号 | ƒ 公式 | 已隐藏计数） ----
         self.floating_quick_pill = QFrame(main_col)
@@ -6883,6 +6890,7 @@ class PreviewWorkspace(QWidget):
             ("Ctrl+Z", self.canvas.undo_view),
             ("Ctrl+Y", self.canvas.redo_view),
             ("Ctrl+Shift+Z", self.canvas.redo_view),
+            ("Ctrl+Shift+C", self.copy_waveform_screenshot),
         ]
         self._shortcuts: list[QShortcut] = []
         for seq, slot in bindings:
@@ -6958,6 +6966,9 @@ class PreviewWorkspace(QWidget):
             cw = min(w - 32, self.cursor_float_strip.sizeHint().width())
             cy = max(12, bottom_y - 34)
             self.cursor_float_strip.setGeometry(max(12, (w - cw) // 2), cy, cw, 28)
+
+        if hasattr(self, "_clipboard_toast") and self._clipboard_toast.isVisible():
+            self._clipboard_toast.reposition()
 
     def _on_cursor_float_updated(self, payload: dict) -> None:
         if hasattr(self, "cursor_float_strip"):
@@ -7770,6 +7781,7 @@ class PreviewWorkspace(QWidget):
         )
         act_add_ref = menu.addAction(ui_icons.icon("ruler", size=14), ref_label)
         menu.addSeparator()
+        act_copy_img = menu.addAction(ui_icons.icon("image", size=14), i18n.tr("复制截图") + " (Ctrl+Shift+C)")
         act_png = menu.addAction(ui_icons.icon("image", size=14), "保存波形截图 (PNG)…")
         act_csv = menu.addAction(ui_icons.icon("table", size=14), "导出当前时间窗口 (CSV)…")
         chosen = menu.exec(global_pos)
@@ -7823,6 +7835,8 @@ class PreviewWorkspace(QWidget):
             self.btn_style.setChecked(True)
         elif chosen is act_add_ref:
             self._on_add_ref_line_requested(default_target=hit_key, default_value=hit_y)
+        elif chosen is act_copy_img:
+            self.copy_waveform_screenshot()
         elif chosen is act_png:
             self.export_view_png()
         elif chosen is act_csv:
@@ -9286,6 +9300,13 @@ class PreviewWorkspace(QWidget):
             self.budget_retry_requested.emit(int(value))
 
     # --------------------------------------------------- 导出 & 预设 ----
+    def copy_waveform_screenshot(self, *, scale: float | None = None):
+        """一键渲染主波形高分辨率图至剪贴板并展示非阻断 1.5s 轻量提示。"""
+        img = plot_clipboard.copy_waveform_to_clipboard(self, scale=scale)
+        if img is not None and not img.isNull():
+            self._clipboard_toast.show_message(i18n.tr("已复制到剪贴板"), duration_ms=1500)
+        return img
+
     def export_view_png(self, target: str | None = None) -> None:
         if not target:
             target, _flt = QFileDialog.getSaveFileName(
@@ -9985,6 +10006,8 @@ class PreviewWorkspace(QWidget):
         self.style_drawer.apply_theme()
         self.cursor_drawer.apply_theme()
         self.live_readouts.apply_theme()
+        if hasattr(self, "_clipboard_toast"):
+            self._clipboard_toast.apply_theme()
         if self.curve_popover.isVisible():
             self.curve_popover.apply_theme()
         else:
