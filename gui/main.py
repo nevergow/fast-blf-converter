@@ -81,6 +81,7 @@ try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path �
         CheckStateDelegate, PLOT_COLOR_ROLE, PLOT_VIS_ROLE, RIGHT_FRAMES_ROLE, RIGHT_META_ROLE,
     )
     import computed_expr
+    import export_defaults
     import export_formula_panel
     import i18n
     import icons as ui_icons
@@ -208,6 +209,7 @@ except ImportError:  # 作为包导入（gui.main）时
         CheckStateDelegate, PLOT_COLOR_ROLE, PLOT_VIS_ROLE, RIGHT_FRAMES_ROLE, RIGHT_META_ROLE,
     )
     from gui import computed_expr
+    from gui import export_defaults
     from gui import export_formula_panel
     from gui import i18n
     from gui import icons as ui_icons
@@ -693,6 +695,7 @@ class MainWindow(QMainWindow):
         # Step 13 B1：预置 Ch1~Ch8 常驻通道槽位（保证"先绑 DBC 再统一解析"时通道节点永不消失）。
         self.channel_slots = set(range(1, len(CHANNEL_CHOICES) + 1))
         self.switch_workspace(self._workspace_mode, animate=False, persist=False)
+        self._load_saved_export_defaults()
         self._sync_resample_hint()
         self._refresh_dbc_label()
         self._sync_select_all_checkbox()
@@ -1648,6 +1651,14 @@ class MainWindow(QMainWindow):
         lbl_cp = QLabel("导出配置", cp_head)
         lbl_cp.setObjectName("panelTitle")
         cph_row.addWidget(lbl_cp, 1)
+        self.btn_save_export_defaults = QToolButton(cp_head)
+        self.btn_save_export_defaults.setObjectName("paramsPill")
+        self.btn_save_export_defaults.setText("保存为默认配置")
+        self.btn_save_export_defaults.setFixedHeight(24)
+        self.btn_save_export_defaults.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_save_export_defaults.setToolTip("将当前导出格式、时间口径、重采样和输出目录规则保存为默认配置，下次打开自动恢复")
+        self.btn_save_export_defaults.clicked.connect(self._save_export_defaults)
+        cph_row.addWidget(self.btn_save_export_defaults, 0)
         cp_v.addWidget(cp_head, 0)
 
         params_widget = self._build_convert_params_page(self.convert_config_panel)
@@ -1936,6 +1947,12 @@ class MainWindow(QMainWindow):
         self.export_formula_panel = export_formula_panel.ExportFormulaPanel(enh_box)
         enh_v.addWidget(self.export_formula_panel)
         v.addWidget(enh_box)
+
+        # 3.8) 输出目录规则
+        v.addWidget(_sec("输出目录规则"))
+        self.export_out_dir = export_defaults.ExportOutDirControl(body)
+        self.export_out_dir.changed.connect(self._sync_convert_params_summary)
+        v.addWidget(self.export_out_dir)
 
         # 4) 导出预估摘要卡片
         est_card = QFrame(body)
@@ -4710,6 +4727,36 @@ class MainWindow(QMainWindow):
             "export_computed": bool(getattr(self, "chk_export_computed", None) and self.chk_export_computed.isChecked()),
         }
 
+    def current_export_defaults(self) -> dict:
+        """当前默认导出配置（包含导出策略与输出目录规则，不改变预设 export schema）。"""
+        return {
+            **self.current_export_policy(),
+            "out_dir_rule": (
+                self.export_out_dir.rule()
+                if hasattr(self, "export_out_dir") else export_defaults.OUT_DIR_RULE_ASK
+            ),
+            "out_dir_custom": (
+                self.export_out_dir.custom_dir()
+                if hasattr(self, "export_out_dir") else ""
+            ),
+        }
+
+    def _save_export_defaults(self) -> None:
+        """持久化当前导出配置为默认配置（下次启动自动恢复）。"""
+        try:
+            export_defaults.save_export_defaults(self.current_export_defaults())
+            self._notify("已保存为默认导出配置", level="success")
+        except OSError as exc:
+            self._notify(f"保存默认导出配置失败：{exc}", level="error")
+
+    def _load_saved_export_defaults(self) -> bool:
+        """若存在用户保存的默认导出配置，则在启动阶段自动恢复。"""
+        saved = export_defaults.load_export_defaults()
+        if not saved:
+            return False
+        self.apply_export_policy(saved)
+        return True
+
     def _fill_gap_ms(self) -> float | None:
         """最大保持时长（毫秒）；0 = 不限 → ``None``。"""
         value = float(self.spin_fill_gap.value())
@@ -4755,6 +4802,8 @@ class MainWindow(QMainWindow):
             self.chk_decode_enum_text.setChecked(bool(export.get("decode_enum_text", False)))
         if hasattr(self, "chk_export_computed"):
             self.chk_export_computed.setChecked(bool(export.get("export_computed", True)))
+        if hasattr(self, "export_out_dir") and ("out_dir_rule" in export or "out_dir_custom" in export):
+            self.export_out_dir.set_rule(export.get("out_dir_rule"), export.get("out_dir_custom"))
         self._sync_fill_hint()
         self.refresh_export_formula_panel(sync_estimate=False)
         self._sync_convert_params_summary()
@@ -7740,6 +7789,12 @@ class MainWindow(QMainWindow):
         computed_payloads: list[str] = [
             payload for _spec, payload in self._collect_export_computed_entries()
         ]
+        if out_dir is None:
+            first_src = self.entries[0].path if self.entries else None
+            if hasattr(self, "export_out_dir"):
+                out_dir = export_defaults.resolve_output_dir(
+                    self.export_out_dir.rule(), self.export_out_dir.custom_dir(), first_src
+                )
         if out_dir is None:
             default_out = self._pref_dir("last_out_dir", str(Path(self.entries[0].path).parent))
             out_dir = QFileDialog.getExistingDirectory(self, "选择输出目录", default_out)

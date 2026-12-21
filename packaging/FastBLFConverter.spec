@@ -55,6 +55,7 @@ a = Analysis(
         "view_tabs",
         "computed_expr",
         "export_formula_panel",
+        "export_defaults",
         "i18n",
         "blf_widgets",
         "signal_tree",
