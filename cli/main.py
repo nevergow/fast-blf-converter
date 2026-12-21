@@ -7,10 +7,12 @@ from typing import Sequence
 
 from cli.cmd_events import run_find_events
 from cli.cmd_inspect import run_inspect
+from cli.cmd_slice import run_slice
 from cli.cmd_stats import run_stats_or_eval
 from cli.schema import (
     DEFAULT_INSPECT_LIMIT,
     DEFAULT_MAX_EVENTS,
+    DEFAULT_SLICE_POINTS,
     ERR_BAD_ARGS,
     ERR_INTERNAL,
     CliError,
@@ -100,6 +102,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--end", type=float, default=None, help="Window end time (inclusive).")
     p_ev.add_argument("--time-format", default="relative_s", choices=["relative_s", "relative_ms", "unix_s"], help="Time axis unit.")
     p_ev.add_argument("--max-events", type=int, default=DEFAULT_MAX_EVENTS, help=f"Max events returned (default {DEFAULT_MAX_EVENTS}).")
+
+    p_slice = sub.add_parser(
+        "slice",
+        help="Return a bounded min/max envelope slice for a narrow time window (preserves spikes).",
+    )
+    _add_common_source_args(p_slice, dbc_required=True)
+    p_slice.add_argument("--signal", action="append", required=True, help="Signal key or unambiguous name (repeatable).")
+    p_slice.add_argument("--start", type=float, default=None, help="Window start time (inclusive).")
+    p_slice.add_argument("--end", type=float, default=None, help="Window end time (inclusive).")
+    p_slice.add_argument(
+        "--max-points",
+        type=int,
+        default=DEFAULT_SLICE_POINTS,
+        help=f"Maximum envelope buckets to return (default {DEFAULT_SLICE_POINTS}, max 200).",
+    )
+    p_slice.add_argument("--time-format", default="relative_s", choices=["relative_s", "relative_ms", "unix_s"], help="Time axis unit.")
     return parser
 
 
@@ -149,6 +167,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 end_s=args.end,
                 time_format=args.time_format,
                 max_events=args.max_events,
+            )
+        elif cmd == "slice":
+            payload = run_slice(
+                blf_paths=args.blf,
+                dbc_specs=args.dbc,
+                signals=args.signal,
+                start_s=args.start,
+                end_s=args.end,
+                max_points=args.max_points,
+                time_format=args.time_format,
             )
         else:
             raise CliError(ERR_BAD_ARGS, f"Unknown command: {cmd}")
