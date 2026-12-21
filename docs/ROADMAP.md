@@ -16,7 +16,7 @@
 | 第 0 阶段（追加） | 进度回调里程碑、转换独立取消 | [x] 已完成并提交 |
 | 第一阶段 | 4 个 Bug 修复 | [x] 已完成并提交（main `533202f`，未 push） |
 | 第二阶段 | 性能基线 + 4 项优化 + 复测 | [x] 2.0–2.5 全部验收并提交 |
-| 第三阶段 | 9 项 UI 交互升级/新功能 | [ ] 进行中（3.1–3.4 已完成，下一项 3.5） |
+| 第三阶段 | 9 项 UI 交互升级/新功能 | [ ] 进行中（3.1–3.5 已完成，下一项 3.6） |
 | 第四阶段 | AI CLI / SKILL / MCP / 测试 | [ ] 未开始 |
 
 阶段总览：原需求共 **4 个阶段**；另加第 0 阶段临时修复（会话中 Neil 确认先修基线失败）。
@@ -126,8 +126,10 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
   - 手动输入 min/max（严格校验 `min < max` 与有限数值），锁定该轴跨越 X 缩放/平移直至手动重置或双击该 Y 轴/主画布复位。
   - 实现：`gui/plot_y_range.py`、`gui/plot_view.py`、`gui/plot_xy.py`、`gui/i18n.py`、`packaging/FastBLFConverter.spec`；commit `b9ee9e4`；
   - 测试：`tests/test_plot_y_range.py`（3/3）；全量门禁 `sol-34-y-range/run-m98knv6u`：Rust 198+4、Pytest 121/121、Acceptance 56/56、9 项离屏自检、Git guard 全通过。
-- [ ] 3.5 信号列表搜索增强
-  - 模糊匹配：忽略大小写、乱序/子序列匹配；通配符 `*` 与 `?`（如 `Cell_*_V`、`*Temp*`）。
+- [x] 3.5 信号列表搜索增强
+  - 模糊匹配：忽略大小写、多词乱序 AND（支持跨报文/CAN ID 与信号名组合）、单字段子序列匹配；通配符 `*` 与 `?`（如 `Cell_*_V`、`Cell_?_V`、`*Temp*`）；统一应用于主信号树、侧边信号面板与已加载快速选择器。
+  - 实现：`gui/signal_search.py`、`gui/signal_tree.py`、`gui/plot_signal_panel.py`、`gui/plot_pickers.py`、`packaging/FastBLFConverter.spec`；commit `2d34d2d`；
+  - 测试：`tests/test_signal_search.py`（3/3）；全量门禁 `sol-35-signal-search/run-5przkr29`：Rust 198+4、Pytest 124/124、Acceptance 56/56、9 项离屏自检、Git guard 全通过。
 - [ ] 3.6 导出配置保存为默认
   - 导出界面增加“保存为默认配置”按钮；持久化导出格式、时间口径、重采样模式、输出目录规则等；下次打开自动恢复。
 - [ ] 3.7 一键复制波形高清图到剪贴板
@@ -185,4 +187,4 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
 
 ## 当前执行入口（给接手的 Agent）
 
-第三阶段 3.1–3.4 已完成并提交（最新 `b9ee9e4`）。下一项 3.5 信号列表搜索增强，按执行协议持续推进。每项通过完整门禁后按用户授权同步 GitHub。
+第三阶段 3.1–3.5 已完成并提交（最新 `2d34d2d`）。下一项 3.6 导出配置保存为默认，按执行协议持续推进。每项通过完整门禁后按用户授权同步 GitHub。
