@@ -1,0 +1,61 @@
+{
+  "environment": {
+    "platform": "macOS-26.5.2-arm64-arm-64bit",
+    "logical_cpus": 10,
+    "python": "3.12.7",
+    "pyside": "6.12.0",
+    "core_version": "1.0.2",
+    "qt_platform": "offscreen"
+  },
+  "fixture": {
+    "bytes": 196120016,
+    "frames": 4082000,
+    "sha256": "cb2deff43de0c37b26bd4e8d7428691041355020d3867fc1228be3c104aa5061",
+    "selected_channel": 1,
+    "selected_signals": 160,
+    "selected_frames": 4000000
+  },
+  "scan_seconds": 0.04709983302745968,
+  "format": "csv",
+  "split_by_message": true,
+  "resampling": false,
+  "timer_interval_ms": 20,
+  "memory_budget_mib": 1536,
+  "samples": [
+    {
+      "wall_seconds": 1.144034375087358,
+      "timer_tick_count": 58,
+      "timer_gap_p95_ms": 21.06306068599224,
+      "timer_gap_max_ms": 22.48654095456004,
+      "process_peak_rss_bytes": 945864704,
+      "output_rows": 4000000,
+      "output_bytes": 115205830,
+      "output_tables": 20,
+      "signal_values": 32000000
+    },
+    {
+      "wall_seconds": 1.175626959069632,
+      "timer_tick_count": 59,
+      "timer_gap_p95_ms": 20.406308374367654,
+      "timer_gap_max_ms": 21.05633297469467,
+      "process_peak_rss_bytes": 1249689600,
+      "output_rows": 4000000,
+      "output_bytes": 115205830,
+      "output_tables": 20,
+      "signal_values": 32000000
+    },
+    {
+      "wall_seconds": 1.1470307090785354,
+      "timer_tick_count": 58,
+      "timer_gap_p95_ms": 21.133331407327205,
+      "timer_gap_max_ms": 21.901165950112045,
+      "process_peak_rss_bytes": 1307607040,
+      "output_rows": 4000000,
+      "output_bytes": 115205830,
+      "output_tables": 20,
+      "signal_values": 32000000
+    }
+  ],
+  "median_wall_seconds": 1.1470307090785354,
+  "worst_timer_gap_ms": 22.48654095456004
+}
