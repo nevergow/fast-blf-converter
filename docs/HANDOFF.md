@@ -1,11 +1,11 @@
-# Fast BLF Converter — 当前交接（2026-12-21 09:25 CST）
+# Fast BLF Converter — 当前交接（2026-12-21 09:48 CST）
 
 执行协议见 `docs/EXECUTION_PROTOCOL.md`，任务清单与验收标准见 `docs/ROADMAP.md`，编码规范见 `docs/CODING_AGENT.md`。历史切片 `docs/tasks/step*.md` 不作为本轮 TODO。
 
 ## 1. 当前工作状态
 
-- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。已完成 0、1 阶段及 2.0–2.3；下一任务 2.4。最近功能提交 `1f9016c`，HEAD / ahead 数以 `git status` 和 `git log` 为准。所有本地提交均未 push。
-- 接手时已存在的未跟踪文件 `docs/EXECUTION_PROTOCOL.md` 保留原样，不属于本次提交。
+- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。已完成 0、1 阶段及 2.0–2.3；2.4 触发两次失败停止规则并回滚。最近功能提交 `1f9016c`，HEAD / ahead 数以 `git status` 和 `git log` 为准。
+- 2026-12-21 用户明确授权每项验收通过后本地提交并推送到 GitHub。同步更新本地 `docs/EXECUTION_PROTOCOL.md` 第 11 节旧 push 规则，保留其余原始内容及未跟踪状态；Roadmap 持久化新授权。
 - 旧 scratch worktree `/Users/wuzeqin/.hermes/cache/scratch/blf-review.ytQB08/tree`（detached `636d02e`）仍保留 5 个原始未提交文件。其备份 `.git/blf-perf-work-checkpoint.fAV8ob/` 已逐文件比较一致，2.0a/b 已从备份移至主仓继续开发。旧 worktree 未修改。
 - 完整 2.4M CAN 帧数据备份 `.git/blf-perf-fixture.rN4xmL/`，包括 BLF、DBC 和带 SHA256 的 manifest。可用 `tests/make_plot_perf_fixture.py --out-dir <dir>` 重建。压测数据不入 Git。
 
@@ -95,4 +95,11 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 - `sol-async-refinement/targeted.log` 初测 24 通过/1 失败，单桶枚举 CSV 被误改为高清桶，修复后 25/25。第一轮全量性能测量 `refinement.json` 的 Pan 完成延迟 P50 增加 32.8%，原因是新增粗预览的 joined QPainterPath 栅格化成本。独立 `raster-profile.log` 1025 桶 joined 107.1ms、同线段批量 3.5ms。定向修复只加速不透明实线，保留透明/虚线的原描线语义，实测像素端点与间断校验通过。`targeted-perf-retry.log` 26/26。
 - 最终同口径证据 `docs/performance/refinement.json`、本地 `refinement-retry.json`，24/24 黄金尖峰、正常 40/40 高清请求应用、特意阻塞的旧请求丢弃 1/1；Hover/A/B 共计 100 次 paintEvent 均命中 backing 缓存，0 次重建。P50 完成延迟较 2.2（ms）：Zoom 1422.5→305.0，Pan 1256.5→303.3，Hover 1238.1→31.5，A 1286.4→30.5，B 1288.2→31.4。Zoom Rust 每交互累计 12.1→16.3ms，屏外点查尾部有 <2.5ms 波动，整体交互延迟各 P50/P95/P99 显著下降；RSS 332.2→339.7 MiB。
 - `sol-async-refinement-acceptance/run-6geggl97`：Release/Debug 核心加载、Rust 198+4、Pytest 109/109、Acceptance 56/56、9 项离屏自检与 Git guard 全通过，退出 0。
-- 下一项 2.4：优先保留现有 `view`/`view_keys` 兼容接口，探索有界的 packed f64 buffers 与只读 Python 视图，减少 PyO3 对象化与复制，保证所有读数/导出及黄金尖峰。
+
+## 9. 停止 Checkpoint — 2.4 传输减负回滚
+
+- 尝试保留原生 `view`/`view_keys`，新增 `view_packed`/`view_keys_packed` 原生端 native-endian f64 字节列，`gui/plot_transport.py` 转成只读 memoryview，数值/时间列共享缓存；单独的位级对比、Unix 坐标/读数及原生压测 smoke 通过。
+- 首次 `sol-packed-transport/targeted.log` 23 passed / 5 failed，缺少统计时 `_series_range` 的 `cache.mins + cache.maxs` 对 memoryview 不支持，Qt paintEvent 异常最终产生进程退出 134。针对性修复为直接遍历两列求极值，复验 `targeted-retry.log` 27 passed / 1 failed，退出 1。剩余 `tests/test_dbc_enum_gui.py::test_real_hover_uses_frames_not_view_mean` 第 117 行既有断言直接比较 `(bucket.mins, bucket.maxs, bucket.means)` 与 Python `list` 元组，memoryview 与 list 的等值比较失败。该断言用于保证真实枚举读数与桶均值语义，未修改。依据两次失败停止规则回滚，不进入性能全量或功能提交。
+- `tmp/goal-validation/sol-packed-transport/rollback/tracked.patch` 保存 12 个跟踪文件改动，`rollback/gui/plot_transport.py`、`rollback/tests/test_plot_transport.py` 保存新增文件，`status-before.txt` 保存原 Git 状态；`git apply --check` 通过。接手前文件均保留，源码回到 `df913db`。
+- 回滚 Release wheel 重建通过，真实会话检查 `view_packed` 不存在、`view_keys` 保留。`rollback/targeted.log` 19/19（异步精化、像素封顶、视口裁剪、基准 smoke、枚举 GUI 与导出），退出 0。
+- 需用户明确授权新方案后恢复 2.4，优先解决序列兼容性（保留只读缓冲和列表调用语义，验证既有枚举回归），再完成 2.4 全量压测、2.5、第三及第四阶段。每项后续验收通过后同步 GitHub。
