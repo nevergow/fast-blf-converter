@@ -64,6 +64,7 @@ try:
     import plot_clipboard  # type: ignore
     import plot_color_actions  # type: ignore
     import plot_lane_heights  # type: ignore
+    import plot_lane_popup  # type: ignore
     import plot_resolution  # type: ignore
     import plot_transport  # type: ignore
     import plot_viewport  # type: ignore
@@ -84,6 +85,7 @@ except ImportError:
     from gui import plot_clipboard  # type: ignore
     from gui import plot_color_actions  # type: ignore
     from gui import plot_lane_heights  # type: ignore
+    from gui import plot_lane_popup  # type: ignore
     from gui import plot_resolution  # type: ignore
     from gui import plot_transport  # type: ignore
     from gui import plot_viewport  # type: ignore
@@ -383,6 +385,7 @@ class PlotCanvas(QWidget):
     lane_style_requested = Signal(str, QPoint)
     lane_color_requested = Signal(str)
     lane_heights_changed = Signal()
+    lane_popup_requested = Signal(str, list)
 
     def __init__(self, parent: QWidget | None = None, *,
                  time_format: str = "relative_s") -> None:
@@ -4919,6 +4922,27 @@ class PlotCanvas(QWidget):
         if changed:
             self._invalidate_layout()
 
+    def _hit_lane_for_popup(self, position: QPointF) -> tuple[str, list[str]] | None:
+        """定位双击命中的泳道标题栏或泳道空白区，返回 ``(显示标题, keys)``。"""
+        y = float(position.y())
+        if self._mode == "lanes":
+            for label, keys, rect, is_grp in self._lane_group_rects():
+                if keys and rect.top() <= y <= rect.bottom():
+                    if is_grp or len(keys) > 1:
+                        return str(label), list(keys)
+                    k = keys[0]
+                    meta = self._signal_meta.get(k) or {}
+                    sig = str(meta.get("signal") or k)
+                    unit = self.effective_unit(k)
+                    title = f"{sig} [{unit}]" if unit else sig
+                    return title, [k]
+        elif self._mode == "unit_lanes":
+            for unit, keys, rect in self._unit_lane_rects():
+                if keys and rect.top() <= y <= rect.bottom():
+                    title = f"{unit} ({len(keys)})" if unit else f"({len(keys)})"
+                    return title, list(keys)
+        return None
+
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         if event.button() == Qt.MouseButton.LeftButton:
             pos = event.position()
@@ -4940,6 +4964,12 @@ class PlotCanvas(QWidget):
                     self.update()
                     event.accept()
                     return
+            popup_hit = self._hit_lane_for_popup(pos)
+            if popup_hit is not None:
+                title, keys = popup_hit
+                self.lane_popup_requested.emit(title, keys)
+                event.accept()
+                return
             self._refine_timer.stop()
             self._coarse = False
             self.fit_all()
@@ -6185,6 +6215,7 @@ class PreviewWorkspace(QWidget):
         self._view_settings = {k: v for k, v in saved.items() if k not in ("visible", "order")}
         self._error_code: str | None = None
         self._closed = False
+        self._lane_popups: list = []
         self._session_gen: int = 0
         self._add_worker: AddSignalsWorker | None = None
         self._pending_keys: list[str] = []
@@ -6900,6 +6931,7 @@ class PreviewWorkspace(QWidget):
         self.canvas.lane_style_requested.connect(self._on_lane_style_requested)
         self.canvas.lane_color_requested.connect(self._on_lane_color_requested)
         self.canvas.lane_heights_changed.connect(self._sync_equal_lanes_button)
+        self.canvas.lane_popup_requested.connect(self._open_lane_popup)
 
         self.selected_panel.style_requested_at.connect(self._on_legend_style_requested_at)
         self.selected_panel.style_requested.connect(self._on_legend_style_requested)
@@ -7150,6 +7182,41 @@ class PreviewWorkspace(QWidget):
         self.canvas.set_key_visible(key, bool(visible))
         self._sync_signal_chips()
         self._emit_plot_state()
+
+    def _open_lane_popup(self, title: str, keys: list[str]) -> None:
+        """双击泳道弹出独立大图窗口（复用当前会话与金字塔缓存，零重解码）。"""
+        if not self.has_data() or not keys:
+            return
+        key_tuple = tuple(str(k) for k in keys if k)
+        for existing in list(self._lane_popups):
+            if existing.lane_keys == key_tuple:
+                existing.show()
+                existing.raise_()
+                existing.activateWindow()
+                return
+        popup = plot_lane_popup.LanePopupWindow(
+            title=title,
+            keys=list(key_tuple),
+            main_canvas=self.canvas,
+            canvas_factory=PlotCanvas,
+            parent=self,
+        )
+        popup.closed.connect(self._on_lane_popup_closed)
+        self._lane_popups.append(popup)
+        popup.show()
+        popup.raise_()
+
+    def _on_lane_popup_closed(self, popup) -> None:
+        if popup in self._lane_popups:
+            self._lane_popups.remove(popup)
+
+    def _close_all_lane_popups(self) -> None:
+        for popup in list(self._lane_popups):
+            try:
+                popup.close()
+            except RuntimeError:
+                pass
+        self._lane_popups.clear()
 
     def _on_reset_lane_heights(self) -> None:
         self.canvas.reset_lane_heights()
@@ -8617,6 +8684,7 @@ class PreviewWorkspace(QWidget):
             self._set_toolbar_enabled(False)
 
     def clear_session(self) -> None:
+        self._close_all_lane_popups()
         self._release_previous_session()
         self._static_data = None
         self._info = {}
@@ -8644,6 +8712,7 @@ class PreviewWorkspace(QWidget):
         if self._closed:
             return
         self._closed = True
+        self._close_all_lane_popups()
         self._session_gen += 1
         self._prefetch_timer.stop()
         self._settings_timer.stop()
@@ -10123,6 +10192,11 @@ class PreviewWorkspace(QWidget):
         self.live_readouts.apply_theme()
         if hasattr(self, "_clipboard_toast"):
             self._clipboard_toast.apply_theme()
+        for popup in list(self._lane_popups):
+            try:
+                popup.apply_theme()
+            except RuntimeError:
+                pass
         if self.curve_popover.isVisible():
             self.curve_popover.apply_theme()
         else:

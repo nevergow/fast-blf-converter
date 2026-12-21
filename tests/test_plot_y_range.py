@@ -155,9 +155,12 @@ def test_custom_y_axis_range_context_menu_lock_and_reset(app, recording, tmp_pat
             assert hit is not None and hit[1] == mkeys
             ws.canvas.set_y_override_keys(mkeys, -5.0, 25.0)
             assert all(ws.canvas.y_override(k) == (-5.0, 25.0) for k in mkeys)
-            # Double-click main plot resets all
-            plot_center = QPoint(round(ws.canvas._time_rect().center().x()), round(ws.canvas._time_rect().center().y()))
-            QTest.mouseDClick(ws.canvas, Qt.MouseButton.LeftButton, pos=plot_center)
+            # Double-click Y-axis band (stacked) or plot center (overlay) resets lock
+            if mode == "unit_lanes":
+                QTest.mouseDClick(ws.canvas, Qt.MouseButton.LeftButton, pos=mpt)
+            else:
+                plot_center = QPoint(round(ws.canvas._time_rect().center().x()), round(ws.canvas._time_rect().center().y()))
+                QTest.mouseDClick(ws.canvas, Qt.MouseButton.LeftButton, pos=plot_center)
             app.processEvents()
             assert all(ws.canvas.y_override(k) is None for k in mkeys)
 
