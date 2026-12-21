@@ -17,7 +17,7 @@
 | 第一阶段 | 4 个 Bug 修复 | [x] 已完成并提交（main `533202f`，未 push） |
 | 第二阶段 | 性能基线 + 4 项优化 + 复测 | [x] 2.0–2.5 全部验收并提交 |
 | 第三阶段 | 9 项 UI 交互升级/新功能 | [x] 3.1–3.9 全部验收并提交 |
-| 第四阶段 | AI CLI / SKILL / MCP / 测试 | [ ] 进行中（4.1–4.3 已完成，下一项 4.4） |
+| 第四阶段 | AI CLI / SKILL / MCP / 测试 | [ ] 进行中（4.1–4.4 已完成，下一项 4.5） |
 
 阶段总览：原需求共 **4 个阶段**；另加第 0 阶段临时修复（会话中 Neil 确认先修基线失败）。
 - 第一阶段：4 个 Bug
@@ -170,8 +170,10 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
   - 在 Rust `plot_session/analysis.rs` 新增 `PlotSession.find_events`，支持阈值+持续时间条件（`>`/`>=`/`<`/`<=`/`==`/`!=` + `min_duration_s`，如 `signal > 45` 且持续 `>= 10s`）及离散状态变化模式（`--state-change`），返回紧凑事件时间窗清单 `[{start, end, duration, peak, peak_time, samples, ...}]` 与 DBC 枚举标签；默认限制返回 50 条（上限 200）并报告 `total_matched` 与 `truncated`。
   - 实现：`crates/fast_blf_core/src/plot_session/analysis.rs`、`mod.rs`、`cli/cmd_events.py`、`cli/main.py`；commit `4470f22`；
   - 测试：Rust `analysis` 单测 3/3、`tests/test_ai_cli_events.py`（1/1）；全量门禁 `sol-43-cli-events/run-6dr24zb1`：Rust 201+4、Pytest 135/135、Acceptance 56/56、9 项离屏自检全部通过（Git guard 差异仅为外部未跟踪图标设计稿，工作区 diff 逐字节一致）。
-- [ ] 4.4 无界面 CLI：`slice`
-  - 按指定窄时间窗返回降采样极值包络（默认封顶 60–100 个点），供 AI 查看局部形态。
+- [x] 4.4 无界面 CLI：`slice`
+  - 复用原生 `PlotSession.view_keys` 金字塔降采样极值包络（保留单帧电压/电流尖峰），默认封顶 80 桶（硬上限 200 桶，绝不倾倒原始百万行数组），对混合桶枚举保持 `null` 不猜测。
+  - 实现：`cli/cmd_slice.py`、`cli/main.py`；commit `7bc00a6`；
+  - 测试：`tests/test_ai_cli_slice.py`（2/2）；全量门禁 `sol-44-cli-slice/run-9ynbmb21`：Rust 201+4、Pytest 137/137、Acceptance 56/56、9 项离屏自检全部通过（Git guard 差异仅为外部并行的图标资源变更，已原样保留不暂存）。
 - [ ] 4.5 无界面 CLI：`export-report`
   - 复用现有离线 HTML / Parquet / CSV 导出能力，支持写入 AI 传入的标题、文字结论和事件标注。
 - [ ] 4.6 通用 AI 配套 `SKILL.md`
@@ -199,4 +201,4 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
 
 ## 当前执行入口（给接手的 Agent）
 
-第四阶段 4.1–4.3 已完成并提交（最新 `4470f22`）。下一项 4.4（CLI `slice`），按执行协议持续推进。每项通过完整门禁后按用户授权同步 GitHub。
+第四阶段 4.1–4.4 已完成并提交（最新 `7bc00a6`）。下一项 4.5（CLI `export-report`），按执行协议持续推进。每项通过完整门禁后按用户授权同步 GitHub。
