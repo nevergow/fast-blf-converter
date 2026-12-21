@@ -1,6 +1,6 @@
 # Fast BLF Converter Toolbox 二次开发规范
 
-**契约版本 1.0 · 下一版本开发基线 · 待实施。** 本文定义标准角色、DBC 映射文件和可被 GUI、CLI 与 MCP 共同调用的算子协议。具体电池分析界面及业务算子由后续任务确定。
+**契约版本 1.0 · 下一版本开发基线 · 待实施。** 本文定义标准角色、DBC 映射文件和可被 GUI、CLI 与 MCP 共同调用的算子协议。阶段 B 落地标准角色、映射、插件接口与最简示例，具体电池分析界面及业务算子在 Roadmap 阶段 D 分别实施。阶段 C 引入 Excel/CSV 外部信号时，先扩展数据来源身份、映射绑定及上下文协议，再复用同一算子服务。
 
 关联 [AI 接口规范 v2](AI_INTERFACE_SPEC.md)、[内核接口](INTERFACE.md)、[模块化架构约定](CODING_AGENT.md)、[公式编辑器与计算变量](tasks/formula_editor_redesign.md) 与 [Roadmap](ROADMAP.md)。正式机器可读约束参见 [Toolbox JSON Schema v1](schemas/toolbox_v1.schema.json)（Draft 2020-12）中的 `Mapping`、`Plugin`、`Input`、`Result` 四个定义。
 
