@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QWidget
 
 try:
     import theme_tokens  # type: ignore
+    from plot_xy_readout import XyTimeLookup
     from plot_format import (  # type: ignore
         ReferenceLine,
         _finite,
@@ -24,6 +25,7 @@ try:
     )
 except ImportError:
     from gui import theme_tokens  # type: ignore
+    from gui.plot_xy_readout import XyTimeLookup
     from gui.plot_format import (  # type: ignore
         ReferenceLine,
         _finite,
@@ -43,6 +45,7 @@ class XyPlotCanvas(QWidget):
     """
 
     context_menu_requested = Signal(QPoint)
+    sample_hovered = Signal(float)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -52,6 +55,8 @@ class XyPlotCanvas(QWidget):
         self._x_unit: str = ""
         self._y_unit: str = ""
         self._series: list[dict] = []  # [{key, name, unit, color, width, x, y, t, raw_count}]
+        self._time_lookup = XyTimeLookup()
+        self._last_sample_time: float | None = None
         self._draw_style: str = "scatter"  # "scatter" | "line"
         self._align_mode: str = "zoh"
         self._ref_lines: list[ReferenceLine] = []
@@ -76,6 +81,8 @@ class XyPlotCanvas(QWidget):
         self._x_label = str(x_label or "")
         self._x_unit = str(x_unit or "").strip()
         self._series = list(series or [])
+        self._time_lookup.set_data(self._series)
+        self.reset_readout_hover()
         self._draw_style = "line" if draw_style == "line" else "scatter"
         self._align_mode = str(align_mode or "zoh")
         if empty_message is not None:
@@ -117,6 +124,10 @@ class XyPlotCanvas(QWidget):
 
     def series_data(self) -> list[dict]:
         return list(self._series)
+
+    def reset_readout_hover(self) -> None:
+        self._last_sample_time = None
+        self._hover_pos = None
 
     def fit_all(self) -> None:
         self._view_x = list(self._full_x)
@@ -403,6 +414,14 @@ class XyPlotCanvas(QWidget):
             self.update()
             return
         self._hover_pos = pos
+        x, y = self.hit_xy_at(pos)
+        if x is not None and y is not None:
+            rect = self._plot_area()
+            t = self._time_lookup.nearest(x, y, (self._view_x[1] - self._view_x[0]) / rect.width(),
+                                          (self._view_y[1] - self._view_y[0]) / rect.height())
+            if t is not None and t != self._last_sample_time:
+                self._last_sample_time = t
+                self.sample_hovered.emit(t)
         self.update()
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802

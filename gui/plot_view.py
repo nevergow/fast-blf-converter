@@ -64,6 +64,7 @@ try:
     import plot_resolution  # type: ignore
     import plot_transport  # type: ignore
     import plot_viewport  # type: ignore
+    from plot_live_readouts import LiveReadoutPanel  # type: ignore
     from plot_enum_query import EnumSampleQuery  # type: ignore
     import theme_tokens  # type: ignore
     import view_tabs  # type: ignore
@@ -79,6 +80,7 @@ except ImportError:
     from gui import plot_resolution  # type: ignore
     from gui import plot_transport  # type: ignore
     from gui import plot_viewport  # type: ignore
+    from gui.plot_live_readouts import LiveReadoutPanel  # type: ignore
     from gui.plot_enum_query import EnumSampleQuery  # type: ignore
     from gui import theme_tokens  # type: ignore
     from gui import view_tabs  # type: ignore
@@ -447,6 +449,8 @@ class PlotCanvas(QWidget):
         self._lane_action_rects: list[tuple[str, str, QRectF]] = []
         # E：读数条最后一次光标时间（鼠标离开后保留）。
         self._readout_t: float | None = None
+        self._readout_extras: tuple[str, ...] = ()
+        self._external_hover = False
         # F：高亮曲线、选中曲线、单游尺 C、A/B 双游标（纯拖拽）、撤销/重做历史栈与离屏静态缓存。
         self._highlight_key: str = ""
         self._selected_key: str | None = None
@@ -598,6 +602,8 @@ class PlotCanvas(QWidget):
         self._hover_t = None
         self._hover_pos = None
         self._readout_t = None
+        self._readout_extras = ()
+        self._external_hover = False
         self._select_anchor = None
         self._select_pos = None
         self._zoom_undo.clear()
@@ -691,6 +697,8 @@ class PlotCanvas(QWidget):
         self._set_initial_visible(initial_keys or self._keys, max_initial=max_initial)
         self._y_override.clear()
         self._readout_t = None
+        self._readout_extras = ()
+        self._external_hover = False
         self._hover_t = self._hover_pos = None
         self._select_anchor = None
         self._select_pos = None
@@ -772,6 +780,8 @@ class PlotCanvas(QWidget):
         self._set_initial_visible(self._keys, max_initial=max_initial)
         self._y_override.clear()
         self._readout_t = None
+        self._readout_extras = ()
+        self._external_hover = False
         self._hover_t = self._hover_pos = None
         self._select_anchor = None
         self._select_pos = None
@@ -803,6 +813,8 @@ class PlotCanvas(QWidget):
         self._viewport_requested.clear()
         if first_chunk:
             self._readout_t = self._hover_t = self._hover_pos = None
+            self._readout_extras = ()
+            self._external_hover = False
         self._static_data = dict(data)
         if time_format:
             self._time_format = str(time_format)
@@ -1026,8 +1038,11 @@ class PlotCanvas(QWidget):
         return min(COARSE_WIDTH, self._actual_width())
 
     def _display_range(self) -> tuple[float, float]:
-        offset = self._raw_min if self._time_format == "unix_s" else 0.0
+        offset = self.display_time_offset()
         return self._view[0] + offset, self._view[1] + offset
+
+    def display_time_offset(self) -> float:
+        return self._raw_min if self._time_format == "unix_s" else 0.0
 
     def _view_cache_sig(self, width_px: int) -> tuple:
         t0, t1 = self._display_range()
@@ -1440,6 +1455,40 @@ class PlotCanvas(QWidget):
             self._dragging_cursor = None
         self._publish_readout()
         self.update()
+
+    def set_cursor_time(self, tag: str, value: float) -> None:
+        """Place a shared A/B cursor at the time picked by a readout surface."""
+        if (tag not in ("a", "b") or not _finite(value)
+                or not self._view[0] - 1e-6 <= value <= self._view[1] + 1e-6):
+            return
+        self._ab_enabled = True
+        if tag == "a":
+            self._cursor_a = float(value)
+        else:
+            self._cursor_b = float(value)
+        self._publish_readout()
+        self.update()
+
+    def readout_keys(self) -> list[str]:
+        return [key for key in self._keys if self._visible.get(key) or key in self._readout_extras]
+
+    def set_readout_extras(self, keys: list[str]) -> None:
+        extras = tuple(dict.fromkeys(key for key in keys if key in self._keys))
+        if extras != self._readout_extras:
+            self._readout_extras = extras
+            self._publish_readout()
+
+    def set_external_readout_time(self, value: float) -> None:
+        if _finite(value) and self._view[0] - 1e-6 <= value <= self._view[1] + 1e-6:
+            self._external_hover = True
+            self._hover_t = self._hover_pos = None
+            self._readout_t = float(value)
+            self._publish_readout()
+
+    def reset_pointer_readout(self) -> None:
+        self._external_hover = False
+        self._readout_t = self._hover_t = self._hover_pos = None
+        self._publish_readout()
 
     def set_highlight_key(self, key: str) -> None:
         cleaned = str(key or "")
@@ -4144,7 +4193,7 @@ class PlotCanvas(QWidget):
         return plot_enum.Reading(value)
 
     def _hover_reading(self, key: str) -> plot_enum.Reading:
-        if self._is_enum(key) and self._hover_pos is None:
+        if self._is_enum(key) and self._hover_pos is None and not self._external_hover:
             return plot_enum.EMPTY
         return self._reading(key, self._readout_t)
 
@@ -4258,7 +4307,7 @@ class PlotCanvas(QWidget):
                 freq_hz = 1.0 / abs(dt)
         hover_t = self._readout_t
         rows: list[dict] = []
-        for key in self.visible_keys():
+        for key in self.readout_keys():
             meta = self._signal_meta.get(key, {})
             style = self.style(key)
             rows.append({
@@ -4289,8 +4338,9 @@ class PlotCanvas(QWidget):
 
     def _publish_readout(self) -> None:
         if self._session is not None:
-            keys = [key for key in self.visible_keys() if self._is_enum(key)]
-            point_keys = [key for key in self.visible_keys() if key in self._active_keys
+            readout_keys = self.readout_keys()
+            keys = [key for key in readout_keys if self._is_enum(key)]
+            point_keys = [key for key in readout_keys if key in self._active_keys
                           and key not in self._cache and not self._is_enum(key)]
             self._point_readouts.request(
                 point_keys, (self._readout_t, self._cursor_c, self._cursor_a, self._cursor_b),
@@ -4298,7 +4348,7 @@ class PlotCanvas(QWidget):
                 offset=self._raw_min if self._time_format == "unix_s" else 0.0,
             )
             self._enum_query.request(
-                keys, (self._readout_t if self._hover_pos is not None else None,
+                keys, (self._readout_t if self._hover_pos is not None or self._external_hover else None,
                        self._cursor_c, self._cursor_a, self._cursor_b),
                 mode=(self._time_format, self._mode, self._single_cursor_enabled, self._ab_enabled,
                       frozenset(key for key in keys if not self._signal_meta[key].get("cached", True))),
@@ -4592,6 +4642,7 @@ class PlotCanvas(QWidget):
         rect = self._time_rect()
         fraction = (position.x() - rect.left()) / max(1.0, rect.width())
         if -0.05 <= fraction <= 1.05:
+            self._external_hover = False
             self._hover_t = self._view[0] + max(0.0, min(1.0, fraction)) * (
                 self._view[1] - self._view[0])
             self._hover_pos = position
@@ -6480,6 +6531,7 @@ class PreviewWorkspace(QWidget):
         # Page 2：自定义 X-Y 信号轴画布（类 CANalyzer X-Y Mode）
         self.xy_canvas = XyPlotCanvas(self._stage_stack)
         self.xy_canvas.context_menu_requested.connect(self._on_canvas_context_menu)
+        self.xy_canvas.sample_hovered.connect(self.canvas.set_external_readout_time)
         self._stage_stack.addWidget(self.xy_canvas)
 
         # Page 3：空白新标签页的「从已加载信号快速添加」内联选择器
@@ -6497,6 +6549,12 @@ class PreviewWorkspace(QWidget):
         self.minimap.window_requested.connect(self._on_minimap_window_requested)
         self.minimap.fit_requested.connect(self._on_minimap_fit_requested)
         main_v.addWidget(self.minimap, 0)
+
+        self.live_readouts = LiveReadoutPanel(main_col)
+        self.live_readouts.setVisible(False)
+        self.live_readouts.expanded_changed.connect(lambda _expanded: self._position_floating_overlays())
+        self.live_readouts.capture_requested.connect(self._on_readout_capture)
+        main_v.addWidget(self.live_readouts, 0)
 
         # ---- 悬浮控件 1：顶部居中游标实时读数条（开启游尺/游标时显身） ----
         self.cursor_float_strip = CursorFloatStrip(main_col)
@@ -6659,6 +6717,7 @@ class PreviewWorkspace(QWidget):
         self.canvas.view_refreshed.connect(self._on_canvas_view_refreshed)
         self.canvas.cursor_data_changed.connect(self.cursor_drawer.update_data)
         self.canvas.cursor_data_changed.connect(self.selected_panel.update_cursor_readout)
+        self.canvas.cursor_data_changed.connect(self.live_readouts.update_payload)
         self.canvas.cursor_data_changed.connect(self._on_cursor_float_updated)
         self.canvas.viewport_changed.connect(self._on_canvas_viewport_changed)
         self.canvas.series_clicked.connect(self._on_canvas_series_clicked)
@@ -6785,6 +6844,7 @@ class PreviewWorkspace(QWidget):
                   self.btn_ab, self.btn_ref_lines, self.btn_style, self.btn_export,
                   self._btn_xy_mode, *self._mode_buttons.values()):
             w.setEnabled(bool(enabled))
+        self.live_readouts.setVisible(bool(enabled))
 
     # --------------------------------------------------- v1.0 悬浮控件与泳道联动 ----
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
@@ -6802,7 +6862,8 @@ class PreviewWorkspace(QWidget):
         if w < 120 or h < 120:
             return
         mm_h = self.minimap.height() if self.minimap.isVisible() else 0
-        bottom_y = max(12, h - mm_h - 46)
+        readout_h = self.live_readouts.height() if hasattr(self, "live_readouts") and self.live_readouts.isVisible() else 0
+        bottom_y = max(12, h - mm_h - readout_h - 46)
 
         qp_w = 0
         has_qp = hasattr(self, "floating_quick_pill")
@@ -6833,6 +6894,10 @@ class PreviewWorkspace(QWidget):
                 self._position_floating_overlays()
         if hasattr(self, "signal_chip_strip") and self.signal_chip_strip.isVisible():
             self.signal_chip_strip.update_readouts(plot_enum.chip_readouts(payload))
+
+    def _on_readout_capture(self, tag: str, time: float) -> None:
+        self.canvas.set_cursor_time(tag, time)
+        self._sync_drawer_buttons()
 
     def _clear_all_cursors(self) -> None:
         self.canvas.set_ab_mode(False)
@@ -7633,6 +7698,11 @@ class PreviewWorkspace(QWidget):
 
     def set_x_mode(self, mode: str) -> None:
         target = "xy" if str(mode) == "xy" else "time"
+        if target != self._x_mode:
+            self.canvas.reset_pointer_readout()
+            self.xy_canvas.reset_readout_hover()
+        if target == "time":
+            self._set_xy_readout_keys([])
         self._x_mode = target
         self.axis_view_panel.set_state(x_mode=target)
         self._sync_mode_buttons()
@@ -7669,9 +7739,7 @@ class PreviewWorkspace(QWidget):
         if not self.has_data():
             return
         if self._x_mode != "xy":
-            self._x_mode = "xy"
-            self.axis_view_panel.set_state(x_mode="xy")
-            self._stage_stack.setCurrentWidget(self.xy_canvas)
+            self.set_x_mode("xy")
         self._xy_dirty = False
         self._xy_has_plotted = True
         self._refresh_xy_view(reset_view=True)
@@ -7784,12 +7852,22 @@ class PreviewWorkspace(QWidget):
         self.xy_canvas.set_draw_style(self._xy_style)
         self._sync_xy_controls()
 
+    def _set_xy_readout_keys(self, keys: list[str]) -> None:
+        visible = set(self.canvas.visible_keys())
+        previous = set(self.canvas.readout_keys()) - visible
+        self.canvas.set_readout_extras(keys)
+        required = [key for key in self.canvas.readout_keys() if key not in visible]
+        self._activate_keys(required)
+        self._deactivate_keys([key for key in previous if key not in required])
+
     def _refresh_xy_view(self, *, reset_view: bool = False) -> None:
         """从 Rust 帧缓存（或静态数据）读取对齐后的 X-Y 数据并更新 XyPlotCanvas。"""
         if not self.has_data():
             return
         x_key, y_keys = self._resolve_xy_selection()
         if not x_key or not y_keys:
+            self._set_xy_readout_keys([])
+            self.canvas.reset_pointer_readout()
             msg = (
                 "当前仅加载了 1 个信号 · 请至少勾选 2 个信号，再分别选择 X 轴与 Y 轴信号"
                 if len(self.canvas.keys()) == 1
@@ -7802,11 +7880,14 @@ class PreviewWorkspace(QWidget):
                 empty_message=msg,
             )
             return
+        self._set_xy_readout_keys([x_key, *y_keys])
+        self.canvas.reset_pointer_readout()
         x_meta = self.canvas._signal_meta.get(x_key) or {}  # noqa: SLF001
         x_label = str(x_meta.get("signal") or x_key)
         x_unit = self.canvas.effective_unit(x_key)
 
-        t0, t1 = float(self.canvas._view[0]), float(self.canvas._view[1])  # noqa: SLF001
+        t0, t1 = self.canvas._display_range()  # noqa: SLF001 - shared time window
+        time_offset = self.canvas.display_time_offset()
         raw_series: list[dict] = []
         if self._session is not None and hasattr(self._session, "xy_series"):
             try:
@@ -7827,7 +7908,7 @@ class PreviewWorkspace(QWidget):
                         "width": float(st.line_width),
                         "x": list(item.get("x") or []),
                         "y": list(item.get("y") or []),
-                        "t": list(item.get("t") or []),
+                        "t": [float(t) - time_offset for t in (item.get("t") or [])],
                         "raw_count": int(item.get("raw_count") or len(item.get("x") or [])),
                     })
             except Exception as exc:  # noqa: BLE001
@@ -8296,7 +8377,7 @@ class PreviewWorkspace(QWidget):
         if visible:
             self._activate_keys([key])
         else:
-            self._deactivate_keys([key])
+            self._deactivate_hidden_keys([key])
         self._sync_style_drawer()
         self._update_inline_notice()
         self._update_minimap_visibility()
@@ -8314,7 +8395,7 @@ class PreviewWorkspace(QWidget):
         if visible:
             self._activate_keys(valid)
         else:
-            self._deactivate_keys(valid)
+            self._deactivate_hidden_keys(valid)
         self._sync_style_drawer()
         self._update_inline_notice()
         self._update_minimap_visibility()
@@ -8328,7 +8409,7 @@ class PreviewWorkspace(QWidget):
         if visible:
             self._activate_keys(self.canvas.keys())
         else:
-            self._deactivate_keys(self.canvas.keys())
+            self._deactivate_hidden_keys(self.canvas.keys())
         self._sync_style_drawer()
         self._update_inline_notice()
         self._update_minimap_visibility()
@@ -8349,7 +8430,7 @@ class PreviewWorkspace(QWidget):
             if to_activate:
                 self._activate_keys(to_activate)
             if to_deactivate:
-                self._deactivate_keys(to_deactivate)
+                self._deactivate_hidden_keys(to_deactivate)
         else:
             self._solo_backup = {k: bool(self.canvas._visible.get(k))  # noqa: SLF001
                                  for k in self.canvas.keys()}
@@ -8357,7 +8438,7 @@ class PreviewWorkspace(QWidget):
             self.canvas.set_series_visible_bulk({k: (k == key) for k in self.canvas.keys()})
             self.canvas.set_selected_key(key)
             self._activate_keys([key])
-            self._deactivate_keys([k for k in self.canvas.keys() if k != key])
+            self._deactivate_hidden_keys([k for k in self.canvas.keys() if k != key])
         self._sync_style_drawer()
         self._update_inline_notice()
         self._update_minimap_visibility()
@@ -8616,6 +8697,8 @@ class PreviewWorkspace(QWidget):
         self._computed_errors.clear()
         self._xy_dirty = True
         self._xy_has_plotted = False
+        self._set_xy_readout_keys([])
+        self.canvas.reset_pointer_readout()
 
         if self._session is not None:
             keys = list(tab.selected_keys or [])
@@ -8771,6 +8854,10 @@ class PreviewWorkspace(QWidget):
         self._stale_bar.setVisible(False)
 
     # --------------------------------------------------- 后台信号加载 ----
+    def _deactivate_hidden_keys(self, keys: list[str]) -> None:
+        required = set(self.canvas.readout_keys())
+        self._deactivate_keys([key for key in keys if key not in required])
+
     def _deactivate_keys(self, keys: list[str]) -> None:
         if self._session is None or not keys:
             return
@@ -8849,8 +8936,9 @@ class PreviewWorkspace(QWidget):
         for key in keys:
             self._loading_keys.discard(key)
             self._cancelled_loading_keys.discard(key)
-        kept = [k for k in keys if self.canvas._visible.get(k, False)]  # noqa: SLF001
-        stale = [k for k in keys if not self.canvas._visible.get(k, False)]  # noqa: SLF001
+        required = set(self.canvas.readout_keys())
+        kept = [k for k in keys if k in required]
+        stale = [k for k in keys if k not in required]
         if stale and self._session is not None:
             try:
                 self._session.remove_signals(stale)
@@ -9734,6 +9822,7 @@ class PreviewWorkspace(QWidget):
         self.axis_view_panel.apply_theme()
         self.style_drawer.apply_theme()
         self.cursor_drawer.apply_theme()
+        self.live_readouts.apply_theme()
         if self.curve_popover.isVisible():
             self.curve_popover.apply_theme()
         else:

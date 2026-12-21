@@ -77,6 +77,8 @@ a = Analysis(
         "plot_transport",
         "plot_viewport",
         "plot_xy",
+        "plot_xy_readout",
+        "plot_live_readouts",
         "plot_readout_panels",
         "plot_signal_panel",
         "plot_axis_panel",
