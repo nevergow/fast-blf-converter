@@ -8531,7 +8531,7 @@ class MainWindow(QMainWindow):
         buckets = 2000
         if self._plot_action == "preview_static" and hasattr(self, "preview_workspace"):
             try:
-                buckets = max(100, min(20000, int(self.preview_workspace.canvas.width())))
+                buckets = self.preview_workspace.canvas.waveform_pixel_budget()
             except RuntimeError:
                 buckets = 2000
         config = self._series_config(self._plot_selection or {}, self._plot_time_format

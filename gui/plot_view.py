@@ -59,6 +59,7 @@ try:
     import palettes as color_palettes  # type: ignore
     import plot_enum  # type: ignore
     import plot_format  # type: ignore
+    import plot_resolution  # type: ignore
     import plot_viewport  # type: ignore
     from plot_enum_query import EnumSampleQuery  # type: ignore
     import theme_tokens  # type: ignore
@@ -70,6 +71,7 @@ except ImportError:
     from gui import palettes as color_palettes  # type: ignore
     from gui import plot_enum  # type: ignore
     from gui import plot_format  # type: ignore
+    from gui import plot_resolution  # type: ignore
     from gui import plot_viewport  # type: ignore
     from gui.plot_enum_query import EnumSampleQuery  # type: ignore
     from gui import theme_tokens  # type: ignore
@@ -84,11 +86,11 @@ try:
         LANE_HEADER_H,
         LANE_LEFT,
         LANE_MIN_HEIGHT,
+        MAX_FETCH_WIDTH,
         LANE_PAD_BOTTOM,
         LANE_PAD_TOP,
         LINE_STYLES,
         LINE_STYLE_LABELS,
-        MAX_FETCH_WIDTH,
         MEAN_ALPHA,
         MIN_SPAN_RATIO,
         PALETTE,
@@ -140,11 +142,11 @@ except ImportError:
         LANE_HEADER_H,
         LANE_LEFT,
         LANE_MIN_HEIGHT,
+        MAX_FETCH_WIDTH,
         LANE_PAD_BOTTOM,
         LANE_PAD_TOP,
         LINE_STYLES,
         LINE_STYLE_LABELS,
-        MAX_FETCH_WIDTH,
         MEAN_ALPHA,
         MIN_SPAN_RATIO,
         PALETTE,
@@ -1001,10 +1003,13 @@ class PlotCanvas(QWidget):
 
     # ----------------------------------------------------------- 取数 ----
     def _actual_width(self) -> int:
-        return max(100, min(MAX_FETCH_WIDTH, int(self.width())))
+        return self.waveform_pixel_budget()
+
+    def waveform_pixel_budget(self) -> int:
+        return plot_resolution.pixel_budget(self._time_rect().width(), self.devicePixelRatioF())
 
     def _coarse_width(self) -> int:
-        return max(100, min(COARSE_WIDTH, self._actual_width()))
+        return min(COARSE_WIDTH, self._actual_width())
 
     def _display_range(self) -> tuple[float, float]:
         offset = self._raw_min if self._time_format == "unix_s" else 0.0
@@ -2757,27 +2762,21 @@ class PlotCanvas(QWidget):
         path = QPainterPath()
         mean = QPainterPath()
         scatter = QPolygonF()
-        in_window_pts: list[tuple[float, float, float, float]] = []
-        times = cache.times
-        mins, maxs, means = cache.mins, cache.maxs, cache.means
-        count = min(len(times), len(mins), len(maxs), len(means))
-        for index in range(count):
-            t = float(times[index])
-            vmin, vmax, vmean = mins[index], maxs[index], means[index]
-            if not (math.isfinite(t) and _finite(vmin) and _finite(vmax)):
-                continue
-            fmin, fmax = float(vmin), float(vmax)
-            fmean = float(vmean) if _finite(vmean) else (fmin + fmax) * 0.5
-            in_window_pts.append((t, fmin, fmax, fmean))
+        in_window_pts = plot_resolution.envelope_points(
+            cache.times, cache.mins, cache.maxs, cache.means, t0, t1,
+            plot_resolution.pixel_budget(width, self.devicePixelRatioF()),
+        )
 
         left_anchor = cache.left_anchor
         right_anchor = cache.right_anchor
         if active_style == "scatter":
-            for t, _fmin, _fmax, fmean in in_window_pts:
+            for t, fmin, fmax, _fmean in in_window_pts:
                 if t0 <= t <= t1:
-                    px, py = _tx(t), _vy(fmean)
-                    if clip_bounds[1] <= py <= clip_bounds[3]:
-                        scatter.append(QPointF(px, py))
+                    px = _tx(t)
+                    for value in (fmin,) if fmin == fmax else (fmin, fmax):
+                        py = _vy(value)
+                        if clip_bounds[1] <= py <= clip_bounds[3]:
+                            scatter.append(QPointF(px, py))
             single_pt = None
         elif active_style == "step":
             path_last: tuple[float, float] | None = None
