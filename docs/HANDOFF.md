@@ -4,7 +4,7 @@
 
 ## 1. 当前工作状态
 
-- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。已完成 0、1、2 阶段及 3.1–3.3；下一任务 3.4。最近功能提交 `9b21443`，HEAD / ahead 数以 `git status` 和 `git log` 为准。
+- 主仓 `/Users/wuzeqin/Projects/fast_blf_converter`，分支 `main`。已完成 0、1、2 阶段及 3.1–3.4；下一任务 3.5。最近功能提交 `b9ee9e4`，HEAD / ahead 数以 `git status` 和 `git log` 为准。
 - 2026-12-21 用户明确授权每项验收通过后本地提交并推送到 GitHub。同步更新本地 `docs/EXECUTION_PROTOCOL.md` 第 11 节旧 push 规则，保留其余原始内容及未跟踪状态；Roadmap 持久化新授权。
 - 旧 scratch worktree `/Users/wuzeqin/.hermes/cache/scratch/blf-review.ytQB08/tree`（detached `636d02e`）仍保留 5 个原始未提交文件。其备份 `.git/blf-perf-work-checkpoint.fAV8ob/` 已逐文件比较一致，2.0a/b 已从备份移至主仓继续开发。旧 worktree 未修改。
 - 完整 2.4M CAN 帧数据备份 `.git/blf-perf-fixture.rN4xmL/`，包括 BLF、DBC 和带 SHA256 的 manifest。可用 `tests/make_plot_perf_fixture.py --out-dir <dir>` 重建。压测数据不入 Git。
@@ -132,4 +132,5 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 
 - **3.1 全视图统一实时读数面板**（commit `850fba7`）：`gui/plot_live_readouts.py`（底部可折叠表格与摘要条、设为 A/B）、`gui/plot_xy_readout.py`（X-Y 零重解码最近样本时间检索）、同步 `gui/plot_view.py`、`gui/plot_xy.py`、`gui/i18n.py`、`packaging/FastBLFConverter.spec`。`tests/test_plot_live_readouts.py` 2/2；全量门禁 `sol-31-live-readouts/run-d7eiflvb` 通过。
 - **3.2 全视图通用曲线颜色修改入口**（commit `2f1250d`）：新增 `gui/plot_color_actions.py`，全视图改色与实时同步；`sol-32-color-sync/run-0p_x63eu` 通过。
-- **3.3 合并“视图”和“参考线”窗口并支持拖动与置顶**（commit `9b21443`）：新增 `gui/plot_view_panel_window.py`（可拖动、支持 `WindowStaysOnTopHint` 置顶、折叠自动贴合高度），`gui/plot_axis_panel.py` 融合双 Tab 分区并修复折叠居中留白问题。`tests/test_plot_view_ref_window.py` 1/1；全量门禁 `sol-33-view-ref-window/run-tyqmm_jv` Rust 198+4、Pytest 118/118、Acceptance 56/56、9 项离屏自检与 Git guard 全通过。下一项 3.4 自定义 Y 轴范围。
+- **3.3 合并“视图”和“参考线”窗口并支持拖动与置顶**（commit `9b21443`）：新增 `gui/plot_view_panel_window.py`，双 Tab 合并、自由拖动、置顶开关与折叠排版修复；`sol-33-view-ref-window/run-tyqmm_jv` 通过。
+- **3.4 自定义 Y 轴范围**（commit `b9ee9e4`）：新增 `gui/plot_y_range.py`，支持全部 5 种视图 Y 轴区域右键“设置 Y 轴范围… / 恢复自动范围”、实时 `min < max` 校验、跨缩放锁定与双击单轴/全图复位。`tests/test_plot_y_range.py` 3/3；全量门禁 `sol-34-y-range/run-m98knv6u` Rust 198+4、Pytest 121/121、Acceptance 56/56、9 项离屏自检与 Git guard 全通过。下一项 3.5 信号列表搜索增强。

@@ -16,7 +16,7 @@
 | 第 0 阶段（追加） | 进度回调里程碑、转换独立取消 | [x] 已完成并提交 |
 | 第一阶段 | 4 个 Bug 修复 | [x] 已完成并提交（main `533202f`，未 push） |
 | 第二阶段 | 性能基线 + 4 项优化 + 复测 | [x] 2.0–2.5 全部验收并提交 |
-| 第三阶段 | 9 项 UI 交互升级/新功能 | [ ] 进行中（3.1–3.3 已完成，下一项 3.4） |
+| 第三阶段 | 9 项 UI 交互升级/新功能 | [ ] 进行中（3.1–3.4 已完成，下一项 3.5） |
 | 第四阶段 | AI CLI / SKILL / MCP / 测试 | [ ] 未开始 |
 
 阶段总览：原需求共 **4 个阶段**；另加第 0 阶段临时修复（会话中 Neil 确认先修基线失败）。
@@ -121,9 +121,11 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
   - 融合为紧凑双 Tab 面板（“视图与坐标轴” / “参考线”），独立工具窗支持标题栏自由拖动与“置顶（WindowStaysOnTopHint）”开关。
   - 实现：`gui/plot_view_panel_window.py`、`gui/plot_axis_panel.py`、`gui/plot_view.py`、`gui/i18n.py`、`packaging/FastBLFConverter.spec`；commit `9b21443`；
   - 测试：`tests/test_plot_view_ref_window.py`（1/1）；全量门禁 `sol-33-view-ref-window/run-tyqmm_jv`：Rust 198+4、Pytest 118/118、Acceptance 56/56、9 项离屏自检、Git guard 全通过。
-- [ ] 3.4 自定义 Y 轴范围
-  - 任意 Y 轴坐标轴区域右键“设置 Y 轴范围…”与“恢复自动范围”；
-  - 手动输入 min/max（校验 min < max），锁定该轴直到手动重置或双击复位。
+- [x] 3.4 自定义 Y 轴范围
+  - 任意 Y 轴坐标轴区域（车道、同单位、叠加、单轴、X-Y）右键“设置 Y 轴范围…”与“恢复自动范围”；
+  - 手动输入 min/max（严格校验 `min < max` 与有限数值），锁定该轴跨越 X 缩放/平移直至手动重置或双击该 Y 轴/主画布复位。
+  - 实现：`gui/plot_y_range.py`、`gui/plot_view.py`、`gui/plot_xy.py`、`gui/i18n.py`、`packaging/FastBLFConverter.spec`；commit `b9ee9e4`；
+  - 测试：`tests/test_plot_y_range.py`（3/3）；全量门禁 `sol-34-y-range/run-m98knv6u`：Rust 198+4、Pytest 121/121、Acceptance 56/56、9 项离屏自检、Git guard 全通过。
 - [ ] 3.5 信号列表搜索增强
   - 模糊匹配：忽略大小写、乱序/子序列匹配；通配符 `*` 与 `?`（如 `Cell_*_V`、`*Temp*`）。
 - [ ] 3.6 导出配置保存为默认
@@ -183,4 +185,4 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
 
 ## 当前执行入口（给接手的 Agent）
 
-第三阶段 3.1–3.3 已完成并提交（最新 `9b21443`）。下一项 3.4 自定义 Y 轴范围，按执行协议持续推进。每项通过完整门禁后按用户授权同步 GitHub。
+第三阶段 3.1–3.4 已完成并提交（最新 `b9ee9e4`）。下一项 3.5 信号列表搜索增强，按执行协议持续推进。每项通过完整门禁后按用户授权同步 GitHub。
