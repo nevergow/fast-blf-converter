@@ -53,7 +53,7 @@ jobs:
       - name: Rust unit & integration tests
         env:
           PYO3_PYTHON: ${{ github.workspace }}/.venv/bin/python
-        run: cargo test -p fast_blf_core
+        run: cargo test -p fast_blf_core -- --test-threads=1
 
       - name: Build & install Python extension
         env:
@@ -64,7 +64,12 @@ jobs:
         run: .venv/bin/python tests/acceptance.py
 
       - name: GUI, AI CLI/MCP & HTML report regression tests
-        run: .venv/bin/python -m pytest -q tests/
+        run: |
+          set -euo pipefail
+          for f in tests/test_*.py; do
+            echo "=== $f ==="
+            .venv/bin/python -m pytest -q "$f"
+          done
 
       - name: Offscreen GUI selftests
         run: |

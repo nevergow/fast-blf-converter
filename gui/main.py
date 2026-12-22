@@ -7131,6 +7131,17 @@ class MainWindow(QMainWindow):
         stats_map = getattr(ws.canvas, "_stats", None) or {}
         if stats_map:
             return self._backfill_observed_frames_from_stats(list(stats_map.values()))
+        session = getattr(ws.canvas, "_session", None)
+        if session is not None and hasattr(session, "stats"):
+            keys = [k for k in ws.canvas.keys() if not str(k).startswith("calc/")]
+            if keys:
+                try:
+                    stats_rows = session.stats(keys) or []
+                except Exception:  # noqa: BLE001
+                    stats_rows = []
+                if stats_rows:
+                    ws.canvas.set_stats(stats_rows)
+                    return self._backfill_observed_frames_from_stats(stats_rows)
         static_data = getattr(ws.canvas, "_static_data", None)
         if isinstance(static_data, dict):
             return self._backfill_observed_frames_from_stats(list(static_data.get("series") or []))
