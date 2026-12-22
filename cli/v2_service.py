@@ -23,8 +23,10 @@ from cli.v2_aggregate import run_v2_aggregate
 from cli.v2_context import resolve_v2_context
 from cli.v2_derive import run_v2_derive
 from cli.v2_detect import run_v2_detect
+from cli.v2_export import run_v2_export
 from cli.v2_filter import run_v2_filter
 from cli.v2_inspect import run_v2_inspect
+from cli.v2_render import run_v2_render
 from cli.v2_schema import (
     SCHEMA_VERSION_V2,
     v2_error_payload,
@@ -87,6 +89,10 @@ def execute_v2_request(request: dict[str, Any]) -> dict[str, Any]:
         return run_v2_aggregate(resolved, params)
     if cmd == "detect":
         return run_v2_detect(resolved, params)
+    if cmd == "render":
+        return run_v2_render(resolved, params, workspace=workspace)
+    if cmd == "export":
+        return run_v2_export(resolved, params)
 
     raise CliError(
         ERR_UNSUPPORTED,

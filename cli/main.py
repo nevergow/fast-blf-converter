@@ -373,6 +373,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_det.add_argument("--limit", type=int, default=None)
     p_det.add_argument("--offset", type=int, default=None)
 
+    p_rnd = sub.add_parser(
+        "render",
+        help="[v2.0] Render headless offscreen PNG triage plot using min/max pyramids (zero Qt dependency).",
+    )
+    _add_common_source_args(p_rnd, dbc_required=False, blf_required=False)
+    _add_v2_envelope_args(p_rnd, default_version="2.0")
+    p_rnd.add_argument("--signal", action="append", default=[], help="Target signal key/name (repeatable, <= 16).")
+    p_rnd.add_argument("--width", type=int, default=1200)
+    p_rnd.add_argument("--height", type=int, default=600)
+    p_rnd.add_argument("--output", default="", help="Optional output PNG file path.")
+    p_rnd.add_argument("--start", default=None)
+    p_rnd.add_argument("--end", default=None)
+    p_rnd.add_argument("--time-format", default="relative_s", choices=["relative_s", "relative_ms", "unix_s", "absolute"])
+    p_rnd.add_argument("--annotation", action="append", default=[], help="Event highlight 'start:end:label[:note]' or JSON.")
+
+    p_v2exp = sub.add_parser(
+        "export",
+        help="[v2.0] Export summary, min/max envelope, exact Parquet/CSV subset, or offline HTML report.",
+    )
+    _add_common_source_args(p_v2exp, dbc_required=False, blf_required=False)
+    _add_v2_envelope_args(p_v2exp, default_version="2.0")
+    p_v2exp.add_argument("--format", dest="v2_export_format", default="summary", choices=["summary", "envelope", "parquet", "csv", "html"])
+    p_v2exp.add_argument("--signal", action="append", default=[], help="Target signal key/name (repeatable, <= 32).")
+    p_v2exp.add_argument("--output", default="", help="Output path (required for parquet/csv/html).")
+    p_v2exp.add_argument("--max-points", type=int, default=80)
+    p_v2exp.add_argument("--max-rows", type=int, default=1_000_000)
+    p_v2exp.add_argument("--resample-hz", type=float, default=None)
+    p_v2exp.add_argument("--merge-messages", action="store_true")
+    p_v2exp.add_argument("--title", default="")
+    p_v2exp.add_argument("--conclusion", default="")
+    p_v2exp.add_argument("--annotation", action="append", default=[])
+    p_v2exp.add_argument("--start", default=None)
+    p_v2exp.add_argument("--end", default=None)
+    p_v2exp.add_argument("--time-format", default="relative_s", choices=["relative_s", "relative_ms", "unix_s", "absolute"])
+
     sub.add_parser(
         "mcp",
         help="Start the stdlib JSON-RPC 2.0 MCP server over stdio.",
@@ -679,6 +714,90 @@ def _build_v2_detect_request(args: argparse.Namespace) -> dict[str, object]:
     return req_obj
 
 
+def _build_v2_render_request(args: argparse.Namespace) -> dict[str, object]:
+    if args.request:
+        if any([bool(args.blf), bool(args.dbc), bool(args.ref_id), bool(args.ref_path), bool(args.signal), bool(args.output)]):
+            raise CliError(ERR_BAD_ARGS, "--request cannot be combined with individual CLI flags")
+        req = load_v2_request_json(args.request)
+        if req.get("command") != "render":
+            raise CliError(ERR_BAD_ARGS, f"Request command mismatch: expected 'render', got {req.get('command')!r}")
+        if args.workspace and "workspace" not in req:
+            req["workspace"] = args.workspace
+        return req
+    ctx = _build_v2_context_from_args(args)
+    win = _build_v2_window_from_args(args)
+    if win is not None:
+        ctx["window"] = win
+    params: dict[str, object] = {
+        "signals": list(args.signal or []),
+        "width": args.width,
+        "height": args.height,
+    }
+    if args.output:
+        params["output"] = args.output
+    if args.annotation:
+        anns = parse_annotations(args.annotation, "")
+        params["annotations"] = [
+            {"start": a["start"], "end": a["end"], "label": a["label"], **({"note": a["note"]} if a.get("note") else {})}
+            for a in anns
+        ]
+    req_obj: dict[str, object] = {
+        "schema_version": SCHEMA_VERSION_V2,
+        "command": "render",
+        "context": ctx,
+        "params": params,
+    }
+    if args.workspace:
+        req_obj["workspace"] = args.workspace
+    return req_obj
+
+
+def _build_v2_export_request(args: argparse.Namespace) -> dict[str, object]:
+    if args.request:
+        if any([bool(args.blf), bool(args.dbc), bool(args.ref_id), bool(args.ref_path), bool(args.signal), bool(args.output)]):
+            raise CliError(ERR_BAD_ARGS, "--request cannot be combined with individual CLI flags")
+        req = load_v2_request_json(args.request)
+        if req.get("command") != "export":
+            raise CliError(ERR_BAD_ARGS, f"Request command mismatch: expected 'export', got {req.get('command')!r}")
+        if args.workspace and "workspace" not in req:
+            req["workspace"] = args.workspace
+        return req
+    ctx = _build_v2_context_from_args(args)
+    win = _build_v2_window_from_args(args)
+    if win is not None:
+        ctx["window"] = win
+    params: dict[str, object] = {
+        "format": args.v2_export_format,
+        "signals": list(args.signal or []),
+        "max_points": args.max_points,
+        "max_rows": args.max_rows,
+        "split_by_message": not bool(args.merge_messages),
+    }
+    if args.output:
+        params["output"] = args.output
+    if args.resample_hz is not None:
+        params["resample_hz"] = args.resample_hz
+    if args.title:
+        params["title"] = args.title
+    if args.conclusion:
+        params["conclusion"] = args.conclusion
+    if args.annotation:
+        anns = parse_annotations(args.annotation, "")
+        params["annotations"] = [
+            {"start": a["start"], "end": a["end"], "label": a["label"], **({"note": a["note"]} if a.get("note") else {})}
+            for a in anns
+        ]
+    req_obj: dict[str, object] = {
+        "schema_version": SCHEMA_VERSION_V2,
+        "command": "export",
+        "context": ctx,
+        "params": params,
+    }
+    if args.workspace:
+        req_obj["workspace"] = args.workspace
+    return req_obj
+
+
 def _build_v2_inspect_request(args: argparse.Namespace) -> dict[str, object]:
     if args.request:
         conflict = any(
@@ -796,6 +915,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             payload = execute_v2_request(req)
         elif cmd == "detect":
             req = _build_v2_detect_request(args)
+            payload = execute_v2_request(req)
+        elif cmd == "render":
+            req = _build_v2_render_request(args)
+            payload = execute_v2_request(req)
+        elif cmd == "export":
+            req = _build_v2_export_request(args)
             payload = execute_v2_request(req)
         elif cmd in ("stats", "eval"):
             payload = run_stats_or_eval(

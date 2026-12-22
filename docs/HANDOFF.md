@@ -193,4 +193,8 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 - **N5 aggregate / detect 精确分析**（接续 commit `018b09b`）：
   - Rust 内核：新增 `crates/fast_blf_core/src/plot_session/v2_analysis.rs`（`PlotSession.v2_aggregate` / `v2_detect`），落地全 9 种聚合指标与 `time_bucket` / `enum` 跨边界线性插值分段积分，以及 `threshold` / `state_change` / `edge` 三模式精确事件检测。
   - Python 服务：新增 `cli/v2_aggregate.py`、`cli/v2_detect.py` 并接入 `cli/v2_service.py` 与 `cli/main.py`（`aggregate` / `detect` 子命令）。
-  - 测试：Rust `v2_analysis` 1/1 + `tests/test_n5_v2_aggregate_detect.py` 2/2（通过 Schema 2020-12 校验，且时间桶/枚举分组梯形积分总和与全域严格守恒）；回归 Rust 108 lib、Pytest 33/33、Acceptance 56/56、`--selftest` / `--selftest-plot` 全通过；下一步进入 **N6（render / export 与视觉初筛）**。
+  - 测试：Rust `v2_analysis` 1/1 + `tests/test_n5_v2_aggregate_detect.py` 2/2（通过 Schema 2020-12 校验，且时间桶/枚举分组梯形积分总和与全域严格守恒）；回归 Rust 108 lib、Pytest 33/33、Acceptance 56/56、`--selftest` / `--selftest-plot` 全通过。
+- **N6 render / export 与视觉初筛**（接续 commit `f4e6628`）：
+  - Rust 内核：新增 `crates/fast_blf_core/src/plot_session/v2_export.rs`（`PlotSession.v2_export_table`，支持按选区精确片段导出原始+派生信号为 Zstd Parquet/CSV、`split_by_message`/`resample_hz` 及写前 `max_rows` / 64 文件预算拦截）。
+  - Python 服务：新增零 Qt 纯标准库离屏渲染器 `cli/v2_render.py`（复用 `PlotSession.view_keys` min/max 金字塔、多单位泳道、时间轴、浅色网格、图例、虚线参考线、事件高亮，无桌面窗口依赖）与 `cli/v2_export.py`（完整覆盖 `summary`/`envelope`/`parquet`/`csv`/`html` 五种格式，并复用 `gui/report_html.py`）；接入 `cli/v2_service.py` 与 `cli/main.py`（`render` / `export` 子命令）。
+  - 测试：`tests/test_n6_v2_render_export.py`（2/2，零 PySide6 独立子进程验证 PNG + 全部 5 种导出格式 + Schema 2020-12 校验）；全量回归 Rust 108 lib、Pytest 35/35、Acceptance 56/56、`--selftest` / `--selftest-plot` 全通过；下一步进入 **N7（pipeline/run 一键串联与阶段 A 门禁）**。

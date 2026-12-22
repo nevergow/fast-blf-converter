@@ -35,6 +35,7 @@ mod outlier;
 mod analysis;
 mod v2_ops;
 mod v2_analysis;
+mod v2_export;
 mod perf_timing;
 use perf_timing::PerfTiming;
 mod viewport;
@@ -2683,6 +2684,20 @@ impl PlotSession {
             catch_session_panic("v2_detect", || inner.v2_detect_impl(&json_owned))
         })?;
         v2_analysis::detect_events_to_pylist(py, &events)
+    }
+
+    /// v2.0 AI primitive: export exact raw/derived signal subsets as Parquet or CSV via Polars.
+    pub fn v2_export_table<'py>(
+        &self,
+        py: Python<'py>,
+        spec_json: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let json_owned = spec_json.to_string();
+        let inner = Arc::clone(&self.inner);
+        let out = py.detach(move || {
+            catch_session_panic("v2_export_table", || inner.v2_export_table_impl(&json_owned))
+        })?;
+        out.to_pydict(py)
     }
 
     pub fn close(&self) {
