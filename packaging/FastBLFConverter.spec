@@ -13,6 +13,7 @@
 """
 
 from pathlib import Path
+import shutil
 import sys
 
 # ------------------------------------------------------------------ 路径定位 --
@@ -42,6 +43,9 @@ a = Analysis(
         (str(ROOT / "gui" / "theme.qss"), "gui"),
         (str(ROOT / "gui" / "theme_light.qss"), "gui"),
         (str(ROOT / "gui" / "assets"), "gui/assets"),
+        (str(ROOT / "LICENSE"), "."),
+        (str(ROOT / "THIRD_PARTY_NOTICES.md"), "."),
+        (str(ROOT / "LICENSES"), "LICENSES"),
     ],
     # 内核是延迟导入（运行时 try/except import），静态分析抓不到，必须显式声明。
     hiddenimports=[
@@ -97,7 +101,8 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    # 排除本应用完全不用的大包，显著压缩 onedir 体积与启动扫描面。
+    # 排除本应用完全不用的大包及未使用的 PySide6/Qt 模块（含仅 GPLv3/商业授权的
+    # QtVirtualKeyboard），消除 GPLv3 合规风险并压缩 onedir 体积与启动扫描面。
     excludes=[
         "tkinter",
         "matplotlib",
@@ -105,9 +110,84 @@ a = Analysis(
         "pandas",
         "IPython",
         "pytest",
+        "PySide6.QtVirtualKeyboard",
+        "PySide6.QtQml",
+        "PySide6.QtQmlCore",
+        "PySide6.QtQmlMeta",
+        "PySide6.QtQmlModels",
+        "PySide6.QtQmlWorkerScript",
+        "PySide6.QtQuick",
+        "PySide6.QtQuickWidgets",
+        "PySide6.QtQuickControls2",
+        "PySide6.QtQuick3D",
+        "PySide6.QtPdf",
+        "PySide6.QtPdfWidgets",
+        "PySide6.QtSvg",
+        "PySide6.QtSvgWidgets",
+        "PySide6.QtOpenGL",
+        "PySide6.QtOpenGLWidgets",
+        "PySide6.QtDBus",
+        "PySide6.QtNetwork",
+        "PySide6.QtWebEngine",
+        "PySide6.QtWebEngineCore",
+        "PySide6.QtWebEngineWidgets",
+        "PySide6.QtTest",
     ],
     noarchive=False,
 )
+
+# ------------------------------------------------------ Qt 未使用模块二进制过滤 --
+# PyInstaller 的 PySide6 hook 仍可能通过插件（如 platforminputcontexts /
+# imageformats / tls）把 QtVirtualKeyboard（仅 GPLv3/商业授权）、QtQml*、
+# QtQuick、QtPdf、QtSvg、QtOpenGL、QtNetwork 等模块带入产物。
+# 这里按跨平台路径子串（macOS .framework/.dylib、Windows Qt6*.dll）过滤掉
+# 未使用的 Qt 模块及仅依赖它们的插件；保留 QtCore/QtGui/QtWidgets 及其运行时依赖
+# （含 platforms、styles、常规 imageformats；macOS/Linux 上 QtGui 动态链接
+# QtDBus，因此仅排除 PySide6/QtDBus Python 绑定，Windows 上完整排除 QtDBus）。
+_QT_EXCLUDED_SUBSTRINGS = (
+    "qtvirtualkeyboard",
+    "qtqml",
+    "qt6qml",
+    "pyside6qml",
+    "qtquick",
+    "qt6quick",
+    "qtpdf",
+    "qt6pdf",
+    "qtsvg",
+    "qt6svg",
+    "qtopengl",
+    "qt6opengl",
+    "qtnetwork",
+    "qt6network",
+    "qtwebengine",
+    "qt6webengine",
+    "pyside6/qtdbus",
+    "plugins/platforminputcontexts/",
+    "plugins/networkinformation/",
+    "plugins/tls/",
+    "imageformats/libqpdf",
+    "imageformats/qpdf.",
+    "imageformats/libqsvg",
+    "imageformats/qsvg.",
+    "iconengines/libqsvgicon",
+    "iconengines/qsvgicon.",
+    "plugins/generic/libqtuiotouchplugin",
+    "plugins/generic/qtuiotouchplugin",
+)
+if sys.platform == "win32":
+    _QT_EXCLUDED_SUBSTRINGS += ("qtdbus", "qt6dbus")
+
+
+def _is_excluded_qt_entry(entry) -> bool:
+    dest = str(entry[0]).replace("\\", "/").lower()
+    src = str(entry[1]).replace("\\", "/").lower()
+    return any(
+        token in dest or token in src for token in _QT_EXCLUDED_SUBSTRINGS
+    )
+
+
+a.binaries = [entry for entry in a.binaries if not _is_excluded_qt_entry(entry)]
+a.datas = [entry for entry in a.datas if not _is_excluded_qt_entry(entry)]
 
 # Rust 扩展 fast_blf_core 以 abi3-py310 构建（见 crates/fast_blf_core/Cargo.toml
 # 的 pyo3 features），产物是单个自包含的 ``fast_blf_core.pyd``；PyInstaller 会沿
@@ -190,3 +270,25 @@ if sys.platform == "darwin":
             "LSMinimumSystemVersion": "12.0",
         },
     )
+
+
+# --------------------------------------------------------- 开源合规声明随包落位 --
+# 除 _internal/（及 macOS .app/Contents/Resources/）内已通过 datas 打包外，
+# 同步复制 LICENSE、THIRD_PARTY_NOTICES.md、LICENSES/ 到发行目录顶层：
+# * onedir 目录（dist/FastBLFConverter/，与可执行文件同级，Windows zip 直接可见）
+# * macOS 下同步放到 dist/ 根（与 FastBLFConverter.app 同级，便于验收与 DMG 分发）
+def _copy_compliance_notices(target_dir: Path) -> None:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for filename in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+        src_file = ROOT / filename
+        if src_file.is_file():
+            shutil.copy2(src_file, target_dir / filename)
+    src_licenses = ROOT / "LICENSES"
+    if src_licenses.is_dir():
+        shutil.copytree(src_licenses, target_dir / "LICENSES", dirs_exist_ok=True)
+
+
+_DIST_ROOT = Path(DISTPATH).resolve()  # noqa: F821 - PyInstaller 注入的全局变量
+_copy_compliance_notices(_DIST_ROOT / "FastBLFConverter")
+if sys.platform == "darwin":
+    _copy_compliance_notices(_DIST_ROOT)

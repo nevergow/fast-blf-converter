@@ -1243,6 +1243,7 @@ def build_report_html(plot_data: dict, meta: dict | None = None,
         decimation_note(buckets, total_points),
         f"版本号：{_html.escape(str(meta.get('version') or '—'))}",
         "本报告为离线自包含文件（图表库与数据均已内嵌，无需联网）。",
+        "图表库：Apache ECharts 5.5.1（Apache-2.0）",
     ]
     if shrink_note:
         footer.insert(0, f"<span class='note'>{_html.escape(shrink_note)}</span>")

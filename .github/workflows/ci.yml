@@ -33,6 +33,12 @@ jobs:
         with:
           components: clippy
 
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Check Rust crate licenses (cargo-deny)
+        run: cargo deny check licenses
+
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
         with:

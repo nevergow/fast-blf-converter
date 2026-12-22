@@ -195,6 +195,25 @@ if errorlevel 1 (
     goto :fail
 )
 
+copy /y "%ROOT%LICENSE" "%DIST_DIR%\LICENSE" >nul
+if errorlevel 1 (
+    set "ERRMSG=复制 LICENSE 失败。"
+    goto :fail
+)
+copy /y "%ROOT%THIRD_PARTY_NOTICES.md" "%DIST_DIR%\THIRD_PARTY_NOTICES.md" >nul
+if errorlevel 1 (
+    set "ERRMSG=复制 THIRD_PARTY_NOTICES.md 失败。"
+    goto :fail
+)
+if exist "%ROOT%LICENSES" (
+    if not exist "%DIST_DIR%\LICENSES" mkdir "%DIST_DIR%\LICENSES"
+    xcopy /e /i /y /q "%ROOT%LICENSES\*" "%DIST_DIR%\LICENSES\" >nul
+    if errorlevel 1 (
+        set "ERRMSG=复制 LICENSES 目录失败。"
+        goto :fail
+    )
+)
+
 rem ============================================================================
 rem [7/8] 打包绿色 zip（使用 Python zipfile，保证中文文件名 UTF-8 编码兼容）
 rem ============================================================================

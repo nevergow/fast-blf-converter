@@ -58,3 +58,12 @@
 * **兼容与打包同步**：
   * `gui/` 下所有同级导入必须使用双模式 `try: import foo except ImportError: from gui import foo`，同时兼容脚本启动（`python gui/main.py`）与包导入（`from gui import main`）。
   * 每新增一个 `gui/*.py` 子模块，必须同步登记到 `packaging/FastBLFConverter.spec` 的 `hiddenimports` 中，确保 PyInstaller 便携包打包不缺模块。
+
+## 开源合规规范（强制）
+
+本项目自身以根目录 `LICENSE`（MIT）发布，所有后续开发、依赖调整与打包发布必须遵守以下合规底线：
+
+* **Rust 依赖许可门禁**：仅允许 `deny.toml` 白名单内的宽松开源许可（MIT / Apache-2.0 / Apache-2.0 WITH LLVM-exception / BSD-2/3 / Zlib / Unicode-3.0 / ISC / BSL-1.0 / Unlicense / 0BSD / CC0-1.0 / MIT-0），禁止引入 GPL / AGPL / MPL 等强传染或未审核许可。每次增删或升降 `Cargo.toml` / `Cargo.lock` 依赖后，必须运行 `python3 scripts/gen_third_party_notices.py` 更新 `THIRD_PARTY_NOTICES.md`，并通过 CI 的 `cargo deny check licenses` 检查。
+* **Qt / PySide6 模块边界**：GUI 代码仅允许使用 `PySide6.QtCore` / `QtGui` / `QtWidgets`（LGPL-3.0 Qt Essentials；测试另可用 `QtTest`），禁止引入仅 GPL/商业授权的 Qt 模块（如 `QtVirtualKeyboard`、`QtCharts`、`QtDataVisualization`、`QtWayland` 等）。升级 PySide6 或 PyInstaller 后，必须检查 `packaging/FastBLFConverter.spec` 的排除清单与 `dist/` 产物，确认未重新带入 `QtVirtualKeyboard` / `QtQml*` / `QtQuick` / `QtPdf` 等未使用模块，且 `otool -L` 无悬空 `@rpath/Qt*` 引用。
+* **LGPL-3.0 动态链接与随包声明**：桌面发行包坚持 `onedir` + `COLLECT` 动态加载 Qt，严禁改为 `onefile` 或静态链接 Qt，保证用户可自行替换发行目录中的 Qt 动态库；Windows 便携 zip、macOS `.app` 及 `.dmg` 必须随包附带根目录 `LICENSE`、`THIRD_PARTY_NOTICES.md` 与 `LICENSES/` 目录（含 `LGPL-3.0.txt` 及 LGPLv3 §4(b) 引用的 `GPL-3.0.txt`）。
+* **前端与静态资产溯源**：严禁修改或删除第三方 vendored 资产的许可头与 `NOTICE.txt`（如 `gui/assets/echarts.min.js` 的 ASF 声明与固定 sha256）；新增或升级任何第三方资产时，必须同步记录版本、来源、sha256、许可全文到 `docs/DEPS.md`、`THIRD_PARTY_NOTICES.md`、`LICENSES/`，并在对应输出（如离线 HTML 报告页脚）保留归属说明。

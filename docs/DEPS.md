@@ -268,14 +268,17 @@ SYSTEMTIME 的 8 个 u16 顺序（由 `timestamp_to_systemtime()` 的返回顺�
 
 ---
 
-## 前端资产（vendor 进仓库，禁止 CDN）
+## 前端资产与第三方合规资产（vendor 进仓库，禁止 CDN）
 
 | 资产 | 版本 | 来源 | 大小 | sha256 | 许可 |
 |---|---|---|---|---|---|
 | `gui/assets/echarts.min.js` | Apache ECharts **5.5.1**（UMD min） | `https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js` | 1,030,855 B | `e84270bd0cd5bdf60fefc26d00c2a391cb2e81f4d26a7a9ee16185a54773a3cf` | Apache-2.0（头部保留 ASF 声明） |
+| `THIRD_PARTY_NOTICES.md` | 随锁文件同步 | `scripts/gen_third_party_notices.py` + 手写运行库归属 | — | — | 汇总 PySide6/Qt 6.12（LGPL-3.0）、ECharts 5.5.1、CPython 3.12、OpenSSL 3/zlib/bzip2/xz 与全部 Rust crates |
+| `LICENSES/` | 各许可原文 | GNU / ASF / CPython / crate 源码原文件 | — | — | `LGPL-3.0.txt`（及 LGPLv3 §4(b) 配套 `GPL-3.0.txt`）、`Apache-2.0.txt`、`PSF-2.0.txt` 及 MIT/BSD/Zlib/ISC/Unicode/BSL/Unlicense/0BSD/CC0 全文 |
+| `deny.toml` | cargo-deny v2 | 本地维护，CI `cargo deny check licenses` 门禁 | — | — | 仅允许宽松开源许可，阻止 GPL/AGPL/MPL 等进入 Rust 依赖树 |
 
-用途：v0.3 起「导出 HTML 报告」把该文件**内嵌**进单个 `.html`（报告必须离线可开、可直接发同事）。
-规则：构建期不联网；升级须先校验 sha256 并同步本表与 `gui/assets/NOTICE.txt`。
+用途：v0.3 起「导出 HTML 报告」把该文件**内嵌**进单个 `.html`（报告必须离线可开、可直接发同事）；`THIRD_PARTY_NOTICES.md`、`LICENSES/` 与根 `LICENSE` 随 PyInstaller 打包进入发行目录。
+规则：构建期不联网；升级 ECharts 须先校验 sha256 并同步本表与 `gui/assets/NOTICE.txt`；变更 Rust 依赖后须运行 `python3 scripts/gen_third_party_notices.py` 同步 `THIRD_PARTY_NOTICES.md` 并通过 `cargo deny check licenses`。
 
 ## 9. 开发期安装 Python 扩展（两个会让人误判的坑，已实测）
 

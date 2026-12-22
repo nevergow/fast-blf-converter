@@ -255,6 +255,9 @@ jobs:
           mkdir -p "$STAGE"
           cp -R "dist/FastBLFConverter.app" "$STAGE/"
           cp "使用说明.txt" "$STAGE/"
+          cp "LICENSE" "$STAGE/"
+          cp "THIRD_PARTY_NOTICES.md" "$STAGE/"
+          cp -R "LICENSES" "$STAGE/"
           ln -s /Applications "$STAGE/Applications"
           hdiutil create \
             -volname "Fast BLF Converter" \

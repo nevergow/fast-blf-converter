@@ -431,4 +431,10 @@ cargo test -p fast_blf_core -- --test-threads=1
 - See the [release workflow](.github/workflows/build-windows.yml) to build the macOS app and DMG.
 - See the [CI workflow](.github/workflows/ci.yml) for Linux Qt dependencies and the automated test sequence.
 
-[Rust / Python API reference](docs/INTERFACE.md) · [MIT License](LICENSE)
+## Third-Party Components & Licenses
+
+Fast BLF Converter is released under the [MIT License](LICENSE). The desktop distribution and source build rely on third-party open-source components, including PySide6 / shiboken6 / Qt 6.12 (`LGPL-3.0-only`, dynamically linked so users can replace the bundled Qt libraries), Apache ECharts 5.5.1 (`Apache-2.0`), CPython 3.12 (`PSF-2.0`), bundled system libraries (`OpenSSL 3`, `zlib`, `bzip2`, `xz`), and permissive Rust crates.
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the [`LICENSES/`](LICENSES/) directory for complete attribution, source links, and license texts.
+
+[Rust / Python API reference](docs/INTERFACE.md) · [MIT License](LICENSE) · [Third-Party Notices](THIRD_PARTY_NOTICES.md)

@@ -431,4 +431,10 @@ cargo test -p fast_blf_core -- --test-threads=1
 - macOS 应用及 DMG 的构建方式见 [发布工作流](.github/workflows/build-windows.yml)。
 - Linux 的 Qt 系统依赖和自动测试流程见 [CI 工作流](.github/workflows/ci.yml)。
 
-[Rust / Python 接口文档](docs/INTERFACE.md) · [MIT 许可证](LICENSE)
+## 第三方组件与许可
+
+Fast BLF Converter 本身采用 [MIT 许可证](LICENSE)。桌面发行包与源码构建依赖多个第三方开源组件，包括 PySide6 / shiboken6 / Qt 6.12（`LGPL-3.0-only`，动态链接，支持用户自行替换发行目录中的 Qt 动态库）、Apache ECharts 5.5.1（`Apache-2.0`）、CPython 3.12（`PSF-2.0`）、随包分发的系统库（`OpenSSL 3`、`zlib`、`bzip2`、`xz`）以及宽松许可的 Rust crates。
+
+完整的第三方组件清单、源码获取说明与许可全文请参阅 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [`LICENSES/`](LICENSES/) 目录。
+
+[Rust / Python 接口文档](docs/INTERFACE.md) · [MIT 许可证](LICENSE) · [第三方许可声明](THIRD_PARTY_NOTICES.md)
