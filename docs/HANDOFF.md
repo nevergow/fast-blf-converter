@@ -200,4 +200,8 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
   - 测试：`tests/test_n6_v2_render_export.py`（2/2，零 PySide6 独立子进程验证 PNG + 全部 5 种导出格式 + Schema 2020-12 校验）；全量回归 Rust 108 lib、Pytest 35/35、Acceptance 56/56、`--selftest` / `--selftest-plot` 全通过。
 - **N7 pipeline/run 一键串联与阶段 A 门禁**（接续 commit `dcbf425`）：
   - 新增 `cli/v2_pipeline.py`（及 `cli/v2_filter.py` / `cli/v2_derive.py` 内部结果传递钩子），接入 `cli/v2_service.py` 与 `cli/main.py`（`run` / `pipeline` 子命令）。支持单一 `PlotSession` 内串联 1..16 步、执行前严格类型化依赖校验（`DEPENDENCY_ERROR` 退出码 12）、失败步骤精确报告与 64 KiB 零静默丢步预算。
-  - 测试：`tests/test_n7_v2_pipeline.py`（2/2）；阶段 A 全量门槛：Rust workspace 全过、Pytest 189/189、Acceptance 56/56、`--selftest` & `--selftest-plot` 全通过。**阶段 A（N1–N7）全部完成**，下一步进入 **阶段 B — N8（公式编辑器界面改版与截图对照验收）**。
+  - 测试：`tests/test_n7_v2_pipeline.py`（2/2）；阶段 A 全量门槛：Rust workspace 全过（208/208）、Pytest 189/189、Acceptance 56/56、`--selftest` & `--selftest-plot` 全通过。**阶段 A（N1–N7）全部完成**。
+- **N8 公式编辑器界面改版**（接续 commit `c52a739`）：
+  - 新增 `gui/formula_formatter.py`、`gui/formula_catalog.py`、`gui/formula_templates.py`、`gui/formula_editor_widget.py`、`gui/formula_resource_panel.py`、`gui/formula_dialog_v2.py` 并全部登记至 `packaging/FastBLFConverter.spec`，`gui/computed_expr.py` 中的 `ComputedSignalDialog` 瘦身并继承 `ComputedSignalDialogV2` 保持 100% 向后兼容。
+  - 完整审阅 `docs/assets/formula-editor-redesign/01..10*.png` 并进行真实离屏 GUI 截图对照（浅色函数/信号/模板/变量 + 深色函数），修复胶囊文字截断、模板页滚动裁切及 `python gui/main.py` 脚本模式 `cli` 导入后二次截图验收通过。
+  - 测试：`tests/test_n8_formula_editor.py` + `test_export_formula.py` + `test_plot_formula_actions.py` + `test_v011_features.py`（18/18）、`--selftest` & `--selftest-plot` 全通过；下一步进入 **N9（极简 Toolbox 插件骨架）**。
