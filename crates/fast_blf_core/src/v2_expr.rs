@@ -1569,4 +1569,69 @@ mod tests {
         assert_eq!(rm[2], (10.0 + 12.0 + 16.0) / 3.0);
         assert_eq!(rm[3], 20.0);
     }
+
+    #[test]
+    fn v2_all_five_excel_categories_nulls_and_gaps() {
+        let times = vec![0.0, 1.0, 2.0, 3.0, 4.0];
+        let mut vars = HashMap::new();
+        vars.insert("a".into(), vec![1.0, f64::NAN, 4.0, 9.0, 16.0]);
+        vars.insert("b".into(), vec![2.0, 3.0, 0.0, 3.0, 4.0]);
+        let metas = HashMap::new();
+
+        // 1. div by zero -> NaN, fillna replaces NaN, is_nan detects NaN
+        let div_ast = V2Ast::Call { fn_name: "div".into(), args: vec![V2Ast::Var { key: "a".into() }, V2Ast::Var { key: "b".into() }] };
+        let dv = eval_v2_ast_on_grid(&div_ast, &times, &vars, &metas).unwrap().as_num(5).unwrap();
+        assert_eq!(dv[0], 0.5);
+        assert!(dv[1].is_nan()); // NaN / 3
+        assert!(dv[2].is_nan()); // 4 / 0
+        assert_eq!(dv[3], 3.0);
+        assert_eq!(dv[4], 4.0);
+
+        // 2. cumtrapz preserves accumulator across NaN without integrating across the gap
+        let ct_ast = V2Ast::Call { fn_name: "cumtrapz".into(), args: vec![V2Ast::Var { key: "a".into() }] };
+        let ct = eval_v2_ast_on_grid(&ct_ast, &times, &vars, &metas).unwrap().as_num(5).unwrap();
+        assert_eq!(ct[0], 0.0);
+        assert!(ct[1].is_nan());
+        assert_eq!(ct[2], 0.0); // restarts after gap without adding area over [0, 2]
+        assert_eq!(ct[3], 6.5); // 0 + 0.5*(4+9)*1
+        assert_eq!(ct[4], 19.0); // 6.5 + 0.5*(9+16)*1
+
+        // 3. ifs: unknown condition blocks later branches
+        let ifs_ast = V2Ast::Call {
+            fn_name: "ifs".into(),
+            args: vec![
+                V2Ast::Call { fn_name: "gt".into(), args: vec![V2Ast::Var { key: "a".into() }, V2Ast::Const { value: V2Const::Number(5.0) }] },
+                V2Ast::Const { value: V2Const::Number(100.0) },
+                V2Ast::Const { value: V2Const::Bool(true) },
+                V2Ast::Const { value: V2Const::Number(1.0) },
+            ],
+        };
+        let iv = eval_v2_ast_on_grid(&ifs_ast, &times, &vars, &metas).unwrap().as_num(5).unwrap();
+        assert_eq!(iv[0], 1.0);
+        assert!(iv[1].is_nan()); // a[1] is NaN -> cond unknown -> blocked!
+        assert_eq!(iv[2], 1.0);
+        assert_eq!(iv[3], 100.0);
+        assert_eq!(iv[4], 100.0);
+
+        // 4. shift(b, 1) and shift(b, -1)
+        let sh_pos = eval_v2_ast_on_grid(
+            &V2Ast::Call { fn_name: "shift".into(), args: vec![V2Ast::Var { key: "b".into() }, V2Ast::Const { value: V2Const::Number(1.0) }] },
+            &times, &vars, &metas,
+        ).unwrap().as_num(5).unwrap();
+        assert!(sh_pos[0].is_nan() && sh_pos[1] == 2.0 && sh_pos[4] == 3.0);
+
+        // 5. row_max / row_min skip NaN
+        let rmax = eval_v2_ast_on_grid(
+            &V2Ast::Call { fn_name: "row_max".into(), args: vec![V2Ast::Var { key: "a".into() }, V2Ast::Var { key: "b".into() }] },
+            &times, &vars, &metas,
+        ).unwrap().as_num(5).unwrap();
+        assert_eq!(rmax, vec![2.0, 3.0, 4.0, 9.0, 16.0]);
+
+        // 6. rolling_median(b, 3)
+        let rmed = eval_v2_ast_on_grid(
+            &V2Ast::Call { fn_name: "rolling_median".into(), args: vec![V2Ast::Var { key: "b".into() }, V2Ast::Const { value: V2Const::Number(3.0) }] },
+            &times, &vars, &metas,
+        ).unwrap().as_num(5).unwrap();
+        assert_eq!(rmed, vec![2.0, 2.5, 2.0, 3.0, 3.0]);
+    }
 }

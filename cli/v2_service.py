@@ -20,6 +20,7 @@ from cli.schema import (
     loads_bounded,
 )
 from cli.v2_context import resolve_v2_context
+from cli.v2_derive import run_v2_derive
 from cli.v2_filter import run_v2_filter
 from cli.v2_inspect import run_v2_inspect
 from cli.v2_schema import (
@@ -78,6 +79,8 @@ def execute_v2_request(request: dict[str, Any]) -> dict[str, Any]:
         return run_v2_inspect(resolved, params)
     if cmd == "filter":
         return run_v2_filter(resolved, params, workspace=workspace)
+    if cmd == "derive":
+        return run_v2_derive(resolved, params, workspace=workspace)
 
     raise CliError(
         ERR_UNSUPPORTED,

@@ -9,7 +9,8 @@ use pyo3::types::{PyDict, PyList};
 use serde::Deserialize;
 
 use super::computed_query::{
-    read_all_signal_samples_multi, read_all_signal_samples_single,
+    build_computed_pyramid_and_stats, read_all_signal_samples_multi,
+    read_all_signal_samples_single, ComputedSignalData,
 };
 use super::SessionInner;
 use crate::computed::{check_json_bounds, MAX_JSON_NESTING_DEPTH, MAX_SPEC_JSON_BYTES};
@@ -20,6 +21,57 @@ use crate::v2_expr::{
     intersect_segments_with_window, merge_segments, validate_v2_ast, SignalEnumMeta, V2Alignment,
     V2Ast, V2Segment,
 };
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct V2DeriveDef {
+    key: String,
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    unit: String,
+    ast: V2Ast,
+    #[serde(default)]
+    alignment: V2Alignment,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct V2DeriveBatchSpec {
+    definitions: Vec<V2DeriveDef>,
+    #[serde(default)]
+    window_start_rel: Option<f64>,
+    #[serde(default)]
+    window_end_rel: Option<f64>,
+    #[serde(default)]
+    parent_segments_rel: Option<Vec<V2Segment>>,
+}
+
+pub(super) struct V2DeriveSignalResult {
+    pub key: String,
+    pub name: String,
+    pub unit: String,
+    pub count: u64,
+    pub valid_count: u64,
+}
+
+pub(super) fn derive_results_to_pylist<'py>(
+    py: Python<'py>,
+    rows: &[V2DeriveSignalResult],
+) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for r in rows {
+        let d = PyDict::new(py);
+        d.set_item("key", &r.key)?;
+        d.set_item("name", &r.name)?;
+        d.set_item("unit", &r.unit)?;
+        d.set_item("count", r.count)?;
+        d.set_item("valid_count", r.valid_count)?;
+        list.append(d)?;
+    }
+    Ok(list)
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -306,5 +358,149 @@ impl SessionInner {
             raw_min,
             has_wall_clock,
         })
+    }
+
+    pub(super) fn v2_derive_impl(
+        &self,
+        spec_json: &str,
+    ) -> Result<Vec<V2DeriveSignalResult>, CoreError> {
+        check_json_bounds(spec_json, MAX_SPEC_JSON_BYTES, MAX_JSON_NESTING_DEPTH)?;
+        let spec: V2DeriveBatchSpec = serde_json::from_str(spec_json)
+            .map_err(|err| CoreError::bad_config(format!("非法 derive 请求 JSON：{err}")))?;
+        if spec.definitions.is_empty() || spec.definitions.len() > 32 {
+            return Err(CoreError::bad_config(
+                "derive.definitions 数量必须在 1..=32 之间",
+            ));
+        }
+
+        let (raw_min, raw_max) = {
+            let state = self.lock_state();
+            if state.closed {
+                return Err(CoreError::bad_config("预览会话已关闭"));
+            }
+            let r0 = if state.meta.t_min.is_finite() { state.meta.t_min } else { 0.0 };
+            let r1 = if state.meta.t_max.is_finite() { state.meta.t_max } else { r0 };
+            (r0, r1)
+        };
+
+        let win_lo = match spec.window_start_rel {
+            Some(v) if v.is_finite() => raw_min + v,
+            Some(_) => return Err(CoreError::bad_config("window_start_rel 必须为有限数")),
+            None => raw_min,
+        };
+        let win_hi = match spec.window_end_rel {
+            Some(v) if v.is_finite() => raw_min + v,
+            Some(_) => return Err(CoreError::bad_config("window_end_rel 必须为有限数")),
+            None => raw_max,
+        };
+        if win_lo > win_hi {
+            return Err(CoreError::bad_config("窗口起点不能大于终点"));
+        }
+
+        let parent_raw: Option<Vec<V2Segment>> = spec.parent_segments_rel.map(|segs| {
+            segs.into_iter()
+                .map(|s| V2Segment {
+                    start: raw_min + s.start,
+                    end: raw_min + s.end,
+                    duration: s.duration,
+                    end_inclusive: s.end_inclusive,
+                })
+                .collect()
+        });
+        let eff_segments = intersect_segments_with_window(parent_raw.as_deref(), win_lo, win_hi);
+
+        let mut results: Vec<V2DeriveSignalResult> = Vec::with_capacity(spec.definitions.len());
+
+        for defn in &spec.definitions {
+            defn.alignment.validate()?;
+            validate_v2_ast(&defn.ast)?;
+
+            let mut grid_keys_set: BTreeSet<String> = BTreeSet::new();
+            for k in collect_v2_ast_vars(&defn.ast) {
+                if k == defn.key {
+                    return Err(CoreError::bad_config(format!(
+                        "派生信号 `{}` 不能循环引用自身",
+                        defn.id
+                    )));
+                }
+                grid_keys_set.insert(k);
+            }
+            if let V2Alignment::Trigger { ref key, .. } = defn.alignment {
+                grid_keys_set.insert(key.clone());
+            }
+            let grid_keys: Vec<String> = if grid_keys_set.is_empty() {
+                // Constant-only expression uses observed timeline of the session.
+                self.observed_signal_keys()
+            } else {
+                grid_keys_set.into_iter().collect()
+            };
+
+            let (raw_streams, metas, _, _, _) = self.load_v2_streams_and_metas(&grid_keys)?;
+
+            let mut all_times: Vec<f64> = Vec::new();
+            let mut all_values: Vec<f64> = Vec::new();
+
+            for seg in &eff_segments {
+                let (times, vars) = align_segment_v2(
+                    &grid_keys,
+                    &raw_streams,
+                    &defn.alignment,
+                    seg.start,
+                    seg.end,
+                    seg.end_inclusive,
+                )?;
+                if times.is_empty() {
+                    continue;
+                }
+                let eval_vec = eval_v2_ast_on_grid(&defn.ast, &times, &vars, &metas)?;
+                let vals = eval_vec.as_num(times.len())?;
+                all_times.extend_from_slice(&times);
+                all_values.extend_from_slice(&vals);
+            }
+
+            let count = all_times.len() as u64;
+            let valid_count = all_values.iter().filter(|v| v.is_finite()).count() as u64;
+            let display_name = defn
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&defn.id)
+                .to_string();
+            let (pyramid, stats) = build_computed_pyramid_and_stats(&all_values);
+
+            let comp = Arc::new(ComputedSignalData {
+                key: defn.key.clone(),
+                name: display_name.clone(),
+                unit: if defn.unit.trim().is_empty() {
+                    None
+                } else {
+                    Some(defn.unit.clone())
+                },
+                expr_text: format!("v2:{}", defn.id),
+                times: all_times,
+                values: all_values,
+                stats,
+                pyramid,
+            });
+            {
+                let mut state = self.lock_state();
+                if state.closed {
+                    return Err(CoreError::bad_config("预览会话已关闭"));
+                }
+                state.computed.insert(defn.key.clone(), Arc::clone(&comp));
+                state.active.insert(defn.key.clone());
+            }
+
+            results.push(V2DeriveSignalResult {
+                key: defn.key.clone(),
+                name: display_name,
+                unit: defn.unit.clone(),
+                count,
+                valid_count,
+            });
+        }
+
+        Ok(results)
     }
 }

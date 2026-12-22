@@ -185,4 +185,8 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 - **N3 filter 精确片段**（接续 commit `067be7a`）：
   - Rust 内核：新增 `crates/fast_blf_core/src/v2_expr.rs`（v2 声明式 AST 白名单、三值逻辑、DBC 枚举标签精确反查、分段 ZOH 对齐与 `max_gap_s`、`extract_filter_segments` 精确 `[start, end)` / 末点 `end_inclusive=true` 区间提取，并预置全量 5 类 v2 函数算子）与 `crates/fast_blf_core/src/plot_session/v2_ops.rs`（`PlotSession.v2_origin` / `v2_filter`）。
   - Python 服务：新增 `cli/v2_session.py`（支持 BLF+DBC 与 MDF 的 v2 会话及 AST 信号/glob 展开）、`cli/v2_expr_parse.py`（受限文本→v2 AST 解析器，支持 `if(...)` 与枚举文本比较，零 `eval`）、`cli/v2_filter.py` 并接入 `cli/v2_service.py`、`cli/main.py`（`filter` 子命令）。
-  - 测试：Rust `v2_expr` 3/3 + `tests/test_n3_v2_filter.py` 3/3（黄金多片段、未知枚举码、绝对时间窗、跨进程截断页复用完整 NDJSON 选区、空命中及错误码，全部通过 Schema 2020-12 校验）；回归 Rust 206/206、Acceptance 56/56、`--selftest` / `--selftest-plot` 全通过；下一步进入 **N4（类 Excel 公式库与命名计算变量底座）**。
+  - 测试：Rust `v2_expr` 3/3 + `tests/test_n3_v2_filter.py` 3/3（黄金多片段、未知枚举码、绝对时间窗、跨进程截断页复用完整 NDJSON 选区、空命中及错误码，全部通过 Schema 2020-12 校验）；回归 Rust 206/206、Acceptance 56/56、`--selftest` / `--selftest-plot` 全通过。
+- **N4 类 Excel 声明式公式库与命名计算变量底座**（接续 commit `8000fd3`）：
+  - Rust 内核：`plot_session/v2_ops.rs` 新增 `PlotSession.v2_derive`（按片段重置状态机求值、自动构建金字塔与统计并注册到 `state.computed`，支持同批次与跨进程链式引用）；`v2_expr.rs` 补齐 5 类函数与空值/缺口/循环单测。
+  - Python 服务：新增 `cli/v2_derive.py`（拓扑排序、循环检测、通配符展开、manifest 持久化与 `replay_derived_into_session`）、`cli/v2_variables.py`（`VariableStore` 稳定 key、重命名保引用、依赖拓扑、上游失效 `downstream_dependents`、DBC SHA-256 指纹绑定自动恢复与异构 DBC 候选匹配）；接入 `cli/v2_filter.py`、`cli/v2_service.py` 与 `cli/main.py`（`derive` 子命令）。
+  - 测试：Rust `v2_expr` 4/4 + `tests/test_n4_v2_derive.py` 3/3（通过 Schema 2020-12 校验且保留 v1 `diff` 导数兼容）；回归 Rust 107 lib、Pytest 23/23、Acceptance 56/56、`--selftest` / `--selftest-plot` 全通过；下一步进入 **N5（aggregate / detect 精确分析）**。

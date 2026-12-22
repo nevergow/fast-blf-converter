@@ -305,6 +305,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_flt.add_argument("--limit", type=int, default=None, help="Max segments returned (default 50, max 200).")
     p_flt.add_argument("--offset", type=int, default=None, help="Pagination offset (default 0).")
 
+    p_drv = sub.add_parser(
+        "derive",
+        help="[v2.0] Derive named computed signals using the Excel-like declarative v2 formula engine.",
+    )
+    _add_common_source_args(p_drv, dbc_required=False, blf_required=False)
+    _add_v2_envelope_args(p_drv, default_version="2.0")
+    p_drv.add_argument(
+        "--def",
+        dest="definitions",
+        action="append",
+        default=[],
+        metavar="ID=EXPR",
+        help="Derived signal definition `ID=EXPR` (repeatable; pair optional --unit in order).",
+    )
+    p_drv.add_argument("--unit", action="append", default=[], help="Unit for corresponding --def (repeatable).")
+    p_drv.add_argument("--start", default=None, help="Window start.")
+    p_drv.add_argument("--end", default=None, help="Window end.")
+    p_drv.add_argument("--time-format", default="relative_s", choices=["relative_s", "relative_ms", "unix_s", "absolute"])
+    p_drv.add_argument("--align", default="union", choices=["union", "trigger", "fixed"])
+    p_drv.add_argument("--trigger", default="", help="Trigger signal key/name when --align trigger.")
+    p_drv.add_argument("--hz", type=float, default=None, help="Fixed Hz when --align fixed.")
+    p_drv.add_argument("--max-gap", type=float, default=None, help="Optional max ZOH hold duration in seconds.")
+
     sub.add_parser(
         "mcp",
         help="Start the stdlib JSON-RPC 2.0 MCP server over stdio.",
@@ -426,6 +449,66 @@ def _build_v2_filter_request(args: argparse.Namespace) -> dict[str, object]:
     return req_obj
 
 
+def _build_v2_derive_request(args: argparse.Namespace) -> dict[str, object]:
+    if args.request:
+        conflict = any(
+            [
+                bool(args.blf),
+                bool(args.dbc),
+                bool(args.ref_id),
+                bool(args.ref_path),
+                bool(args.definitions),
+                bool(args.unit),
+                args.start is not None,
+                args.end is not None,
+                args.align != "union",
+                bool(args.trigger),
+                args.hz is not None,
+                args.max_gap is not None,
+            ]
+        )
+        if conflict:
+            raise CliError(ERR_BAD_ARGS, "--request cannot be combined with individual CLI flags")
+        req = load_v2_request_json(args.request)
+        if req.get("command") != "derive":
+            raise CliError(ERR_BAD_ARGS, f"Request command mismatch: expected 'derive', got {req.get('command')!r}")
+        if args.workspace and "workspace" not in req:
+            req["workspace"] = args.workspace
+        return req
+
+    if not args.definitions:
+        raise CliError(ERR_BAD_ARGS, "At least one --def ID=EXPR (or --request) is required")
+    ctx = _build_v2_context_from_args(args)
+    win = _build_v2_window_from_args(args)
+    if win is not None:
+        ctx["window"] = win
+    align = _build_v2_alignment_from_args(args)
+    units = list(args.unit or [])
+    defs_out: list[dict[str, object]] = []
+    for idx, raw_def in enumerate(args.definitions):
+        if "=" not in raw_def:
+            raise CliError(ERR_BAD_ARGS, f"Invalid --def {raw_def!r}; expected ID=EXPR")
+        did, expr_txt = raw_def.split("=", 1)
+        did = did.strip()
+        item: dict[str, object] = {
+            "id": did,
+            "unit": units[idx] if idx < len(units) else "",
+            "ast": parse_v2_expr_text(expr_txt),
+        }
+        if align is not None:
+            item["alignment"] = align
+        defs_out.append(item)
+    req_obj: dict[str, object] = {
+        "schema_version": SCHEMA_VERSION_V2,
+        "command": "derive",
+        "context": ctx,
+        "params": {"definitions": defs_out},
+    }
+    if args.workspace:
+        req_obj["workspace"] = args.workspace
+    return req_obj
+
+
 def _build_v2_inspect_request(args: argparse.Namespace) -> dict[str, object]:
     if args.request:
         conflict = any(
@@ -534,6 +617,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
         elif cmd == "filter":
             req = _build_v2_filter_request(args)
+            payload = execute_v2_request(req)
+        elif cmd == "derive":
+            req = _build_v2_derive_request(args)
             payload = execute_v2_request(req)
         elif cmd in ("stats", "eval"):
             payload = run_stats_or_eval(

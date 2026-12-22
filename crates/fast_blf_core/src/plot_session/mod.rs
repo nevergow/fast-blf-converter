@@ -2642,6 +2642,20 @@ impl PlotSession {
         result.to_pydict(py)
     }
 
+    /// v2.0 AI primitive: derive one or more named computed signals via v2 AST in Rust.
+    pub fn v2_derive<'py>(
+        &self,
+        py: Python<'py>,
+        spec_json: &str,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let json_owned = spec_json.to_string();
+        let inner = Arc::clone(&self.inner);
+        let rows = py.detach(move || {
+            catch_session_panic("v2_derive", || inner.v2_derive_impl(&json_owned))
+        })?;
+        v2_ops::derive_results_to_pylist(py, &rows)
+    }
+
     pub fn close(&self) {
         let inner = Arc::clone(&self.inner);
         let attempted = Python::try_attach(|py| {

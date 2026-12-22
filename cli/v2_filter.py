@@ -15,6 +15,7 @@ from cli.schema import (
     clean_float,
 )
 from cli.v2_context import ResolvedContext, save_context_manifest
+from cli.v2_derive import replay_derived_into_session
 from cli.v2_schema import (
     MAX_EXPLICIT_SIGNALS,
     V2_LIST_DEFAULT_LIMIT,
@@ -86,15 +87,7 @@ def run_v2_filter(
     cfg = _validate_filter_params(params)
 
     def _exec(session: Any, info: dict[str, Any], origin: dict[str, Any]) -> dict[str, Any]:
-        catalog = list(info.get("signals") or [])
-        alias_map: dict[str, str] = {}
-        for item in resolved.derived:
-            if isinstance(item, dict):
-                defn = item.get("definition") or {}
-                dkey = str(item.get("key") or "")
-                did = str(defn.get("id") or "")
-                if did and dkey:
-                    alias_map[did] = dkey
+        catalog, alias_map = replay_derived_into_session(session, info, resolved, origin)
 
         resolved_signals = [
             str(resolve_v2_signal_key(catalog, s, alias_map=alias_map)["key"])
