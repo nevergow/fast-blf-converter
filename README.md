@@ -44,7 +44,7 @@ Download the package for your platform from [GitHub Releases](https://github.com
 > xattr -cr /Applications/FastBLFConverter.app
 > ```
 
-**Release notes:** See [V2.0.1 release notes](docs/releases/v2.0.1.md) (and [V2.0.0](docs/releases/v2.0.0.md)) for full changes, upgrade notes, and limitations.
+**Release notes:** See [V2.0.2 release notes](docs/releases/v2.0.2.md) (and [V2.0.1](docs/releases/v2.0.1.md), [V2.0.0](docs/releases/v2.0.0.md)) for full changes, upgrade notes, and limitations.
 
 ## Quick start
 
@@ -69,6 +69,8 @@ INCA `.dat` and ASAM MDF 3.x / 4.x (`.mdf`, `.mf4`) files carry their own channe
 - **Navigate:** Scroll to zoom, left-drag to pan, right-drag (or `Shift` + left-drag) to box-zoom, double-click or press `R` / `F` to fit all. On macOS, trackpad pinch zoom and two-finger pan/scroll are supported.
 - **Keep short spikes visible:** Zoomed-out views retain the true minimum and maximum within every displayed bucket, so single-frame voltage dips or current spikes are not averaged away.
 - **Measure & compute:** Enable **A/B Cursors** to measure Δt, 1/Δt, and per-signal Δy. Use **Analysis → Computed Signal** to define formula signals, or switch to X-Y plots.
+- **Find fault intervals:** Open **Analysis → Event Search…** to filter a signal by threshold/comparison, state change, or edge/slope, with optional minimum duration and time window. Jump to a match on the plot, export the results as CSV, or turn a state-change event directly into an annotation.
+- **Bookmark findings:** Use the A/B cursors or current view as the default range, then open **Analysis → Event Annotations → Add Event Annotation…** to attach a label, note, and color to a time range. Annotations appear on the timeline and travel with the `.fbc` project and the offline HTML report.
 - **Share visuals:** Export a self-contained offline HTML report from **Export → Export HTML Report…**, or press `Ctrl+Shift+C` to copy a high-resolution plot image to the clipboard.
 
 <picture>
@@ -98,6 +100,14 @@ INCA `.dat` and ASAM MDF 3.x / 4.x (`.mdf`, `.mf4`) files carry their own channe
 | **Offline HTML** | Sharing interactive waveforms and statistics in a browser | Single self-contained `.html` file with embedded ECharts | Works completely offline; uses min/max bucketed series (default 1,200 buckets via CLI) rather than raw multi-million-row tables. |
 
 Wide-table resampling enforces a `20,000,000` grid-point cap and a configurable memory budget (default `1536 MB`) to avoid out-of-memory crashes on long high-frequency logs.
+
+## What is new in V2.0.2
+
+Key additions in **V2.0.2** ([full release notes](docs/releases/v2.0.2.md)):
+
+- **GUI event search:** Open **Analysis → Event Search…** to filter one signal by threshold/comparison, state change, or edge/slope, with optional minimum duration and time window. Jump to and highlight a match, export all matches as CSV, or turn a state-change result into an annotation.
+- **Timeline event annotations:** Use **Analysis → Event Annotations → Add Event Annotation…** to attach a label, note, and color to the A/B cursor range or current view. Annotations appear on the timeline and are saved with `.fbc` projects and offline HTML reports.
+- **Project save workflow:** **File** now offers **Open Project…** (`Ctrl+Shift+O`), **Save Project** (`Ctrl+Shift+S`), **Save Project As…**, and **Recent Projects** (up to 8 entries). Existing `.fbc` projects remain compatible, and annotations round-trip with them.
 
 ## What is new in V2.0.1
 
@@ -191,7 +201,7 @@ The measurements below are historical synthetic benchmarks recorded on **macOS A
 - **Excel sheet caps:** `.xlsx` export enforces Excel's 1,048,575 data-row and 16,384 column per-sheet limits and automatically falls back to CSV when exceeded.
 - **No separate CLI-only Release archive:** `fast-blf-cli` is bundled inside the V2.0.0 desktop packages rather than published as a standalone download.
 - **CLI v1.0 DBC requirement:** In v1.0 CLI commands, subcommands other than `inspect` require DBC bindings; v2.0 session helpers also support MDF inputs.
-- **`.fbc` project save UI:** Opening `.fbc` sessions works via drag-and-drop and **File → Add Files**, while `save_fbc_project()` is implemented in `gui/main.py` and verified by automated tests without a dedicated top-menu Save Project item yet (legacy `.json` presets remain accessible in the **Presets** menu).
+- **Event search condition scope:** GUI event search covers threshold/comparison, state change, and edge/slope conditions for one signal at a time, with optional minimum duration and a time window; multi-condition searches are not supported yet.
 
 ## Troubleshooting
 

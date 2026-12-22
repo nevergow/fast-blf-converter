@@ -130,6 +130,8 @@ try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path �
         WORKSPACE_DEFAULT_MAX_VISIBLE,
     )
     import report_html as report_builder
+    import event_annotations
+    import event_detect_dialog
     from selftest_convert import (
         _csv_first_cells,
         _linear_expected,
@@ -266,6 +268,8 @@ except ImportError:  # 作为包导入（gui.main）时
         WORKSPACE_DEFAULT_MAX_VISIBLE,
     )
     from gui import report_html as report_builder
+    from gui import event_annotations
+    from gui import event_detect_dialog
     from gui.selftest_convert import (
         _csv_first_cells,
         _linear_expected,
@@ -703,6 +707,7 @@ class MainWindow(QMainWindow):
         self._build_compat_mirrors()
         self._build_signal_tree_shared()
         self._build_central()
+        self._init_event_annotations()
         self._build_settings_drawer()
         self._build_command_menus()
         self.toast = ui_kit.ToastBanner(self)
@@ -847,6 +852,255 @@ class MainWindow(QMainWindow):
         self._menu_open_config_dir_preset = self._menu_manage_presets.addAction("打开配置目录")
         self._menu_open_config_dir_preset.triggered.connect(lambda _c=False: self.open_config_dir())
 
+    # ----------------------------------------------- 事件标注 / 事件检索 ----
+    def _init_event_annotations(self) -> None:
+        """安装事件标注数据层与时间轴覆盖层（在预览工作区创建后调用）。"""
+        self.annotation_store = event_annotations.AnnotationStore()
+        self.annotation_overlay = event_annotations.AnnotationOverlay(
+            self.preview_workspace.canvas, self.annotation_store
+        )
+        self.annotation_overlay.annotation_activated.connect(self._on_annotation_activated)
+
+    def _on_annotation_activated(self, annotation) -> None:
+        self._focus_time_range(annotation.start, annotation.end, highlight=True)
+
+    def _focus_time_range(
+        self, start: float, end: float | None = None, *, highlight: bool = True
+    ) -> bool:
+        """把时间窗缩放到可见范围，并可选地用覆盖层高亮该区间。"""
+        ws = getattr(self, "preview_workspace", None)
+        session = self._active_plot_session()
+        if ws is None or session is None or not ws.has_data():
+            return False
+        try:
+            a = float(start)
+            b = float(end if end is not None else start)
+        except (TypeError, ValueError):
+            return False
+        if not (math.isfinite(a) and math.isfinite(b)):
+            return False
+        if b < a:
+            a, b = b, a
+        try:
+            bounds = session.time_bounds() or {}
+            t_min = float(bounds.get("t_min", a))
+            t_max = float(bounds.get("t_max", b))
+        except Exception:  # noqa: BLE001
+            t_min, t_max = a, b
+        if not (math.isfinite(t_min) and math.isfinite(t_max)) or t_max <= t_min:
+            t_min, t_max = a, max(b, a + 1e-9)
+        span = max(t_max - t_min, 1e-12)
+        margin = max((b - a) * 0.15, span * 0.003)
+        lo = max(t_min, a - margin)
+        hi = min(t_max, b + margin)
+        if hi <= lo:
+            lo, hi = t_min, t_max
+        try:
+            if self._workspace_mode != "preview":
+                self.switch_workspace("preview", animate=False)
+            ws.canvas.set_view_window(lo, hi, coarse=True)
+        except Exception as exc:  # noqa: BLE001
+            self._notify(
+                i18n.tr("无法定位到所选区间：{exc}").format(exc=exc),
+                level="warning",
+            )
+            return False
+        overlay = getattr(self, "annotation_overlay", None)
+        if overlay is not None:
+            if highlight:
+                overlay.set_highlight(a, b)
+            else:
+                overlay.clear_highlight()
+        return True
+
+    def build_event_search_dialog(self):
+        """创建（但不显示）事件检索对话框；无活动会话时返回 None。"""
+        session = self._active_plot_session()
+        if session is None:
+            return None
+        ws = self.preview_workspace
+        preferred = None
+        try:
+            keys = list(ws.canvas.keys())
+            preferred = str(keys[0]) if keys else None
+        except Exception:  # noqa: BLE001
+            pass
+        return event_detect_dialog.EventSearchDialog(
+            session,
+            self,
+            annotation_store=self.annotation_store,
+            current_window=ws.current_view_window(),
+            preferred_signal=preferred,
+            quiet_dialogs=self.quiet_dialogs,
+        )
+
+    def open_event_search_dialog(self) -> None:
+        ws = getattr(self, "preview_workspace", None)
+        if (
+            ws is None or not ws.has_data()
+            or self._active_plot_session() is None
+        ):
+            self._notify(
+                i18n.tr("请先加载波形数据后再检索事件"),
+                level="warning", toast=True,
+            )
+            return
+        if self.quiet_dialogs:
+            return
+        dlg = self.build_event_search_dialog()
+        if dlg is None:
+            return
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted and dlg.chosen_event:
+                event = dlg.chosen_event
+                self._focus_time_range(
+                    float(event["start"]), float(event["end"]), highlight=True
+                )
+        finally:
+            dlg.deleteLater()
+
+    def _annotation_default_range(self) -> tuple[float, float]:
+        """优先采用 A/B 游标区间，其次当前视口；没有数据时返回 (0, 0)。"""
+        ws = getattr(self, "preview_workspace", None)
+        if ws is None or not ws.has_data():
+            return (0.0, 0.0)
+        try:
+            a = getattr(ws.canvas, "_cursor_a", None)
+            b = getattr(ws.canvas, "_cursor_b", None)
+            if a is not None and b is not None:
+                a = float(a)
+                b = float(b)
+                if math.isfinite(a) and math.isfinite(b) and a != b:
+                    return (min(a, b), max(a, b))
+        except (TypeError, ValueError):
+            pass
+        try:
+            window = ws.current_view_window()
+            if window is not None and len(window) >= 2:
+                a = float(window[0])
+                b = float(window[1])
+                if math.isfinite(a) and math.isfinite(b) and a != b:
+                    return (min(a, b), max(a, b))
+        except (TypeError, ValueError):
+            pass
+        return (0.0, 0.0)
+
+    def build_annotations_dialog(self):
+        return event_annotations.AnnotationManagerDialog(
+            self.annotation_store,
+            self,
+            default_range=self._annotation_default_range(),
+            quiet_dialogs=self.quiet_dialogs,
+        )
+
+    def open_annotations_dialog(self) -> None:
+        if self.quiet_dialogs:
+            return
+        dlg = self.build_annotations_dialog()
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted and dlg.chosen_annotation:
+                annotation = dlg.chosen_annotation
+                self._focus_time_range(annotation.start, annotation.end, highlight=True)
+        finally:
+            dlg.deleteLater()
+
+    def add_annotation_dialog(self) -> None:
+        ws = getattr(self, "preview_workspace", None)
+        if ws is None or not ws.has_data():
+            self._notify(
+                i18n.tr("请先加载波形数据后再添加事件标注"),
+                level="warning", toast=True,
+            )
+            return
+        if self.quiet_dialogs:
+            return
+        start, end = self._annotation_default_range()
+        dlg = event_annotations.AnnotationEditDialog(self, start=start, end=end)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        annotation = dlg.annotation()
+        if annotation is None:
+            return
+        try:
+            self.annotation_store.add(annotation)
+        except ValueError as exc:
+            self._notify(str(exc), level="error", toast=True)
+            return
+        overlay = getattr(self, "annotation_overlay", None)
+        if overlay is not None:
+            overlay.set_highlight(annotation.start, annotation.end)
+        self._notify(
+            i18n.tr("已添加事件标注：{label}").format(
+                label=annotation.display_label
+            ),
+            level="success", toast=True,
+        )
+
+    # ------------------------------------------------ .fbc 工程最近列表 ----
+    def open_fbc_project_dialog(self) -> None:
+        start_dir = self._pref_dir("last_fbc_dir", self._pref_dir("last_blf_dir", ""))
+        path, _filter = QFileDialog.getOpenFileName(
+            self, i18n.tr("打开工程文件"), start_dir,
+            i18n.tr("Fast BLF 工程 (*.fbc)"),
+        )
+        if path:
+            self.open_fbc_project(path)
+
+    def save_fbc_project_as(self) -> Path | None:
+        return self.save_fbc_project(force_dialog=True)
+
+    def _recent_fbc_paths(self) -> list[str]:
+        raw = self._ui_prefs.get("recent_fbc_paths")
+        if not isinstance(raw, list):
+            return []
+        paths: list[str] = []
+        for item in raw:
+            if isinstance(item, str) and item.strip() and item not in paths:
+                paths.append(item)
+        return paths[:8]
+
+    def _remember_recent_fbc(self, path: str) -> None:
+        try:
+            resolved = str(Path(path).resolve())
+        except (OSError, RuntimeError):
+            resolved = str(path)
+        items = [
+            p for p in self._recent_fbc_paths()
+            if os.path.normcase(p) != os.path.normcase(resolved)
+        ]
+        items.insert(0, resolved)
+        items = items[:8]
+        self._ui_prefs["recent_fbc_paths"] = items
+        theme_tokens.save_ui_prefs({"recent_fbc_paths": items})
+        self._rebuild_recent_fbc_menu()
+
+    def _clear_recent_fbc(self) -> None:
+        self._ui_prefs["recent_fbc_paths"] = []
+        theme_tokens.save_ui_prefs({"recent_fbc_paths": []})
+        self._rebuild_recent_fbc_menu()
+
+    def _rebuild_recent_fbc_menu(self) -> None:
+        menu = getattr(self, "_menu_recent_fbc", None)
+        if menu is None:
+            return
+        menu.clear()
+        paths = self._recent_fbc_paths()
+        if not paths:
+            empty = menu.addAction(i18n.tr("暂无最近工程"))
+            empty.setEnabled(False)
+            return
+        for path in paths:
+            action = menu.addAction(Path(path).name)
+            action.setToolTip(path)
+            action.setStatusTip(path)
+            action.setProperty("i18nSkip", True)
+            action.triggered.connect(
+                lambda _checked=False, target=path: self.open_fbc_project(target)
+            )
+        menu.addSeparator()
+        clear_action = menu.addAction(i18n.tr("清除最近工程"))
+        clear_action.triggered.connect(self._clear_recent_fbc)
+
     def _build_command_menus(self) -> None:
         """顶部常驻商业化菜单栏：8 大任务分类，全面复用现有 QAction 与业务逻辑。"""
         bar = self.menuBar()
@@ -886,6 +1140,20 @@ class MainWindow(QMainWindow):
         file_menu = bar.addMenu("文件")
         self._top_menu_file = file_menu
         file_menu.addAction(self.act_add_blf)
+        file_menu.addSeparator()
+        self._menu_open_fbc = command(
+            file_menu, "打开工程…", self.open_fbc_project_dialog, ("Ctrl+Shift+O",),
+            icon_name="folder-open",
+        )
+        self._menu_save_fbc = command(
+            file_menu, "保存工程", self.save_fbc_project, ("Ctrl+Shift+S",), icon_name="save"
+        )
+        self._menu_save_fbc_as = command(
+            file_menu, "工程另存为…", self.save_fbc_project_as, icon_name="file"
+        )
+        self._menu_recent_fbc = file_menu.addMenu("最近工程")
+        self._menu_recent_fbc.aboutToShow.connect(self._rebuild_recent_fbc_menu)
+        self._rebuild_recent_fbc_menu()
         file_menu.addSeparator()
         file_menu.addMenu(self._blf_sort_menu)
         self._menu_remove_file = command(
@@ -980,6 +1248,18 @@ class MainWindow(QMainWindow):
 
         self._menu_stats = command(
             analysis_menu, "信号统计分析…", self.open_signal_stats_dialog, icon_name="table"
+        )
+        self._menu_event_search = command(
+            analysis_menu, "事件检索…", self.open_event_search_dialog, icon_name="search"
+        )
+        self._menu_annotations = analysis_menu.addMenu("事件标注")
+        self._menu_annotation_add = command(
+            self._menu_annotations, "添加事件标注…", self.add_annotation_dialog,
+            icon_name="bookmark",
+        )
+        self._menu_annotation_manage = command(
+            self._menu_annotations, "管理事件标注…", self.open_annotations_dialog,
+            icon_name="list",
         )
 
         self._menu_ref_lines_sub = analysis_menu.addMenu("参考线")
@@ -4752,6 +5032,12 @@ class MainWindow(QMainWindow):
     def clear_files(self) -> None:
         if self._is_export_or_preview_busy():
             return
+        annotation_store = getattr(self, "annotation_store", None)
+        if annotation_store is not None:
+            annotation_store.clear()
+        annotation_overlay = getattr(self, "annotation_overlay", None)
+        if annotation_overlay is not None:
+            annotation_overlay.clear_highlight()
         prev_paths = [e.path for e in self.entries]
         if self._is_blf_scanning():
             self.stop_parse_blf(silent=True)
@@ -9495,6 +9781,10 @@ class MainWindow(QMainWindow):
             "dbc_by_channel": self._merged_dbc_map(),
             "channel_summary": dict(self.channel_summary or {}),
             "time_format": time_format,
+            "annotations": (
+                self.annotation_store.to_report()
+                if hasattr(self, "annotation_store") else []
+            ),
         }
 
     def _on_plot_ok(self, report: dict) -> None:
@@ -9661,6 +9951,9 @@ class MainWindow(QMainWindow):
             self._finish_plot_failed(f"预览工作区载入失败：{type(exc).__name__}: {exc}")
             return
         self._last_preview_config = config
+        annotation_overlay = getattr(self, "annotation_overlay", None)
+        if annotation_overlay is not None:
+            annotation_overlay.clear_highlight()
         self._preview_view_settings = self.preview_workspace.plot_settings()
         # 画布与信号树对账：若画布已绘制普通曲线而树勾选为空（如恢复竞态或空选兜底），同步回信号树与 _selected_order
         canvas_plain_keys = [k for k in self.preview_workspace.canvas.keys() if not str(k).startswith("calc/")]
@@ -9708,6 +10001,9 @@ class MainWindow(QMainWindow):
             report, time_format=time_format,
             settings=view_settings, on_refetch=self._refetch_preview,
         )
+        annotation_overlay = getattr(self, "annotation_overlay", None)
+        if annotation_overlay is not None:
+            annotation_overlay.clear_highlight()
         self._preview_view_settings = self.preview_workspace.plot_settings()
         if self._workspace_mode != "preview":
             self.switch_workspace("preview", animate=True)
@@ -10113,16 +10409,22 @@ class MainWindow(QMainWindow):
         self.external_data_panel.refresh(self.external_sources.list_sources())
         return ok
 
-    def save_fbc_project(self, path: str | None = None) -> Path | None:
-        target = path or self.current_fbc_path
+    def save_fbc_project(
+        self, path: str | None = None, *, force_dialog: bool = False
+    ) -> Path | None:
+        target = None if force_dialog else (path or self.current_fbc_path)
         if not target:
-            start_dir = self._pref_dir("last_blf_dir", "")
+            start_dir = self._pref_dir("last_fbc_dir", self._pref_dir("last_blf_dir", ""))
             picked, _f = QFileDialog.getSaveFileName(
-                self, "保存工程文件 (.fbc)", start_dir, "Fast BLF 工程 (*.fbc)"
+                self, i18n.tr("保存工程文件 (.fbc)"), start_dir,
+                i18n.tr("Fast BLF 工程 (*.fbc)"),
             )
             if not picked:
                 return None
-            target = picked if picked.lower().endswith(".fbc") else (picked + ".fbc")
+            target = picked
+        target = str(target)
+        if not target.lower().endswith(".fbc"):
+            target += ".fbc"
         ws = getattr(self, "preview_workspace", None)
         computed_dicts = [s.to_dict() for s in ws.computed_specs()] if ws is not None else []
         view_state = ws.plot_settings() if ws is not None else {}
@@ -10148,10 +10450,13 @@ class MainWindow(QMainWindow):
             variables=[],
             reference_lines=list(view_state.get("ref_lines") or []),
             view_state=view_state,
+            annotations=self.annotation_store.to_payload(),
             app_version=core.version(),
         )
         saved = project_session.save_fbc_project(target, payload)
         self.current_fbc_path = str(saved)
+        self._remember_dir("last_fbc_dir", str(saved))
+        self._remember_recent_fbc(saved)
         self._notify(f"工程已保存：{saved.name}", level="success", toast=True)
         return saved
 
@@ -10183,6 +10488,14 @@ class MainWindow(QMainWindow):
             )
             self.external_sources.add_or_update(rec, session=self._active_plot_session())
         self.external_data_panel.refresh(self.external_sources.list_sources())
+        self.annotation_store.load_payload(
+            list(loaded["project"].get("annotations") or [])
+        )
+        annotation_overlay = getattr(self, "annotation_overlay", None)
+        if annotation_overlay is not None:
+            annotation_overlay.clear_highlight()
+        self._remember_dir("last_fbc_dir", str(loaded["project_path"]))
+        self._remember_recent_fbc(str(loaded["project_path"]))
         if loaded["missing"]:
             self._notify(
                 f"工程已打开，但有 {len(loaded['missing'])} 个源文件缺失，请重新定位后保存",

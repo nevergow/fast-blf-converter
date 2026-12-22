@@ -15,6 +15,7 @@ from __future__ import annotations
 import datetime as _dt
 import hashlib
 import json
+import math
 import os
 import tempfile
 from pathlib import Path
@@ -39,6 +40,7 @@ _ALLOWED_FBC_KEYS = {
     "variables",
     "reference_lines",
     "view_state",
+    "annotations",
 }
 
 
@@ -134,6 +136,37 @@ def validate_fbc_project(obj: Any) -> dict[str, Any]:
     for bad_key in ("samples", "frames", "raw_times", "raw_values"):
         if bad_key in obj["view_state"]:
             raise CliError(ERR_BAD_ARGS, f".fbc 禁止内嵌原始波形数组字段：{bad_key}")
+    annotations = obj.get("annotations")
+    if annotations is not None:
+        if not isinstance(annotations, list):
+            raise CliError(ERR_BAD_ARGS, ".fbc annotations 必须为数组")
+        if len(annotations) > 2000:
+            raise CliError(ERR_BAD_ARGS, ".fbc annotations 数量不能超过 2000")
+        for index, item in enumerate(annotations):
+            if not isinstance(item, dict):
+                raise CliError(ERR_BAD_ARGS, f".fbc annotations[{index}] 必须为对象")
+            for key in ("start", "end"):
+                value = item.get(key)
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(float(value))
+                ):
+                    raise CliError(
+                        ERR_BAD_ARGS,
+                        f".fbc annotations[{index}].{key} 必须为有限数字",
+                    )
+            if float(item["end"]) < float(item["start"]):
+                raise CliError(
+                    ERR_BAD_ARGS,
+                    f".fbc annotations[{index}] 的结束时间不能早于开始时间",
+                )
+            for key in ("label", "note", "color", "id"):
+                if key in item and not isinstance(item[key], str):
+                    raise CliError(
+                        ERR_BAD_ARGS,
+                        f".fbc annotations[{index}].{key} 必须为字符串",
+                    )
     return obj
 
 
@@ -147,9 +180,10 @@ def build_fbc_project(
     variables: list[dict[str, Any]],
     reference_lines: list[dict[str, Any]],
     view_state: dict[str, Any],
+    annotations: list[dict[str, Any]] | None = None,
     mapping_snapshot: dict[str, Any] | None = None,
     name: str | None = None,
-    app_version: str = "2.0.1",
+    app_version: str = "2.0.2",
     created_at: str | None = None,
 ) -> dict[str, Any]:
     """Assemble a schema-valid `.fbc` project payload with relative paths and file fingerprints."""
@@ -201,6 +235,7 @@ def build_fbc_project(
         "variables": list(variables or []),
         "reference_lines": list(reference_lines or []),
         "view_state": dict(view_state or {}),
+        "annotations": list(annotations or []),
     }
     return validate_fbc_project(payload)
 

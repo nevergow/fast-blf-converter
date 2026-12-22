@@ -93,6 +93,24 @@
       "maxItems": 256,
       "items": { "type": "object" }
     },
+    "annotations": {
+      "type": "array",
+      "maxItems": 2000,
+      "items": {
+        "type": "object",
+        "required": ["start", "end"],
+        "additionalProperties": true,
+        "properties": {
+          "id": { "type": "string", "maxLength": 64 },
+          "start": { "type": "number" },
+          "end": { "type": "number" },
+          "label": { "type": "string", "maxLength": 120 },
+          "note": { "type": "string", "maxLength": 2000 },
+          "peak": { "type": ["number", "null"] },
+          "color": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" }
+        }
+      }
+    },
     "view_state": {
       "type": "object",
       "additionalProperties": true,
