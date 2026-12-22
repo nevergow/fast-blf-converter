@@ -177,4 +177,8 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
   - `gui/plot_live_readouts.py` 取消末列强制拉伸（`setStretchLastSection(False)`）、为表头增加列分隔线、支持双击表头自适应宽度及 `ui_prefs.v1`（`live_readout_col_widths`）持久化；新增 `btn_popout` 与浮动模式（解除 126px 固定高）。
   - `gui/plot_view.py` 与 `gui/plot_lane_popup.py` 接入 `readout_popover`（`ViewRefFloatingWindow`，默认 760×280，支持八方向缩放、置顶、关闭自动回到底部）。
   - 新增 `tests/test_u5_live_readouts.py`；验证门禁 `sol-u5-live-readouts/run-frtl8eoe`（Pytest 172/172、Acceptance 56/56、selftest / selftest-plot、Git guard 全通过）。
-  - **专项 UI 体验修复 U1–U5 全部验收完成**；下一步进入阶段 A 的 **N2（AI v2 数据查询与基础工具链）**。
+  - **专项 UI 体验修复 U1–U5 全部验收完成**。
+- **N2 共享 v2 请求/响应服务与 inspect 低 Token 升级**（接续 commit `5af9a21`）：
+  - Rust 内核：`crates/fast_blf_core/Cargo.toml` 声明 `regex = "1"`；`decoder.rs` 与 `lib.rs` 为 `SignalPlan` 提取 DBC `CM_ SG_` 注释并在 `scan()` / `parse_dbc()` 按需导出，同时暴露 `compute_source_identity`（复用 `frame_cache::compute_cache_key`）与线性时间 `regex_match_indices`（256 字节模式上限 + 1 MiB DFA 预算）。
+  - Python v2 服务：`cli/v2_schema.py`（包络、错误码映射、64 KiB 紧凑预算、窗口时间换算）、`cli/v2_context.py`（`ContextManifest` 与 NDJSON 片段原子持久化及 `STALE_CONTEXT` 校验）、`cli/v2_inspect.py`（全量 DBC+观测目录合并、`\d+ → {N}` 同单位跨报文 `count >= 3` 折叠、5 维度 AND 筛选、按需字段与 512/64 截断传播）、`cli/v2_service.py`（统一服务入口）及 `cli/main.py`（`--schema-version 2.0`、`--request`、结构化解析错误、保留 v1.0 兼容）。
+  - 新增 `tests/test_n2_v2_inspect.py`（5/5，通过 `ai_interface_v2.schema.json` Draft 2020-12 校验）；全量回归 Rust 203/203、Pytest 177/177、Acceptance 56/56、`--selftest` / `--selftest-plot` 全通过；下一步进入 **N3（filter 精确片段）**。

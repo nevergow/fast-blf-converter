@@ -285,6 +285,8 @@ pub struct SignalPlan {
     pub mux_rule: Option<MuxRule>,
     /// DBC `VAL_` 枚举值描述表（按值升序，供前端/报告可选展示）。
     pub enum_values: Vec<(i64, String)>,
+    /// DBC `CM_ SG_` 信号注释（按需用于 AI v2 inspect `--fields comment`）。
+    pub comment: Option<String>,
 }
 
 impl SignalPlan {
@@ -1029,6 +1031,10 @@ fn convert_signal(
     };
 
     let enum_values = enum_index.values_for_signal(message_id, &sig.name);
+    let comment = dbc
+        .signal_comment(message_id, &sig.name)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     SignalPlan {
         name: sig.name.clone(),
@@ -1044,6 +1050,7 @@ fn convert_signal(
         max,
         mux_rule,
         enum_values,
+        comment,
     }
 }
 

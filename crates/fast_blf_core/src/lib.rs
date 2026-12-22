@@ -856,6 +856,7 @@ pub fn scan<'py>(
                         set_optional_number(py, &signal_dict, "min", signal.min)?;
                         set_optional_number(py, &signal_dict, "max", signal.max)?;
                         set_enum_values(py, &signal_dict, &signal.enum_values)?;
+                        set_optional_comment(&signal_dict, signal.comment.as_deref())?;
                         signals_list.append(signal_dict)?;
                     }
                 }
@@ -943,6 +944,7 @@ pub fn scan<'py>(
                 set_optional_number(py, &signal_dict, "min", signal.min)?;
                 set_optional_number(py, &signal_dict, "max", signal.max)?;
                 set_enum_values(py, &signal_dict, &signal.enum_values)?;
+                set_optional_comment(&signal_dict, signal.comment.as_deref())?;
                 signals_list.append(signal_dict)?;
             }
             msg_dict.set_item("signals", signals_list)?;
@@ -1033,6 +1035,7 @@ pub fn parse_dbc<'py>(
                     set_optional_number(py, &signal_dict, "min", signal.min)?;
                     set_optional_number(py, &signal_dict, "max", signal.max)?;
                     set_enum_values(py, &signal_dict, &signal.enum_values)?;
+                    set_optional_comment(&signal_dict, signal.comment.as_deref())?;
                     signals_list.append(signal_dict)?;
                 }
                 message_dict.set_item("signals", signals_list)?;
@@ -1057,6 +1060,19 @@ fn set_optional_number(
         Some(number) if number.is_finite() => dict.set_item(key, number),
         _ => dict.set_item(key, py.None()),
     }
+}
+
+/// 当信号包含 DBC `CM_ SG_` 注释时将其写入 `comment`。
+fn set_optional_comment(
+    dict: &Bound<'_, PyDict>,
+    comment: Option<&str>,
+) -> PyResult<()> {
+    if let Some(text) = comment {
+        if !text.is_empty() {
+            dict.set_item("comment", text)?;
+        }
+    }
+    Ok(())
 }
 
 /// 当信号包含 DBC `VAL_` 枚举映射时将其序列化为 `enum_values: dict[int, str]`。
@@ -2023,6 +2039,42 @@ pub fn open_plot_session(
     Ok(session)
 }
 
+/// N2：复用原生 `frame_cache::compute_cache_key` 计算数据源稳定 64 位 SHA-256 身份哈希。
+#[pyfunction]
+pub fn compute_source_identity(
+    blf_paths: Vec<String>,
+    dbc_by_channel: HashMap<u32, String>,
+) -> PyResult<String> {
+    let paths: Vec<PathBuf> = blf_paths.into_iter().map(PathBuf::from).collect();
+    let mut dbc_map: BTreeMap<u32, PathBuf> = BTreeMap::new();
+    for (ch, p) in dbc_by_channel {
+        dbc_map.insert(ch, PathBuf::from(p));
+    }
+    frame_cache::compute_cache_key(&paths, &dbc_map).map_err(PyErr::from)
+}
+
+/// N2：使用 Rust 线性时间 `regex` 引擎（无回溯爆炸）匹配候选字符串，返回命中下标。
+#[pyfunction]
+pub fn regex_match_indices(pattern: &str, candidates: Vec<String>) -> PyResult<Vec<usize>> {
+    if pattern.len() > 256 {
+        return Err(PyErr::from(CoreError::bad_config(
+            "正则表达式长度超过 256 字节上限",
+        )));
+    }
+    let re = regex::RegexBuilder::new(pattern)
+        .size_limit(1 << 20)
+        .dfa_size_limit(1 << 20)
+        .build()
+        .map_err(|err| PyErr::from(CoreError::bad_config(format!("非法正则表达式：{err}"))))?;
+    let mut matched = Vec::new();
+    for (idx, text) in candidates.iter().enumerate() {
+        if re.is_match(text) {
+            matched.push(idx);
+        }
+    }
+    Ok(matched)
+}
+
 #[pymodule]
 fn fast_blf_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // A6：模块初始化即安装 panic hook；log_path 未配置时只保留原 stderr 行为。
@@ -2033,6 +2085,8 @@ fn fast_blf_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(convert, m)?)?;
     m.add_function(wrap_pyfunction!(series_for_plot, m)?)?;
     m.add_function(wrap_pyfunction!(open_plot_session, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_source_identity, m)?)?;
+    m.add_function(wrap_pyfunction!(regex_match_indices, m)?)?;
     m.add_class::<decoder::cancel::CancelToken>()?;
     m.add("CoreError", m.py().get_type::<CoreErrorPy>())?;
     Ok(())

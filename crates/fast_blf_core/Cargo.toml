@@ -40,6 +40,8 @@ thiserror = "2"
 chrono = "0.4"
 # Step 9：DBC 预规范化（GBK/GB18030 解码），纯 Rust 无 C 依赖。
 encoding_rs = "0.8"
+# N2：AI v2 inspect --regex 线性时间无回溯正则匹配（已在 Cargo.lock 解析）。
+regex = "1"
 
 [dev-dependencies]
 tempfile = "3"

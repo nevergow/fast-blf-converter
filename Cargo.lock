@@ -667,6 +667,7 @@ dependencies = [
  "polars",
  "pyo3",
  "rayon",
+ "regex",
  "rust_xlsxwriter",
  "serde",
  "serde_json",

@@ -19,13 +19,84 @@ from cli.schema import (
     CliError,
     dumps_compact,
 )
+from cli.v2_schema import SCHEMA_VERSION_V2, V2_COMMANDS, v2_error_payload
+from cli.v2_service import execute_v2_request, load_v2_request_json
 
 
-def _add_common_source_args(parser: argparse.ArgumentParser, *, dbc_required: bool = False) -> None:
+class _ArgParseError(Exception):
+    """Raised in v2 CLI mode so argument parse errors emit structured v2 JSON."""
+
+
+class _CliArgumentParser(argparse.ArgumentParser):
+    _raise_on_error: bool = False
+
+    def error(self, message: str) -> None:  # type: ignore[override]
+        if self._raise_on_error:
+            raise _ArgParseError(message)
+        super().error(message)
+
+
+def _set_parser_raise_mode(parser: argparse.ArgumentParser, enabled: bool) -> None:
+    if isinstance(parser, _CliArgumentParser):
+        parser._raise_on_error = enabled
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for sub_p in action.choices.values():
+                _set_parser_raise_mode(sub_p, enabled)
+
+
+def _detect_v2_argv(argv: Sequence[str]) -> tuple[bool, str | None]:
+    tokens = list(argv)
+    if "-h" in tokens or "--help" in tokens:
+        return False, None
+    cmd_hint: str | None = None
+    for tok in tokens:
+        if not tok.startswith("-"):
+            if tok == "pipeline":
+                cmd_hint = "run"
+            elif tok in V2_COMMANDS:
+                cmd_hint = tok
+            break
+    is_v2 = False
+    for idx, tok in enumerate(tokens):
+        if tok == "--schema-version" and idx + 1 < len(tokens) and tokens[idx + 1] == SCHEMA_VERSION_V2:
+            is_v2 = True
+        elif tok == f"--schema-version={SCHEMA_VERSION_V2}":
+            is_v2 = True
+        elif tok == "--request" or tok.startswith("--request="):
+            is_v2 = True
+    return is_v2, cmd_hint
+
+
+def _parse_v2_dbc_raw_map(specs: list[str] | None) -> dict[str, str]:
+    """Parse repeatable `[CH:]PATH` CLI args into `$defs/Source.dbc_by_channel` string map."""
+    out: dict[str, str] = {}
+    for raw in specs or []:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        ch_str = "1"
+        path_str = text
+        if ":" in text:
+            left, right = text.split(":", 1)
+            if left.strip().isdigit() and right.strip():
+                ch_str = str(int(left.strip()))
+                path_str = right.strip()
+        out[ch_str] = path_str
+    return out
+
+
+def _add_common_source_args(
+    parser: argparse.ArgumentParser,
+    *,
+    dbc_required: bool = False,
+    blf_required: bool = True,
+) -> None:
     parser.add_argument(
         "--blf",
         action="append",
-        required=True,
+        required=blf_required,
+        default=[],
         metavar="PATH",
         help="Path to BLF/MDF/DAT log file (repeatable).",
     )
@@ -44,8 +115,39 @@ def _add_common_source_args(parser: argparse.ArgumentParser, *, dbc_required: bo
     )
 
 
+def _add_v2_envelope_args(parser: argparse.ArgumentParser, *, default_version: str = "1.0") -> None:
+    parser.add_argument(
+        "--schema-version",
+        default=default_version,
+        choices=["1.0", "2.0"],
+        help=f"Output/request schema version (default {default_version}).",
+    )
+    parser.add_argument(
+        "--request",
+        default="",
+        metavar="PATH|-",
+        help="Load v2.0 JSON request from file path or '-' for stdin (mutually exclusive with individual flags).",
+    )
+    parser.add_argument(
+        "--workspace",
+        default="",
+        metavar="DIR",
+        help="Workspace directory for v2.0 context manifests and artifacts (default ./.fblf-ai).",
+    )
+    parser.add_argument(
+        "--ref-id",
+        default="",
+        help="Persisted v2.0 context reference ID (must be paired with --ref-path).",
+    )
+    parser.add_argument(
+        "--ref-path",
+        default="",
+        help="Persisted v2.0 context manifest path (must be paired with --ref-id).",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _CliArgumentParser(
         prog="fast-blf-cli",
         description="Headless, low-token CAN/BLF/INCA analysis CLI for AI Agents and automation.",
     )
@@ -55,7 +157,8 @@ def build_parser() -> argparse.ArgumentParser:
         "inspect",
         help="Inspect log metadata, channels, frame counts, and DBC signals/units/enums.",
     )
-    _add_common_source_args(p_inspect, dbc_required=False)
+    _add_common_source_args(p_inspect, dbc_required=False, blf_required=False)
+    _add_v2_envelope_args(p_inspect, default_version="1.0")
     p_inspect.add_argument(
         "--keyword",
         default="",
@@ -67,10 +170,47 @@ def build_parser() -> argparse.ArgumentParser:
         help="Only return signals belonging to messages with observed frames > 0.",
     )
     p_inspect.add_argument(
+        "--has-data",
+        action="store_true",
+        help="[v2.0] Filter to signals whose message has observed frames > 0.",
+    )
+    p_inspect.add_argument(
+        "--regex",
+        default="",
+        help="[v2.0] Filter signals by safe linear-time Rust regex on name or canonical key.",
+    )
+    p_inspect.add_argument(
+        "--glob",
+        default="",
+        help="[v2.0] Filter signals by * / ? glob pattern on name or canonical key.",
+    )
+    p_inspect.add_argument(
+        "--query",
+        default="",
+        help="[v2.0] Filter signals by fuzzy keyword query (name, message, frame_id, unit).",
+    )
+    p_inspect.add_argument(
+        "--message",
+        default="",
+        help="[v2.0] Filter signals by exact message name.",
+    )
+    p_inspect.add_argument(
+        "--fields",
+        action="append",
+        default=[],
+        help="[v2.0] Signal fields to include (comma-separated or repeatable; default name,unit,message).",
+    )
+    p_inspect.add_argument(
         "--limit",
         type=int,
-        default=DEFAULT_INSPECT_LIMIT,
-        help=f"Maximum signals to return (default {DEFAULT_INSPECT_LIMIT}).",
+        default=None,
+        help=f"Maximum entries/signals to return (v1 default {DEFAULT_INSPECT_LIMIT}, v2 default 30, max 200).",
+    )
+    p_inspect.add_argument(
+        "--offset",
+        type=int,
+        default=None,
+        help="[v2.0] Pagination offset (default 0).",
     )
 
     for cmd_name, cmd_help, require_expr in (
@@ -151,10 +291,107 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_v2_context_from_args(args: argparse.Namespace) -> dict[str, object]:
+    ref_id = str(getattr(args, "ref_id", "") or "").strip()
+    ref_path = str(getattr(args, "ref_path", "") or "").strip()
+    blf_list = list(getattr(args, "blf", None) or [])
+    dbc_list = list(getattr(args, "dbc", None) or [])
+    if ref_id or ref_path:
+        if not (ref_id and ref_path):
+            raise CliError(ERR_BAD_ARGS, "Both --ref-id and --ref-path must be provided together")
+        if blf_list or dbc_list:
+            raise CliError(ERR_BAD_ARGS, "Cannot combine --ref-id/--ref-path with --blf/--dbc")
+        return {"ref": {"id": ref_id, "path": ref_path}}
+    if not blf_list:
+        raise CliError(ERR_BAD_ARGS, "At least one --blf path (or --ref-id/--ref-path) is required")
+    return {
+        "source": {
+            "blf_paths": blf_list,
+            "dbc_by_channel": _parse_v2_dbc_raw_map(dbc_list),
+        }
+    }
+
+
+def _build_v2_inspect_request(args: argparse.Namespace) -> dict[str, object]:
+    if args.request:
+        conflict = any(
+            [
+                bool(args.blf),
+                bool(args.dbc),
+                bool(args.ref_id),
+                bool(args.ref_path),
+                bool(args.has_data),
+                bool(args.only_active),
+                bool(args.regex),
+                bool(args.glob),
+                bool(args.query),
+                bool(args.keyword),
+                bool(args.message),
+                bool(args.fields),
+                args.limit is not None,
+                args.offset is not None,
+            ]
+        )
+        if conflict:
+            raise CliError(ERR_BAD_ARGS, "--request cannot be combined with individual source/filter flags")
+        req = load_v2_request_json(args.request)
+        if req.get("command") != "inspect":
+            raise CliError(
+                ERR_BAD_ARGS,
+                f"Request command mismatch: expected 'inspect', got {req.get('command')!r}",
+            )
+        if args.workspace and "workspace" not in req:
+            req["workspace"] = args.workspace
+        return req
+
+    params: dict[str, object] = {}
+    if args.has_data or args.only_active:
+        params["has_data"] = True
+    if args.regex:
+        params["regex"] = args.regex
+    if args.glob:
+        params["glob"] = args.glob
+    query_val = args.query or args.keyword
+    if query_val:
+        params["query"] = query_val
+    if args.message:
+        params["message"] = args.message
+    if args.fields:
+        flat_fields: list[str] = []
+        for entry in args.fields:
+            for part in str(entry).split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    flat_fields.append(cleaned)
+        if flat_fields:
+            params["fields"] = flat_fields
+    if args.limit is not None:
+        params["limit"] = args.limit
+    if args.offset is not None:
+        params["offset"] = args.offset
+
+    req_obj: dict[str, object] = {
+        "schema_version": SCHEMA_VERSION_V2,
+        "command": "inspect",
+        "context": _build_v2_context_from_args(args),
+        "params": params,
+    }
+    if args.workspace:
+        req_obj["workspace"] = args.workspace
+    return req_obj
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    is_v2_mode, v2_cmd_hint = _detect_v2_argv(raw_argv)
     parser = build_parser()
+    _set_parser_raise_mode(parser, is_v2_mode)
     try:
-        args = parser.parse_args(list(argv) if argv is not None else None)
+        args = parser.parse_args(raw_argv)
+    except _ArgParseError as exc:
+        err = CliError(ERR_BAD_ARGS, str(exc))
+        sys.stdout.write(dumps_compact(v2_error_payload(err, command=v2_cmd_hint), pretty="--pretty" in raw_argv) + "\n")
+        return err.exit_code
     except SystemExit as exc:
         return int(exc.code or 0)
 
@@ -164,15 +401,23 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         return serve_stdio()
     pretty = bool(getattr(args, "pretty", False))
+    use_v2 = (
+        getattr(args, "schema_version", "1.0") == SCHEMA_VERSION_V2
+        or bool(getattr(args, "request", ""))
+    )
     try:
         if cmd == "inspect":
-            payload = run_inspect(
-                blf_paths=args.blf,
-                dbc_specs=args.dbc,
-                keyword=args.keyword,
-                only_active=args.only_active,
-                limit=args.limit,
-            )
+            if use_v2:
+                req = _build_v2_inspect_request(args)
+                payload = execute_v2_request(req)
+            else:
+                payload = run_inspect(
+                    blf_paths=args.blf,
+                    dbc_specs=args.dbc,
+                    keyword=args.keyword,
+                    only_active=args.only_active,
+                    limit=DEFAULT_INSPECT_LIMIT if args.limit is None else args.limit,
+                )
         elif cmd in ("stats", "eval"):
             payload = run_stats_or_eval(
                 command=cmd,
@@ -235,11 +480,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write(dumps_compact(payload, pretty=pretty) + "\n")
         return 0
     except CliError as exc:
-        sys.stdout.write(dumps_compact(exc.to_payload(command=cmd), pretty=pretty) + "\n")
+        err_payload = v2_error_payload(exc, command=cmd) if use_v2 else exc.to_payload(command=cmd)
+        sys.stdout.write(dumps_compact(err_payload, pretty=pretty) + "\n")
         return exc.exit_code
     except Exception as exc:  # noqa: BLE001
         err = CliError(ERR_INTERNAL, str(exc))
-        sys.stdout.write(dumps_compact(err.to_payload(command=cmd), pretty=pretty) + "\n")
+        err_payload = v2_error_payload(err, command=cmd) if use_v2 else err.to_payload(command=cmd)
+        sys.stdout.write(dumps_compact(err_payload, pretty=pretty) + "\n")
         return err.exit_code
 
 

@@ -3208,6 +3208,7 @@ mod tests {
             max: None,
             mux_rule: None,
             enum_values: Vec::new(),
+            comment: None,
         })
     }
 
@@ -3310,6 +3311,7 @@ mod tests {
             max: None,
             mux_rule: None,
             enum_values: Vec::new(),
+            comment: None,
         });
         let sig_b = Arc::new(SignalPlan {
             name: "SigB".to_string(),
@@ -3325,6 +3327,7 @@ mod tests {
             max: None,
             mux_rule: None,
             enum_values: Vec::new(),
+            comment: None,
         });
         let (built, _) = build_pyramids(
             dir.path(),

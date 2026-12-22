@@ -1485,6 +1485,7 @@ pub fn build_mdf_message_plans(files: &[Mdf3File]) -> Vec<MessagePlan> {
                         max: ch.max,
                         mux_rule: None,
                         enum_values: Vec::new(),
+                        comment: None,
                     });
                 }
             }
