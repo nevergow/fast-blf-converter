@@ -121,7 +121,7 @@
 ### 专项 UI 体验修复（U1–U5，本轮优先穿插完成）
 
 - [x] **U1 Windows 界面显示效果优化。** 新增 `gui/platform_polish.py` 并注册至 `packaging/FastBLFConverter.spec`，接入 `gui/main.py`、`gui/theme_loader.py`、`gui/plot_selected_list.py` 与 `gui/plot_view.py`：Windows 启用 `HighDpiScaleFactorRoundingPolicy.PassThrough`（125%/150%/175% 缩放清晰）、DWM 深/浅色标题栏与 Win11 标题栏/边框底色融合（含全局事件过滤器与主题切换即时刷新）、Segoe UI Variable / Segoe UI + Microsoft YaHei UI 与 Cascadia Mono / Consolas 字体栈及 DirectWrite `PreferVerticalHinting`、全量 Fusion `QPalette` 同步与 Windows 精修 QSS overlay（菜单/下拉/滚动条/字重），同时保持 macOS 原生观感。单测 `tests/test_u1_windows_polish.py`（7/7），回归 `sol-u1-windows-polish/run-cvsssvp5` 全通过。
-- [ ] **U2 图例「信号名 / Y 值」两列列宽可调。** 在图例表头新增可拖拽分隔句柄，支持自由调节「信号名」与「Y 值」列宽（双击复位默认宽度，宽度持久化并在列表重绘时实时生效）。
+- [x] **U2 图例「信号名 / Y 值」两列列宽可调。** 在 `gui/plot_selected_panel.py` 表头新增可拖拽分隔句柄 `_LegendColResizeHandle`（悬停高亮 + `SplitHCursor`），支持自由调节「信号名」与「Y 值」列宽（安全夹紧、双击复位默认、宽度持久化到 `ui_prefs.v1`），并在 `gui/plot_selected_list.py` 委托绘制中严格对齐自定义列宽。单测 `tests/test_u2_legend_columns.py`，回归 `sol-u2-legend-cols/run-mkvg85ep` 全通过。
 - [ ] **U3 弹出窗口均支持调整大小。** 审查并改造项目全部弹出对话框与浮层窗口（含 `ViewRefFloatingWindow`、`CurveStylePopover`、`ViewStylePopover`、`AboutDialog` 及其他固定尺寸弹窗），取消不必要的 `setFixedSize`/`setFixedWidth` 限制，提供尺寸拖拽与合理最小尺寸约束。
 - [ ] **U4 信号标签折叠按钮图标修复。** 补齐 `gui/icons.py` 缺失的 `"chevron-up"`（及顺带补齐 `"check-all"`、`"clear"`、`"more-v"`）矢量图标绘制分支，解决信号标签栏展开时折叠按钮显示为空白正方形的问题。
 - [ ] **U5 实时读数面板支持独立弹出与全列可调列宽。** 为 `LiveReadoutPanel` 增加「弹出 / 收回」按钮，支持弹出可调大小的独立窗口并实时同步游标读数、设为 A/B 与右键操作；取消末列强制拉伸并增加表头列分隔线，确保所有列均可自由拖动调宽且与弹出窗口双向同步。

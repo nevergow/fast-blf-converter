@@ -271,7 +271,7 @@ class _SelectedSignalDelegate(QStyledItemDelegate):
                     painter.drawText(tag_rect, int(Qt.AlignmentFlag.AlignCenter), tag_text)
                     text_right -= int(tag_w) + 6
                     avail_w = max(0, text_right - text_left)
-            elif avail_w >= 84:
+            elif avail_w >= 84 or (view is not None and getattr(view, "_val_col_w", None) is not None and avail_w >= 72):
                 val_display = val_text if (visible and val_text) else "—"
                 has_num = bool(visible and val_display != "—")
                 unit_suffix = f" {unit}" if (show_units and unit and has_num) else ""
@@ -283,12 +283,16 @@ class _SelectedSignalDelegate(QStyledItemDelegate):
                 unit_font = _scaled_font(opt.font, -2.2, weight=QFont.Weight.Normal)
                 unit_fm = QFontMetrics(unit_font)
 
-                max_val_w = min(142 if unit_suffix else 116, max(56, int(avail_w * 0.50)))
+                custom_val_w = getattr(view, "_val_col_w", None) if view is not None else None
+                if custom_val_w is not None:
+                    max_val_w = max(44, min(int(custom_val_w), max(44, avail_w - 36)))
+                else:
+                    max_val_w = min(142 if unit_suffix else 116, max(56, int(avail_w * 0.50)))
                 unit_w = min(46, unit_fm.horizontalAdvance(unit_suffix)) if unit_suffix else 0
-                num_budget = max(36, max_val_w - unit_w)
+                num_budget = max(28, max_val_w - unit_w)
                 elided_num = val_fm.elidedText(val_display, Qt.TextElideMode.ElideLeft, num_budget)
                 num_w = val_fm.horizontalAdvance(elided_num)
-                total_w = min(max_val_w, max(40, num_w + unit_w + 4))
+                total_w = max_val_w if custom_val_w is not None else min(max_val_w, max(40, num_w + unit_w + 4))
 
                 right_cursor = text_right
                 if unit_suffix and unit_w > 0:
@@ -373,7 +377,18 @@ class _SelectedSignalList(QListWidget):
         self._hovered_key: str = ""
         self._drop_active: bool = False
         self._show_units: bool = True
+        self._val_col_w: int | None = None
         self.model().rowsMoved.connect(self._on_internal_rows_moved)
+
+    def val_col_width(self) -> int | None:
+        return self._val_col_w
+
+    def set_val_col_width(self, width: int | None) -> None:
+        normalized = None if width is None else max(44, min(360, int(width)))
+        if normalized == self._val_col_w:
+            return
+        self._val_col_w = normalized
+        self.viewport().update()
 
     def _hit_part(self, item: QListWidgetItem, pos: QPoint) -> str:
         rect = self.visualItemRect(item)

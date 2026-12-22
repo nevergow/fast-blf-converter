@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QPoint, QSize, Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -95,8 +95,90 @@ except ImportError:
     from gui.plot_signal_panel import TriStateCheckBox  # type: ignore
 
 
+class _LegendColResizeHandle(QWidget):
+    """图例表头「信号名 / Y 值」列间可拖拽调宽分隔句柄（双击复位默认列宽）。"""
+
+    drag_started = Signal()
+    drag_moved = Signal(int)
+    drag_finished = Signal()
+    double_clicked = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("legendColSplitterHandle")
+        self.setFixedWidth(10)
+        self.setCursor(Qt.CursorShape.SplitHCursor)
+        self.setToolTip(i18n.tr("左右拖动调节「信号名」与「Y 值」列宽（双击恢复默认）"))
+        self._hovered = False
+        self._dragging = False
+        self._press_global_x = 0
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._press_global_x = int(round(event.globalPosition().x()))
+            self.drag_started.emit()
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._dragging:
+            dx = int(round(event.globalPosition().x())) - self._press_global_x
+            self.drag_moved.emit(dx)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if self._dragging and event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self.drag_finished.emit()
+            self.update()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self.double_clicked.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        pal = theme_tokens.current()
+        painter = QPainter(self)
+        cx = self.width() // 2
+        if self._dragging or self._hovered:
+            pen = QPen(QColor(pal.accent), 2.0)
+            painter.setPen(pen)
+            painter.drawLine(cx, 3, cx, self.height() - 4)
+        else:
+            pen = QPen(QColor(pal.border_hover), 1.0)
+            painter.setPen(pen)
+            painter.drawLine(cx, 4, cx, self.height() - 5)
+        painter.end()
+
+
 class SelectedSignalsPanel(QFrame):
     """右侧 CANalyzer 风格交互图例：正方形色块 + 信号名 + Y 值列 + 按需展开样式设置。"""
+
+    MIN_VAL_COL_WIDTH = 44
+    DEFAULT_VAL_COL_WIDTH = 86
+    MAX_VAL_COL_WIDTH = 360
 
     visibility_toggled = Signal(str, bool)
     all_visibility_toggled = Signal(bool)
@@ -108,6 +190,7 @@ class SelectedSignalsPanel(QFrame):
     style_toggle_requested = Signal()
     show_units_toggled = Signal(bool)
     display_settings_requested = Signal(str)
+    val_col_width_changed = Signal(object)
     set_xy_x_requested = Signal(str)
     set_xy_y_requested = Signal(str)
     quick_add_loaded_requested = Signal()
@@ -234,21 +317,31 @@ class SelectedSignalsPanel(QFrame):
         self._cursor_bar.setVisible(False)
         outer.addWidget(self._cursor_bar, 0)
 
-        # CANalyzer 风格紧凑双列表头：信号名 | Y 值
+        # CANalyzer 风格紧凑双列表头：信号名 | 可拖拽分隔线 | Y 值
         self._col_header = QFrame(self)
         self._col_header.setObjectName("legendColHeader")
         self._col_header.setFixedHeight(22)
         ch_row = QHBoxLayout(self._col_header)
         ch_row.setContentsMargins(10, 0, 44, 0)
-        ch_row.setSpacing(6)
+        ch_row.setSpacing(2)
         self._lbl_name_col = QLabel("信号名", self._col_header)
         self._lbl_name_col.setObjectName("legendColLabel")
         ch_row.addWidget(self._lbl_name_col, 1)
+        self._col_resize_handle = _LegendColResizeHandle(self._col_header)
+        self._col_resize_handle.drag_started.connect(self._on_col_drag_started)
+        self._col_resize_handle.drag_moved.connect(self._on_col_drag_moved)
+        self._col_resize_handle.drag_finished.connect(self._on_col_drag_finished)
+        self._col_resize_handle.double_clicked.connect(self.reset_val_col_width)
+        ch_row.addWidget(self._col_resize_handle, 0)
         self._lbl_val_col = QLabel("Y 值", self._col_header)
         self._lbl_val_col.setObjectName("legendColLabel")
         self._lbl_val_col.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         ch_row.addWidget(self._lbl_val_col, 0)
+        self._col_header.installEventFilter(self)
         outer.addWidget(self._col_header, 0)
+
+        self._val_col_width: int | None = self._load_saved_val_col_width()
+        self._drag_start_val_w: int = self.DEFAULT_VAL_COL_WIDTH
 
         self.list = _SelectedSignalList(self)
         self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -277,12 +370,74 @@ class SelectedSignalsPanel(QFrame):
         self._empty_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.list.viewport().installEventFilter(self)
 
+        self._sync_val_col_layout()
         self._sync_header()
         self.apply_theme()
+
+    @classmethod
+    def _load_saved_val_col_width(cls) -> int | None:
+        raw = theme_tokens.load_ui_prefs().get("legend_val_col_width")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            val = int(round(raw))
+            if cls.MIN_VAL_COL_WIDTH <= val <= cls.MAX_VAL_COL_WIDTH:
+                return val
+        return None
+
+    def _max_val_col_width_for_header(self) -> int:
+        # 扣除左右边距（10 + 44）、分隔句柄（10）与信号名最小可视宽度（52）
+        avail = self._col_header.width() - 10 - 44 - 10 - 52
+        if avail < self.MIN_VAL_COL_WIDTH:
+            return self.MAX_VAL_COL_WIDTH
+        return max(self.MIN_VAL_COL_WIDTH, min(self.MAX_VAL_COL_WIDTH, avail))
+
+    def _effective_val_col_width(self) -> int:
+        if self._val_col_width is not None:
+            return max(self.MIN_VAL_COL_WIDTH, min(self._val_col_width, self._max_val_col_width_for_header()))
+        return min(self.DEFAULT_VAL_COL_WIDTH, self._max_val_col_width_for_header())
+
+    def _sync_val_col_layout(self) -> None:
+        eff_w = self._effective_val_col_width()
+        self._lbl_val_col.setFixedWidth(eff_w)
+        self.list.set_val_col_width(self._val_col_width)
+
+    def val_col_width(self) -> int | None:
+        """返回用户手动调节后的 Y 值列宽（px）；``None`` 表示自动宽度。"""
+        return self._val_col_width
+
+    def set_val_col_width(self, width: int | None, *, persist: bool = False) -> None:
+        """设置图例 Y 值列宽（``None`` 恢复默认自动列宽），并即时同步列表委托重绘。"""
+        if width is None:
+            normalized: int | None = None
+        else:
+            normalized = max(self.MIN_VAL_COL_WIDTH, min(int(width), self._max_val_col_width_for_header()))
+        changed = normalized != self._val_col_width
+        self._val_col_width = normalized
+        self._sync_val_col_layout()
+        if persist:
+            theme_tokens.save_ui_prefs({"legend_val_col_width": normalized})
+        if changed:
+            self.val_col_width_changed.emit(normalized)
+
+    def reset_val_col_width(self) -> None:
+        """双击分隔线恢复「信号名 / Y 值」默认列宽。"""
+        self.set_val_col_width(None, persist=True)
+
+    def _on_col_drag_started(self) -> None:
+        self._drag_start_val_w = self._effective_val_col_width()
+
+    def _on_col_drag_moved(self, dx: int) -> None:
+        # 向左拖（dx < 0）加宽右侧「Y 值」列、缩窄「信号名」列；向右拖则相反
+        self.set_val_col_width(self._drag_start_val_w - int(dx), persist=False)
+
+    def _on_col_drag_finished(self) -> None:
+        if self._val_col_width is not None:
+            theme_tokens.save_ui_prefs({"legend_val_col_width": self._val_col_width})
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
         if watched is self.list.viewport() and event.type() == QEvent.Type.Resize:
             self._empty_label.setGeometry(self.list.viewport().rect().adjusted(10, 8, -10, -8))
+        elif watched is self._col_header and event.type() == QEvent.Type.Resize:
+            self._sync_val_col_layout()
         return super().eventFilter(watched, event)
 
     def keys(self) -> list[str]:
@@ -915,4 +1070,5 @@ class SelectedSignalsPanel(QFrame):
             f"border-bottom: 1px solid {pal.border}; }}"
             f"QLabel#legendColLabel {{ color: {pal.text_muted}; font-size: 10px; font-weight: 600; }}"
         )
+        self._col_resize_handle.update()
         self.list.viewport().update()

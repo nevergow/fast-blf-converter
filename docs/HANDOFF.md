@@ -164,3 +164,6 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 - **U1 Windows 界面显示效果优化**（接续 commit `52767f2`）：
   - 新增 `gui/platform_polish.py`（并在 `packaging/FastBLFConverter.spec` 注册），涵盖 Windows 分数 DPI `PassThrough`、DirectWrite `PreferVerticalHinting` 与 9.75pt 字号对齐、Windows 优先 `Segoe UI Variable / Segoe UI`（中文回落 `Microsoft YaHei UI`）与 `Cascadia Mono / Consolas` 等宽字体栈、深浅双主题全量 Fusion `QPalette` 同步、DWM 深/浅色标题栏与 Win11 标题栏/边框底色融合（带全局事件过滤器自动覆盖全部顶层窗口与弹窗）、Windows 精修 QSS overlay；替换 `plot_selected_list.py` 与 `plot_view.py` 硬编码等宽字体为 `theme_loader.mono_font_family()`，同时修复 `_cached_font_families()` 在无 `QApplication` 时的安全降级。
   - 新增 `tests/test_u1_windows_polish.py`（7/7）；验证门禁 `sol-u1-windows-polish/run-cvsssvp5`（Pytest 165/165、Acceptance 56/56、selftest / selftest-config / selftest-plot、Git guard 全通过）。
+- **U2 图例「信号名 / Y 值」列宽可调**（接续 commit `a987b05`）：
+  - `gui/plot_selected_panel.py` 新增 `_LegendColResizeHandle` 拖曳句柄，表头「信号名 / Y 值」支持实时拖动调宽、安全边界夹紧、双击恢复默认及 `ui_prefs.v1`（`legend_val_col_width`）持久化；`gui/plot_selected_list.py` 委托与列表同步支持 `set_val_col_width()` 并按列宽对齐绘制。
+  - 新增 `tests/test_u2_legend_columns.py`；验证门禁 `sol-u2-legend-cols/run-mkvg85ep`（Pytest 166/166、Acceptance 56/56、selftest-plot、Git guard 全通过）。
