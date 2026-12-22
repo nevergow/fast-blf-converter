@@ -15,6 +15,11 @@ ERR_DBC_ERROR = "DBC_ERROR"
 ERR_SIGNAL_NOT_FOUND = "SIGNAL_NOT_FOUND"
 ERR_EXPR_ERROR = "EXPR_ERROR"
 ERR_EXPORT_ERROR = "EXPORT_ERROR"
+ERR_LIMIT_EXCEEDED = "LIMIT_EXCEEDED"
+ERR_STALE_CONTEXT = "STALE_CONTEXT"
+ERR_CANCELLED = "CANCELLED"
+ERR_UNSUPPORTED = "UNSUPPORTED"
+ERR_DEPENDENCY_ERROR = "DEPENDENCY_ERROR"
 ERR_INTERNAL = "INTERNAL_ERROR"
 
 EXIT_CODES: dict[str, int] = {
@@ -24,8 +29,16 @@ EXIT_CODES: dict[str, int] = {
     ERR_SIGNAL_NOT_FOUND: 5,
     ERR_EXPR_ERROR: 6,
     ERR_EXPORT_ERROR: 7,
+    ERR_LIMIT_EXCEEDED: 8,
+    ERR_STALE_CONTEXT: 9,
+    ERR_CANCELLED: 10,
+    ERR_UNSUPPORTED: 11,
+    ERR_DEPENDENCY_ERROR: 12,
     ERR_INTERNAL: 1,
 }
+
+MAX_REQUEST_BYTES = 128 * 1024
+MAX_JSON_DEPTH = 64
 
 DEFAULT_INSPECT_LIMIT = 200
 MAX_INSPECT_LIMIT = 1000
@@ -105,6 +118,67 @@ def dumps_compact(payload: dict[str, Any], *, pretty: bool = False) -> str:
     if pretty:
         return json.dumps(clean, ensure_ascii=False, indent=2, allow_nan=False)
     return json.dumps(clean, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def check_json_bounds(
+    raw: str,
+    *,
+    max_bytes: int = MAX_REQUEST_BYTES,
+    max_depth: int = MAX_JSON_DEPTH,
+) -> None:
+    """Iteratively validate UTF-8 byte length and nesting depth prior to json.loads."""
+    encoded = raw.encode("utf-8", errors="replace")
+    if len(encoded) > max_bytes:
+        raise CliError(
+            ERR_LIMIT_EXCEEDED,
+            f"JSON payload size {len(encoded)} bytes exceeds limit ({max_bytes} bytes)",
+            details={"bytes": len(encoded), "max_bytes": max_bytes},
+        )
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise CliError(
+                    ERR_LIMIT_EXCEEDED,
+                    f"JSON nesting depth exceeds limit ({max_depth})",
+                    details={"max_depth": max_depth},
+                )
+        elif ch in "}]":
+            if depth > 0:
+                depth -= 1
+
+
+def loads_bounded(
+    raw: str,
+    *,
+    max_bytes: int = MAX_REQUEST_BYTES,
+    max_depth: int = MAX_JSON_DEPTH,
+) -> Any:
+    """Parse JSON safely with upfront size and nesting-depth bounds."""
+    check_json_bounds(raw, max_bytes=max_bytes, max_depth=max_depth)
+    try:
+        return json.loads(raw)
+    except RecursionError as exc:
+        raise CliError(
+            ERR_LIMIT_EXCEEDED,
+            f"JSON nesting depth exceeds limit ({max_depth})",
+            details={"max_depth": max_depth},
+        ) from exc
+    except ValueError as exc:
+        raise CliError(ERR_BAD_ARGS, f"Invalid JSON: {exc}") from exc
 
 
 def parse_dbc_specs(specs: list[str] | None) -> dict[int, str]:

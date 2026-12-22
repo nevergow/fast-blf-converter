@@ -245,6 +245,8 @@ def compile_expression(
     src = str(expr or "").strip()
     if not src:
         raise ExprCompileError("公式不能为空")
+    if len(src) > 16384:
+        raise ExprCompileError("公式文本超过最大长度限制（16384 字符）")
 
     cat_list = list(catalog_keys or [])
     by_sig_name: dict[str, list[str]] = {}
@@ -289,6 +291,8 @@ def compile_expression(
     except SyntaxError as exc:
         pos = f"（第 {exc.offset} 列附近）" if exc.offset else ""
         raise ExprCompileError(f"公式语法错误{pos}：{exc.msg}") from exc
+    except RecursionError as exc:
+        raise ExprCompileError("公式嵌套过深，超过最大深度限制（32）") from exc
 
     referenced: list[str] = []
 
@@ -499,9 +503,28 @@ def compile_expression(
 
         raise ExprCompileError(f"公式包含不允许的语法结构：{type(node).__name__}")
 
-    ast_dict = _visit(tree.body)
+    try:
+        ast_dict = _visit(tree.body)
+    except RecursionError as exc:
+        raise ExprCompileError("公式嵌套过深，超过最大深度限制（32）") from exc
     if not referenced:
         raise ExprCompileError("公式至少需要引用一个实际信号")
+
+    # 校验最终 AST 深度（<=32）与节点总数（<=1024），与 Rust 内核上限一致
+    stack: list[tuple[dict, int]] = [(ast_dict, 1)]
+    node_count = 0
+    while stack:
+        cur, depth = stack.pop()
+        if depth > 32:
+            raise ExprCompileError("表达式 AST 深度超过最大限制（32）")
+        node_count += 1
+        if node_count > 1024:
+            raise ExprCompileError("表达式 AST 节点总数超过最大限制（1024）")
+        for child_key in ("arg", "left", "right", "a", "b", "c"):
+            child = cur.get(child_key)
+            if isinstance(child, dict):
+                stack.append((child, depth + 1))
+
     return ast_dict, referenced
 
 

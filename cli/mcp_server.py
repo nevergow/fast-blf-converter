@@ -28,6 +28,7 @@ from cli.schema import (
     SCHEMA_VERSION,
     CliError,
     dumps_compact,
+    loads_bounded,
 )
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -433,7 +434,10 @@ def serve_stdio(stdin: TextIO | None = None, stdout: TextIO | None = None) -> in
         if not line:
             continue
         try:
-            msg = json.loads(line)
+            msg = loads_bounded(line)
+        except CliError as exc:
+            rpc_code = -32600 if exc.code != ERR_BAD_ARGS else -32700
+            resp = _rpc_err(None, rpc_code, f"{exc.code}: {exc.message}")
         except ValueError as exc:
             resp = _rpc_err(None, -32700, f"Parse error: {exc}")
         else:

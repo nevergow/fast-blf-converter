@@ -49,7 +49,7 @@
 
 ### 阶段 A：安全基线与 v2 通用计算底座（N1–N7）
 
-- [ ] **N1 安全升级与兼容基线（依赖 N0）。** 将 Rust `serde_json` 直接依赖与锁文件解析版本均升级至 ≥ 1.0.157，确认 [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html) 与 [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html) 已满足修复版本，进行依赖审计及全量回归。恶意深层 JSON、非法 AST 与任意脚本执行请求受控拒绝。保留已验收 v1 接口及旧公式语义。
+- [x] **N1 安全升级与兼容基线（依赖 N0）。** 将 Rust `serde_json` 直接依赖与锁文件解析版本均升级至 ≥ 1.0.157（`1.0.157`），确认 [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html) 与 [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html) 已满足修复版本，重新生成 `THIRD_PARTY_NOTICES.md` 并通过 `cargo deny` 许可证审计及全量回归。Rust `computed::parse_computed_spec`、Python `gui/computed_expr.py` 与 `cli/schema.py`（`loads_bounded`）均落地有界 JSON 体积（128 KiB）、嵌套深度（64）、AST 深度（32）与节点数（1024）校验，恶意深层 JSON、非法 AST 与任意脚本执行请求受控拒绝；保留已验收 v1 接口及旧公式 `diff` 导数语义。测试：`tests/test_n1_security_baseline.py`（6/6）+ Rust `computed` 新增 2 项单测；全量门禁 `sol-n1-security/run-yt_seaxb`（Rust 203+4 / Pytest 158 / Acceptance 56 / 9 项自检 / Git guard 全通过）。
 - [ ] **N2 共享 v2 请求/响应服务与 inspect 低 Token 升级（依赖 N1）。** 实施统一 Schema、错误码、源身份、时间原点、可持久化上下文以及响应大小预算。`inspect` 无筛选时返回文件概览、帧/通道/信号数及折叠目录；连续数字按 `\d+ → {N}` 泛化，同单位可跨报文合并，仅 `count >= 3` 折叠，并包含真实样例与编号范围。支持 `--has-data`、`--regex`、`--glob`、`--query`、`--message`、`--fields`、`--limit`、`--offset`，默认 30 项、超限输出 `total_matched` 与 `truncated: true`。明确全量 DBC 目录、实际有帧信号及枚举/注释按需查询的口径。
 - [ ] **N3 filter 精确片段（依赖 N2）。** 支持相对、绝对时间窗口与声明式条件 AST（含枚举文本比较）；返回有界命中时间片段、精确命中行数及可复用的完整选择上下文。多片段边界、跨进程复用、空结果和失败状态进行黄金数据验证。
 - [ ] **N4 类 Excel 声明式公式库与命名计算变量底座（依赖 N2、N3）。** 数学与限幅、`if/ifs/fillna/is_nan`、`shift/diff/dt/rate/cumsum/cumtrapz`、`rolling_*`（点数或秒数，例如 `"5s"`）、`row_*` 通配聚合（例如 `row_max(Cell_V_*) - row_min(Cell_V_*)`），以及原有公式兼容函数。复用 Rust 公式引擎、严格 AST 白名单，明确空值、除零、真实时间步长、窗口与跨列对齐。v1 `diff` 原导数语义通过版本化适配保留。命名变量支持稳定 key、依赖拓扑、循环检测、上游失效及 DBC 映射恢复。本阶段接通核心与 headless 服务，GUI 变量/模板管理将在 B 阶段首项 N8 完成。
@@ -117,6 +117,18 @@
   - **验收。** 混合 BLF、DBC、Excel、CSV 的工作区保存后重启，通过打开、拖入与双击重新还原，逐项比较信号、配方/Δt、mapping、公式/变量、参考线、标签页、泳道比例、视图、时间窗及游标。移动整个工程相对目录后恢复；模拟单个源文件失效并手动重定位，再保存重启验证。旧预设和原工作区恢复回归通过，工程文件不含波形大数组并经 JSON schema 校验。
 
 **阶段 C 门槛。** 先对导入配方、时间轴/数据源和工程 schema 设计做版本化接口登记，所有新入口按模块化约定独立开发。真实多源流程、合法/坏输入和跨源原语完整验证后执行 N11 阶段回归，再决定后续发布。
+
+### 专项 UI 体验修复（U1–U5，本轮优先穿插完成）
+
+- [ ] **U1 Windows 界面显示效果优化。** 针对 Windows 高分屏（125%/150%/175%）、DirectWrite 字体渲染与深/浅色原生标题栏差异专项优化：启用 `HighDpiScaleFactorRoundingPolicy.PassThrough`、为 Windows 窗口接入 DWM 深/浅色标题栏（`DwmSetWindowAttribute`）、优化 Windows 字体栈（拉丁/数字 `Segoe UI Variable / Segoe UI` + 中文 `Microsoft YaHei UI`，等宽 `Cascadia Mono / Consolas` 替换硬编码 `JetBrains Mono`）、同步配置 Fusion `QPalette` 与控件细节（滚动条/分隔线/内边距），保持 macOS 原观感并提升 Windows 清晰度与高级感。
+- [ ] **U2 图例「信号名 / Y 值」两列列宽可调。** 在图例表头新增可拖拽分隔句柄，支持自由调节「信号名」与「Y 值」列宽（双击复位默认宽度，宽度持久化并在列表重绘时实时生效）。
+- [ ] **U3 弹出窗口均支持调整大小。** 审查并改造项目全部弹出对话框与浮层窗口（含 `ViewRefFloatingWindow`、`CurveStylePopover`、`ViewStylePopover`、`AboutDialog` 及其他固定尺寸弹窗），取消不必要的 `setFixedSize`/`setFixedWidth` 限制，提供尺寸拖拽与合理最小尺寸约束。
+- [ ] **U4 信号标签折叠按钮图标修复。** 补齐 `gui/icons.py` 缺失的 `"chevron-up"`（及顺带补齐 `"check-all"`、`"clear"`、`"more-v"`）矢量图标绘制分支，解决信号标签栏展开时折叠按钮显示为空白正方形的问题。
+- [ ] **U5 实时读数面板支持独立弹出与全列可调列宽。** 为 `LiveReadoutPanel` 增加「弹出 / 收回」按钮，支持弹出可调大小的独立窗口并实时同步游标读数、设为 A/B 与右键操作；取消末列强制拉伸并增加表头列分隔线，确保所有列均可自由拖动调宽且与弹出窗口双向同步。
+
+### 延后项（下阶段专项，本轮不实施）
+
+- [ ] **R1 大文件模块化瘦身（下个阶段单独处理，本次不着急做）。** 对 `gui/plot_view.py`（当前约 10,900 行）和 `gui/main.py`（当前约 10,100 行）进行结构性拆分，将高频修改的功能模块抽离为独立子模块，将两文件体积逐步压至 **2000～3000 行左右**。
 
 ### 阶段 D：按需扩展（后续迭代）
 
@@ -309,4 +321,4 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
 
 ## 当前执行入口（给接手的 Agent）
 
-本轮 Roadmap 第 0–4 阶段（4 个 Bug + 性能基线与优化 2.0–2.5 + 9 项 UI 功能 3.1–3.9 + AI CLI / SKILL / MCP 4.1–4.7）已全部验收通过、独立提交并同步推送至 `origin/main`（最新功能提交 `383b063`）。后续开发以 `65ec141` 为已验收基线，从阶段 A 的 N1 安全升级开始，A → B 阶段发布 → C 多源工程 → D 按需扩展依次推进。
+第 0–4 阶段已全部验收并推送至 `origin/main`。下一版本阶段 A 已完成 **N1 安全升级与兼容基线**（`sol-n1-security/run-yt_seaxb` 全量通过）。下一步：完成专项 UI 体验修复 U1–U5，随后按阶段 A（N2–N7）→ 阶段 B（N8–N11、B1）→ 阶段 C（C1–C5）→ 阶段 D（D1）持续推进；`plot_view.py`/`main.py` 瘦身（R1）留待下个阶段单独处理。

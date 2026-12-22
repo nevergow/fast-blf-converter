@@ -1312,9 +1312,7 @@ pub fn convert<'py>(
     let mut computed_specs: Vec<computed::ComputedSpec> = Vec::new();
     if let Some(raw_list) = computed_raw {
         for raw_json in raw_list {
-            let spec: computed::ComputedSpec = serde_json::from_str(&raw_json).map_err(|err| {
-                CoreError::bad_config(format!("计算信号 JSON 格式非法：{err}"))
-            })?;
+            let spec = computed::parse_computed_spec(&raw_json)?;
             computed_specs.push(spec);
         }
     }

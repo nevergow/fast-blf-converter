@@ -18,6 +18,20 @@ use crate::error::CoreError;
 const MAX_FIXED_POINTS: usize = 5_000_000;
 /// 同一时间戳合并容差（1 纳秒）。
 const SAME_TS_EPS: f64 = 1e-9;
+/// 计算信号 JSON 规范大小上限（128 KiB，与 AI_INTERFACE_SPEC §2 对齐）。
+pub const MAX_SPEC_JSON_BYTES: usize = 128 * 1024;
+/// JSON 原始嵌套深度上限（迭代扫描，先于 serde_json 反序列化阻断深层恶意输入）。
+pub const MAX_JSON_NESTING_DEPTH: usize = 64;
+/// AST 最大逻辑深度（与 AI_INTERFACE_SPEC §2 对齐）。
+pub const MAX_AST_DEPTH: usize = 32;
+/// AST 最大节点数（与 AI_INTERFACE_SPEC §2 对齐）。
+pub const MAX_AST_NODES: usize = 1024;
+/// 滑动平均最大窗口点数。
+pub const MAX_MOVAVG_WINDOW: usize = 100_000;
+/// 固定采样率上限（Hz）。
+const MAX_FIXED_HZ: f64 = 1_000_000.0;
+/// 信号 key 最大长度。
+const MAX_KEY_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -57,6 +71,7 @@ pub enum ExprNode {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ComputedSpec {
     pub key: String,
     pub name: String,
@@ -67,6 +82,188 @@ pub struct ComputedSpec {
     #[serde(default)]
     pub align: AlignMode,
     pub ast: ExprNode,
+}
+
+const ALLOWED_UNARY_FNS: &[&str] = &[
+    "neg", "pos", "not", "abs", "sqrt", "exp", "log", "log10", "sin", "cos", "tan", "asin",
+    "acos", "atan", "floor", "ceil", "round",
+];
+
+const ALLOWED_BINARY_FNS: &[&str] = &[
+    "add", "sub", "mul", "div", "pow", "mod", "min", "max", "atan2", "lt", "le", "gt", "ge",
+    "eq", "ne", "and", "or",
+];
+
+const ALLOWED_TERNARY_FNS: &[&str] = &["where", "clip"];
+
+/// 迭代检查 JSON 字节数与最大嵌套深度（零递归，先于反序列化拦截恶意深层 JSON）。
+pub fn check_json_bounds(raw: &str, max_bytes: usize, max_depth: usize) -> Result<(), CoreError> {
+    if raw.len() > max_bytes {
+        return Err(CoreError::bad_config(format!(
+            "JSON 载荷体积超限：{} 字节（上限 {} 字节）",
+            raw.len(),
+            max_bytes
+        )));
+    }
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for b in raw.bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max_depth {
+                    return Err(CoreError::bad_config(format!(
+                        "JSON 嵌套深度超过安全上限（max_depth={max_depth}）"
+                    )));
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// 迭代校验 AST 深度、总节点数、白名单函数名与字面量参数范围。
+pub fn validate_ast(root: &ExprNode) -> Result<(usize, usize), CoreError> {
+    let mut stack: Vec<(&ExprNode, usize)> = vec![(root, 1)];
+    let mut max_depth: usize = 0;
+    let mut nodes: usize = 0;
+
+    while let Some((node, depth)) = stack.pop() {
+        if depth > MAX_AST_DEPTH {
+            return Err(CoreError::bad_config(format!(
+                "表达式 AST 深度超限：超过上限 {MAX_AST_DEPTH}"
+            )));
+        }
+        nodes += 1;
+        if nodes > MAX_AST_NODES {
+            return Err(CoreError::bad_config(format!(
+                "表达式 AST 节点数超限：超过上限 {MAX_AST_NODES}"
+            )));
+        }
+        if depth > max_depth {
+            max_depth = depth;
+        }
+        match node {
+            ExprNode::Const { value } => {
+                if !value.is_finite() {
+                    return Err(CoreError::bad_config("表达式常量必须为有限数值"));
+                }
+            }
+            ExprNode::Var { key } => {
+                let k = key.trim();
+                if k.is_empty() || k.len() > MAX_KEY_BYTES {
+                    return Err(CoreError::bad_config("表达式变量 key 非法或超长"));
+                }
+            }
+            ExprNode::Unary { fn_name, arg } => {
+                if !ALLOWED_UNARY_FNS.contains(&fn_name.as_str()) {
+                    return Err(CoreError::bad_config(format!(
+                        "不支持的一元函数：`{fn_name}`"
+                    )));
+                }
+                stack.push((arg, depth + 1));
+            }
+            ExprNode::Binary {
+                fn_name,
+                left,
+                right,
+            } => {
+                if !ALLOWED_BINARY_FNS.contains(&fn_name.as_str()) {
+                    return Err(CoreError::bad_config(format!(
+                        "不支持的二元函数：`{fn_name}`"
+                    )));
+                }
+                stack.push((right, depth + 1));
+                stack.push((left, depth + 1));
+            }
+            ExprNode::Ternary { fn_name, a, b, c } => {
+                if !ALLOWED_TERNARY_FNS.contains(&fn_name.as_str()) {
+                    return Err(CoreError::bad_config(format!(
+                        "不支持的三元函数：`{fn_name}`"
+                    )));
+                }
+                stack.push((c, depth + 1));
+                stack.push((b, depth + 1));
+                stack.push((a, depth + 1));
+            }
+            ExprNode::Diff { arg } | ExprNode::Integral { arg } => {
+                stack.push((arg, depth + 1));
+            }
+            ExprNode::Lowpass { arg, tau } => {
+                if !tau.is_finite() || *tau < 0.0 {
+                    return Err(CoreError::bad_config("lowpass 时间常数 tau 必须为非负有限值"));
+                }
+                stack.push((arg, depth + 1));
+            }
+            ExprNode::Movavg { arg, window } => {
+                if *window == 0 || *window > MAX_MOVAVG_WINDOW {
+                    return Err(CoreError::bad_config(format!(
+                        "movavg 窗口点数必须在 1..={MAX_MOVAVG_WINDOW} 之间"
+                    )));
+                }
+                stack.push((arg, depth + 1));
+            }
+            ExprNode::Delay { arg, seconds } => {
+                if !seconds.is_finite() {
+                    return Err(CoreError::bad_config("delay 时长必须为有限数值"));
+                }
+                stack.push((arg, depth + 1));
+            }
+        }
+    }
+    Ok((max_depth, nodes))
+}
+
+/// 校验完整的 `ComputedSpec`（字段长度、对齐模式与 AST 白名单/资源上限）。
+pub fn validate_spec(spec: &ComputedSpec) -> Result<(), CoreError> {
+    if spec.key.trim().is_empty() || spec.key.len() > MAX_KEY_BYTES {
+        return Err(CoreError::bad_config("计算信号 key 为空或超过长度上限"));
+    }
+    if spec.name.trim().is_empty() || spec.name.len() > MAX_KEY_BYTES {
+        return Err(CoreError::bad_config("计算信号名称为空或超过长度上限"));
+    }
+    match &spec.align {
+        AlignMode::Union => {}
+        AlignMode::Trigger { key } => {
+            if key.trim().is_empty() || key.len() > MAX_KEY_BYTES {
+                return Err(CoreError::bad_config("trigger 对齐模式缺少合法触发信号 key"));
+            }
+        }
+        AlignMode::Fixed { hz } => {
+            if !hz.is_finite() || *hz <= 0.0 || *hz > MAX_FIXED_HZ {
+                return Err(CoreError::bad_config(format!(
+                    "fixed 对齐采样率必须处于 (0, {MAX_FIXED_HZ}] Hz"
+                )));
+            }
+        }
+    }
+    validate_ast(&spec.ast)?;
+    Ok(())
+}
+
+/// 解析并严格校验计算信号 JSON 规范（大小、嵌套深度、字段白名单与 AST 上限）。
+pub fn parse_computed_spec(raw_json: &str) -> Result<ComputedSpec, CoreError> {
+    check_json_bounds(raw_json, MAX_SPEC_JSON_BYTES, MAX_JSON_NESTING_DEPTH)?;
+    let spec: ComputedSpec = serde_json::from_str(raw_json)
+        .map_err(|err| CoreError::bad_config(format!("计算信号 JSON 规范解析失败：{err}")))?;
+    validate_spec(&spec)?;
+    Ok(spec)
 }
 
 /// 递归收集表达式树中引用的全部信号 key（含触发信号）。
@@ -873,5 +1070,68 @@ mod tests {
         let (_, lpv) = evaluate_computed_signal(&lp_spec, &streams).unwrap();
         assert_eq!(lpv.len(), 5);
         assert!(lpv[4] > lpv[1] && lpv[4] < 8.0);
+    }
+
+    #[test]
+    fn n1_rejects_deeply_nested_and_oversized_json() {
+        let mut deep_obj = String::new();
+        for _ in 0..500 {
+            deep_obj.push_str(r#"{"a":"#);
+        }
+        deep_obj.push('1');
+        for _ in 0..500 {
+            deep_obj.push('}');
+        }
+        let err = parse_computed_spec(&deep_obj).unwrap_err();
+        assert!(err.to_string().contains("嵌套深度"), "unexpected err: {err}");
+
+        let huge = format!(r#"{{"key":"calc/x","name":"x","expr_text":"{}","ast":{{"op":"const","value":1.0}}}}"#, "a".repeat(MAX_SPEC_JSON_BYTES + 16));
+        let err_big = parse_computed_spec(&huge).unwrap_err();
+        assert!(err_big.to_string().contains("体积超限"), "unexpected err: {err_big}");
+    }
+
+    #[test]
+    fn n1_rejects_illegal_ast_and_excess_depth_or_nodes() {
+        // Unknown unary fn
+        let bad_fn = r#"{"key":"calc/x","name":"x","ast":{"op":"unary","fn_name":"system","arg":{"op":"var","key":"ch1/M/A"}}}"#;
+        assert!(parse_computed_spec(bad_fn).is_err());
+
+        // Unknown op
+        let bad_op = r#"{"key":"calc/x","name":"x","ast":{"op":"exec","code":"rm -rf /"}}"#;
+        assert!(parse_computed_spec(bad_op).is_err());
+
+        // Unknown top-level field
+        let extra_field = r#"{"key":"calc/x","name":"x","script":"os.system('id')","ast":{"op":"var","key":"ch1/M/A"}}"#;
+        assert!(parse_computed_spec(extra_field).is_err());
+
+        // Movavg window = 0
+        let bad_movavg = r#"{"key":"calc/x","name":"x","ast":{"op":"movavg","window":0,"arg":{"op":"var","key":"ch1/M/A"}}}"#;
+        assert!(parse_computed_spec(bad_movavg).is_err());
+
+        // Depth > MAX_AST_DEPTH (33 nested unary ops)
+        let mut node = ExprNode::Var { key: "ch1/M/A".into() };
+        for _ in 0..MAX_AST_DEPTH {
+            node = ExprNode::Unary { fn_name: "abs".into(), arg: Box::new(node) };
+        }
+        let err_depth = validate_ast(&node).unwrap_err();
+        assert!(err_depth.to_string().contains("深度超限"), "unexpected err: {err_depth}");
+
+        // Balanced binary tree with > MAX_AST_NODES (1025 nodes: 513 leaves + 512 internal)
+        fn build_balanced(leaves: usize) -> ExprNode {
+            if leaves <= 1 {
+                return ExprNode::Var { key: "ch1/M/A".into() };
+            }
+            let mid = leaves / 2;
+            ExprNode::Binary {
+                fn_name: "add".into(),
+                left: Box::new(build_balanced(mid)),
+                right: Box::new(build_balanced(leaves - mid)),
+            }
+        }
+        let ok_tree = build_balanced(512); // 512 + 511 = 1023 <= 1024
+        assert!(validate_ast(&ok_tree).is_ok());
+        let too_big = build_balanced(513); // 513 + 512 = 1025 > 1024
+        let err_nodes = validate_ast(&too_big).unwrap_err();
+        assert!(err_nodes.to_string().contains("节点数超限"), "unexpected err: {err_nodes}");
     }
 }

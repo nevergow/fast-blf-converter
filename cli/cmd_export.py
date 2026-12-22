@@ -14,6 +14,7 @@ from cli.schema import (
     CliError,
     clean_float,
     dumps_compact,
+    loads_bounded,
     ok_payload,
 )
 from cli.session_core import open_native_session, parse_cli_sources, resolve_signal_key
@@ -32,9 +33,9 @@ def parse_annotations(
         if p.is_file():
             raw_txt = p.read_text(encoding="utf-8")
         try:
-            parsed = json.loads(raw_txt)
-        except ValueError as exc:
-            raise CliError(ERR_BAD_ARGS, f"Invalid --annotations-json: {exc}") from exc
+            parsed = loads_bounded(raw_txt)
+        except CliError as exc:
+            raise CliError(exc.code, f"Invalid --annotations-json: {exc.message}", details=exc.details) from exc
         if isinstance(parsed, dict) and isinstance(parsed.get("events"), list):
             parsed = parsed["events"]
         if not isinstance(parsed, list):
@@ -55,7 +56,7 @@ def parse_annotations(
             continue
         if text.startswith("{"):
             try:
-                item = json.loads(text)
+                item = loads_bounded(text)
                 if isinstance(item, dict):
                     out.append({
                         "start": clean_float(item.get("start"), ndigits=6),
@@ -65,8 +66,8 @@ def parse_annotations(
                         "note": str(item.get("note") or ""),
                     })
                     continue
-            except ValueError as exc:
-                raise CliError(ERR_BAD_ARGS, f"Invalid JSON --annotation: {exc}") from exc
+            except CliError as exc:
+                raise CliError(exc.code, f"Invalid JSON --annotation: {exc.message}", details=exc.details) from exc
         parts = text.split(":", 3)
         if len(parts) < 2:
             raise CliError(

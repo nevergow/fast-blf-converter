@@ -22,7 +22,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use rayon::prelude::*;
 
-use crate::computed::{self, ComputedSpec};
+use crate::computed;
 use crate::decoder::{
     DecodePlan, MessagePlan, Progress, Selection, SignalPlan,
 };
@@ -1556,12 +1556,7 @@ impl SessionInner {
 
     /// v0.11：解析 JSON 规范并在原始帧缓存样本上求值计算信号。
     fn evaluate_computed_from_json(&self, spec_json: &str) -> Result<ComputedSignalData, CoreError> {
-        let spec: ComputedSpec = serde_json::from_str(spec_json).map_err(|err| {
-            CoreError::bad_config(format!("计算信号 JSON 规范解析失败：{err}"))
-        })?;
-        if spec.key.trim().is_empty() || spec.name.trim().is_empty() {
-            return Err(CoreError::bad_config("计算信号必须提供非空的 key 与名称"));
-        }
+        let spec = computed::parse_computed_spec(spec_json)?;
         let ref_keys = computed::collect_referenced_keys(&spec);
         if ref_keys.is_empty() {
             return Err(CoreError::bad_config("计算公式至少需要引用一个输入信号"));

@@ -151,3 +151,13 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 - **4.6 通用 AI 配套 `SKILL.md`**（commit `fd940a3`）：`skills/fast-blf-analysis/SKILL.md`、`tests/test_ai_skill_doc.py`；`sol-46-ai-skill/run-p891sflr` 通过。
 - **4.7 极薄 MCP Server + 文档 + 端到端测试**（commit `383b063`）：新增纯标准库 stdio MCP Server `cli/mcp_server.py`（及 `python -m cli mcp`）、接入指南 `docs/AI_MCP_GUIDE.md`、综合测试 `tests/test_ai_mcp_server.py`（3/3，覆盖 5 工具 Schema、真实子进程 JSON-RPC 2.0 握手与全工具调用/错误处理、CLI 与 MCP 输出一致性及紧凑字节预算）。最终全量门禁 `sol-47-ai-mcp-final/run-p3wx7zvs`：Rust 201+4、Pytest 144/144、Acceptance 56/56、9 项离屏自检、Git guard 全部通过（rc=0）。
 - **Final Checkpoint — 本轮 Roadmap 第 0–4 阶段全部完成并推送 `origin/main`**。后续如需实施下一版本（N1–N11），参见 `docs/ROADMAP.md#下一版本规划`。
+
+## 14. 下一版本（阶段 A–D + U1–U5）进度
+
+- **A0 全量基线**（HEAD `74f5eca`，`sol-a0-baseline`）：Release/Debug 构建、Rust 201+4、Pytest 152/152、Acceptance 56/56、9 项离屏自检、Git guard 全部通过（rc=0）。
+- **N1 安全升级与兼容基线**：
+  - `crates/fast_blf_core/Cargo.toml` 升级 `serde_json = "1.0.157"`，`Cargo.lock` 唯一解析 `serde_json v1.0.157`（覆盖 RUSTSEC-2026-0649 / RUSTSEC-2026-0650），同步填充 `tmp/goal-validation/cargo` 离线缓存并重新生成 `THIRD_PARTY_NOTICES.md`（`--check` 通过）。
+  - `crates/fast_blf_core/src/computed.rs` 新增 `parse_computed_spec`（128 KiB 体积上限、迭代式 JSON 嵌套深度 ≤64、`#[serde(deny_unknown_fields)]`、AST 深度 ≤32 / 节点数 ≤1024 / 窗口 ≤100,000），接入 `lib.rs` 与 `plot_session/mod.rs`。
+  - `gui/computed_expr.py` 增补公式长度（16 KiB）与编译后 AST 深度/节点数校验；`cli/schema.py` 新增 v2 错误码与 `loads_bounded` 并接入 `cli/mcp_server.py`、`cli/cmd_export.py`。
+  - 新增 `tests/test_n1_security_baseline.py`（6/6）及 Rust `computed` 2 项安全单测；全量门禁 `sol-n1-security/run-yt_seaxb`：Release/Debug 构建、Rust 203+4、Pytest 158/158、Acceptance 56/56、9 项离屏自检、Git guard 全部通过（rc=0）。
+  - 同步在 `docs/ROADMAP.md` 登记用户新增专项 UI 体验修复 U1–U5 及延后项 R1（`plot_view.py`/`main.py` 瘦身至 2000–3000 行，下阶段单独处理）。
