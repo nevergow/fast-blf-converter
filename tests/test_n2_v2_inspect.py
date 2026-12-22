@@ -441,10 +441,10 @@ def test_v2_budget_enforcement_and_time_origin_parsing():
         parse_window_to_relative_s({"time_format": "absolute", "start": "2025-10-09 00:00:00"}, no_wall)
     assert getattr(exc_nw.value, "code", None) == ERR_BAD_ARGS
 
-    # Unimplemented v2 command returns UNSUPPORTED (exit 11)
+    # Unsupported schema_version returns UNSUPPORTED (exit 11)
     err_u, rc_u = execute_v2_safe({
-        "schema_version": "2.0",
-        "command": "filter",
+        "schema_version": "9.9",
+        "command": "inspect",
         "context": {"source": {"blf_paths": [str(SCHEMA_PATH)]}},
         "params": {},
     })

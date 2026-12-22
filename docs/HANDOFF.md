@@ -181,4 +181,8 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 - **N2 共享 v2 请求/响应服务与 inspect 低 Token 升级**（接续 commit `5af9a21`）：
   - Rust 内核：`crates/fast_blf_core/Cargo.toml` 声明 `regex = "1"`；`decoder.rs` 与 `lib.rs` 为 `SignalPlan` 提取 DBC `CM_ SG_` 注释并在 `scan()` / `parse_dbc()` 按需导出，同时暴露 `compute_source_identity`（复用 `frame_cache::compute_cache_key`）与线性时间 `regex_match_indices`（256 字节模式上限 + 1 MiB DFA 预算）。
   - Python v2 服务：`cli/v2_schema.py`（包络、错误码映射、64 KiB 紧凑预算、窗口时间换算）、`cli/v2_context.py`（`ContextManifest` 与 NDJSON 片段原子持久化及 `STALE_CONTEXT` 校验）、`cli/v2_inspect.py`（全量 DBC+观测目录合并、`\d+ → {N}` 同单位跨报文 `count >= 3` 折叠、5 维度 AND 筛选、按需字段与 512/64 截断传播）、`cli/v2_service.py`（统一服务入口）及 `cli/main.py`（`--schema-version 2.0`、`--request`、结构化解析错误、保留 v1.0 兼容）。
-  - 新增 `tests/test_n2_v2_inspect.py`（5/5，通过 `ai_interface_v2.schema.json` Draft 2020-12 校验）；全量回归 Rust 203/203、Pytest 177/177、Acceptance 56/56、`--selftest` / `--selftest-plot` 全通过；下一步进入 **N3（filter 精确片段）**。
+  - 新增 `tests/test_n2_v2_inspect.py`（5/5，通过 `ai_interface_v2.schema.json` Draft 2020-12 校验）；全量回归 Rust 203/203、Pytest 177/177、Acceptance 56/56、`--selftest` / `--selftest-plot` 全通过。
+- **N3 filter 精确片段**（接续 commit `067be7a`）：
+  - Rust 内核：新增 `crates/fast_blf_core/src/v2_expr.rs`（v2 声明式 AST 白名单、三值逻辑、DBC 枚举标签精确反查、分段 ZOH 对齐与 `max_gap_s`、`extract_filter_segments` 精确 `[start, end)` / 末点 `end_inclusive=true` 区间提取，并预置全量 5 类 v2 函数算子）与 `crates/fast_blf_core/src/plot_session/v2_ops.rs`（`PlotSession.v2_origin` / `v2_filter`）。
+  - Python 服务：新增 `cli/v2_session.py`（支持 BLF+DBC 与 MDF 的 v2 会话及 AST 信号/glob 展开）、`cli/v2_expr_parse.py`（受限文本→v2 AST 解析器，支持 `if(...)` 与枚举文本比较，零 `eval`）、`cli/v2_filter.py` 并接入 `cli/v2_service.py`、`cli/main.py`（`filter` 子命令）。
+  - 测试：Rust `v2_expr` 3/3 + `tests/test_n3_v2_filter.py` 3/3（黄金多片段、未知枚举码、绝对时间窗、跨进程截断页复用完整 NDJSON 选区、空命中及错误码，全部通过 Schema 2020-12 校验）；回归 Rust 206/206、Acceptance 56/56、`--selftest` / `--selftest-plot` 全通过；下一步进入 **N4（类 Excel 公式库与命名计算变量底座）**。

@@ -19,8 +19,11 @@ from cli.schema import (
     CliError,
     dumps_compact,
 )
+from cli.v2_expr_parse import parse_v2_expr_text
 from cli.v2_schema import SCHEMA_VERSION_V2, V2_COMMANDS, v2_error_payload
 from cli.v2_service import execute_v2_request, load_v2_request_json
+
+_V2_ONLY_COMMANDS = {"filter", "derive", "aggregate", "detect", "render", "export", "run"}
 
 
 class _ArgParseError(Exception):
@@ -57,7 +60,7 @@ def _detect_v2_argv(argv: Sequence[str]) -> tuple[bool, str | None]:
             elif tok in V2_COMMANDS:
                 cmd_hint = tok
             break
-    is_v2 = False
+    is_v2 = cmd_hint in _V2_ONLY_COMMANDS
     for idx, tok in enumerate(tokens):
         if tok == "--schema-version" and idx + 1 < len(tokens) and tokens[idx + 1] == SCHEMA_VERSION_V2:
             is_v2 = True
@@ -284,6 +287,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--resample-hz", type=float, default=None, help="Optional resampling rate (Hz) for CSV/Parquet export.")
     p_exp.add_argument("--merge-messages", action="store_true", help="Merge messages into one wide table (CSV/Parquet).")
 
+    p_flt = sub.add_parser(
+        "filter",
+        help="[v2.0] Filter precise time segments using window and declarative AST/condition.",
+    )
+    _add_common_source_args(p_flt, dbc_required=False, blf_required=False)
+    _add_v2_envelope_args(p_flt, default_version="2.0")
+    p_flt.add_argument("--condition", default="", help="Restricted filter condition text, e.g. 'Current > 10 and BMS_Mode == \"Drive\"'.")
+    p_flt.add_argument("--signal", action="append", default=[], help="Explicit signal key or unambiguous name (repeatable).")
+    p_flt.add_argument("--start", default=None, help="Window start (number or absolute timestamp string).")
+    p_flt.add_argument("--end", default=None, help="Window end (number or absolute timestamp string).")
+    p_flt.add_argument("--time-format", default="relative_s", choices=["relative_s", "relative_ms", "unix_s", "absolute"], help="Window time format.")
+    p_flt.add_argument("--align", default="union", choices=["union", "trigger", "fixed"], help="Alignment mode (default union).")
+    p_flt.add_argument("--trigger", default="", help="Trigger signal key/name when --align trigger.")
+    p_flt.add_argument("--hz", type=float, default=None, help="Resampling Hz when --align fixed.")
+    p_flt.add_argument("--max-gap", type=float, default=None, help="Optional max ZOH hold duration in seconds.")
+    p_flt.add_argument("--limit", type=int, default=None, help="Max segments returned (default 50, max 200).")
+    p_flt.add_argument("--offset", type=int, default=None, help="Pagination offset (default 0).")
+
     sub.add_parser(
         "mcp",
         help="Start the stdlib JSON-RPC 2.0 MCP server over stdio.",
@@ -310,6 +331,99 @@ def _build_v2_context_from_args(args: argparse.Namespace) -> dict[str, object]:
             "dbc_by_channel": _parse_v2_dbc_raw_map(dbc_list),
         }
     }
+
+
+def _build_v2_window_from_args(args: argparse.Namespace) -> dict[str, object] | None:
+    raw_start = getattr(args, "start", None)
+    raw_end = getattr(args, "end", None)
+    tf = str(getattr(args, "time_format", "relative_s") or "relative_s")
+    if raw_start is None and raw_end is None:
+        return None
+    win: dict[str, object] = {"time_format": tf}
+    for name, val in (("start", raw_start), ("end", raw_end)):
+        if val is None:
+            continue
+        if tf == "absolute":
+            win[name] = str(val)
+        else:
+            try:
+                win[name] = float(val)
+            except (TypeError, ValueError) as exc:
+                raise CliError(ERR_BAD_ARGS, f"--{name} must be numeric for --time-format {tf}") from exc
+    return win
+
+
+def _build_v2_alignment_from_args(args: argparse.Namespace) -> dict[str, object] | None:
+    mode = str(getattr(args, "align", "union") or "union")
+    max_gap = getattr(args, "max_gap", None)
+    trigger = str(getattr(args, "trigger", "") or "").strip()
+    hz = getattr(args, "hz", None)
+    if mode == "union" and max_gap is None and not trigger and hz is None:
+        return None
+    out: dict[str, object] = {"mode": mode}
+    if mode == "trigger":
+        out["key"] = trigger
+    elif mode == "fixed":
+        out["hz"] = hz
+    if max_gap is not None:
+        out["max_gap_s"] = max_gap
+    return out
+
+
+def _build_v2_filter_request(args: argparse.Namespace) -> dict[str, object]:
+    if args.request:
+        conflict = any(
+            [
+                bool(args.blf),
+                bool(args.dbc),
+                bool(args.ref_id),
+                bool(args.ref_path),
+                bool(args.condition),
+                bool(args.signal),
+                args.start is not None,
+                args.end is not None,
+                args.align != "union",
+                bool(args.trigger),
+                args.hz is not None,
+                args.max_gap is not None,
+                args.limit is not None,
+                args.offset is not None,
+            ]
+        )
+        if conflict:
+            raise CliError(ERR_BAD_ARGS, "--request cannot be combined with individual CLI flags")
+        req = load_v2_request_json(args.request)
+        if req.get("command") != "filter":
+            raise CliError(ERR_BAD_ARGS, f"Request command mismatch: expected 'filter', got {req.get('command')!r}")
+        if args.workspace and "workspace" not in req:
+            req["workspace"] = args.workspace
+        return req
+
+    ctx = _build_v2_context_from_args(args)
+    win = _build_v2_window_from_args(args)
+    if win is not None:
+        ctx["window"] = win
+    params: dict[str, object] = {}
+    if args.condition:
+        params["condition"] = parse_v2_expr_text(args.condition)
+    if args.signal:
+        params["signals"] = list(args.signal)
+    align = _build_v2_alignment_from_args(args)
+    if align is not None:
+        params["alignment"] = align
+    if args.limit is not None:
+        params["limit"] = args.limit
+    if args.offset is not None:
+        params["offset"] = args.offset
+    req_obj: dict[str, object] = {
+        "schema_version": SCHEMA_VERSION_V2,
+        "command": "filter",
+        "context": ctx,
+        "params": params,
+    }
+    if args.workspace:
+        req_obj["workspace"] = args.workspace
+    return req_obj
 
 
 def _build_v2_inspect_request(args: argparse.Namespace) -> dict[str, object]:
@@ -418,6 +532,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     only_active=args.only_active,
                     limit=DEFAULT_INSPECT_LIMIT if args.limit is None else args.limit,
                 )
+        elif cmd == "filter":
+            req = _build_v2_filter_request(args)
+            payload = execute_v2_request(req)
         elif cmd in ("stats", "eval"):
             payload = run_stats_or_eval(
                 command=cmd,

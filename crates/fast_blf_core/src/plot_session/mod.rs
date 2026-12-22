@@ -33,6 +33,7 @@ use crate::frame_cache::{self, CacheMeta, CacheOptions, CachedMessageMeta};
 
 mod outlier;
 mod analysis;
+mod v2_ops;
 mod perf_timing;
 use perf_timing::PerfTiming;
 mod viewport;
@@ -2614,6 +2615,29 @@ impl PlotSession {
         let inner = Arc::clone(&self.inner);
         let result = py.detach(move || {
             inner.find_events_impl(&key, &op, threshold, min_duration_s, t0, t1, max_events)
+        })?;
+        result.to_pydict(py)
+    }
+
+    /// v2.0 AI primitive: return canonical TimeOrigin (`{unix_s, has_wall_clock}`) from CacheMeta.
+    pub fn v2_origin<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let (unix_s, has_wall) = self.inner.v2_origin_impl();
+        let out = PyDict::new(py);
+        out.set_item("unix_s", unix_s)?;
+        out.set_item("has_wall_clock", has_wall)?;
+        Ok(out)
+    }
+
+    /// v2.0 AI primitive: filter precise time segments via declarative AST in Rust.
+    pub fn v2_filter<'py>(
+        &self,
+        py: Python<'py>,
+        spec_json: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let json_owned = spec_json.to_string();
+        let inner = Arc::clone(&self.inner);
+        let result = py.detach(move || {
+            catch_session_panic("v2_filter", || inner.v2_filter_impl(&json_owned))
         })?;
         result.to_pydict(py)
     }

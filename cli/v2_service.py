@@ -20,6 +20,7 @@ from cli.schema import (
     loads_bounded,
 )
 from cli.v2_context import resolve_v2_context
+from cli.v2_filter import run_v2_filter
 from cli.v2_inspect import run_v2_inspect
 from cli.v2_schema import (
     SCHEMA_VERSION_V2,
@@ -71,9 +72,12 @@ def execute_v2_request(request: dict[str, Any]) -> dict[str, Any]:
     cmd = req["command"]
     resolved = resolve_v2_context(req["context"])
     params = req["params"]
+    workspace = req.get("workspace")
 
     if cmd == "inspect":
         return run_v2_inspect(resolved, params)
+    if cmd == "filter":
+        return run_v2_filter(resolved, params, workspace=workspace)
 
     raise CliError(
         ERR_UNSUPPORTED,
