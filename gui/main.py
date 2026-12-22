@@ -115,6 +115,7 @@ try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path �
         resolve_icon_path,
         resolve_theme_path,
     )
+    import platform_polish
     import ui_kit
     import updater as app_updater
     import view_tabs
@@ -245,6 +246,7 @@ except ImportError:  # 作为包导入（gui.main）时
         resolve_icon_path,
         resolve_theme_path,
     )
+    from gui import platform_polish
     from gui import ui_kit
     from gui import updater as app_updater
     from gui import view_tabs
@@ -10053,6 +10055,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
     plot_test = "--selftest-plot" in args[1:]
     plot_perf = "--selftest-plot-perf" in args[1:]
     dump_target = _dump_target(args[1:])
+    platform_polish.configure_high_dpi_before_app()
     app = QApplication.instance() or QApplication(args)
     # QApplication.instance() 的静态返回类型是 QCoreApplication|QApplication，收窄一次，
     # 后面 setWindowIcon / setStyleSheet 这类 QApplication 专有 API 的类型检查才干净。
@@ -10063,7 +10066,9 @@ def _main_impl(argv: list[str] | None = None) -> int:
     app.setStyle("Fusion")
     app.setAttribute(Qt.ApplicationAttribute.AA_DontShowShortcutsInContextMenus, False)
     font = _ui_font()
-    font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias); app.setFont(font)
+    platform_polish.configure_app_font(font)
+    app.setFont(font)
+    platform_polish.install_windows_window_polish(app)
     any_selftest = any((selftest, deep, config_test, monotonic_test, progress_test,
                         parse_test, fill_test, plot_test, plot_perf, dump_target is not None))
     initial_mode = theme_tokens.DARK_MODE if any_selftest else theme_tokens.load_saved_mode()

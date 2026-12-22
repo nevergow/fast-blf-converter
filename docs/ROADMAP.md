@@ -120,7 +120,7 @@
 
 ### 专项 UI 体验修复（U1–U5，本轮优先穿插完成）
 
-- [ ] **U1 Windows 界面显示效果优化。** 针对 Windows 高分屏（125%/150%/175%）、DirectWrite 字体渲染与深/浅色原生标题栏差异专项优化：启用 `HighDpiScaleFactorRoundingPolicy.PassThrough`、为 Windows 窗口接入 DWM 深/浅色标题栏（`DwmSetWindowAttribute`）、优化 Windows 字体栈（拉丁/数字 `Segoe UI Variable / Segoe UI` + 中文 `Microsoft YaHei UI`，等宽 `Cascadia Mono / Consolas` 替换硬编码 `JetBrains Mono`）、同步配置 Fusion `QPalette` 与控件细节（滚动条/分隔线/内边距），保持 macOS 原观感并提升 Windows 清晰度与高级感。
+- [x] **U1 Windows 界面显示效果优化。** 新增 `gui/platform_polish.py` 并注册至 `packaging/FastBLFConverter.spec`，接入 `gui/main.py`、`gui/theme_loader.py`、`gui/plot_selected_list.py` 与 `gui/plot_view.py`：Windows 启用 `HighDpiScaleFactorRoundingPolicy.PassThrough`（125%/150%/175% 缩放清晰）、DWM 深/浅色标题栏与 Win11 标题栏/边框底色融合（含全局事件过滤器与主题切换即时刷新）、Segoe UI Variable / Segoe UI + Microsoft YaHei UI 与 Cascadia Mono / Consolas 字体栈及 DirectWrite `PreferVerticalHinting`、全量 Fusion `QPalette` 同步与 Windows 精修 QSS overlay（菜单/下拉/滚动条/字重），同时保持 macOS 原生观感。单测 `tests/test_u1_windows_polish.py`（7/7），回归 `sol-u1-windows-polish/run-cvsssvp5` 全通过。
 - [ ] **U2 图例「信号名 / Y 值」两列列宽可调。** 在图例表头新增可拖拽分隔句柄，支持自由调节「信号名」与「Y 值」列宽（双击复位默认宽度，宽度持久化并在列表重绘时实时生效）。
 - [ ] **U3 弹出窗口均支持调整大小。** 审查并改造项目全部弹出对话框与浮层窗口（含 `ViewRefFloatingWindow`、`CurveStylePopover`、`ViewStylePopover`、`AboutDialog` 及其他固定尺寸弹窗），取消不必要的 `setFixedSize`/`setFixedWidth` 限制，提供尺寸拖拽与合理最小尺寸约束。
 - [ ] **U4 信号标签折叠按钮图标修复。** 补齐 `gui/icons.py` 缺失的 `"chevron-up"`（及顺带补齐 `"check-all"`、`"clear"`、`"more-v"`）矢量图标绘制分支，解决信号标签栏展开时折叠按钮显示为空白正方形的问题。

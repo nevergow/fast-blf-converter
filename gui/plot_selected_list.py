@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 
 try:
     import icons as ui_icons  # type: ignore
+    import theme_loader  # type: ignore
     import theme_tokens  # type: ignore
     from plot_format import (  # type: ignore
         SIGNAL_DRAG_MIME,
@@ -32,6 +33,7 @@ try:
     )
 except ImportError:
     from gui import icons as ui_icons  # type: ignore
+    from gui import theme_loader  # type: ignore
     from gui import theme_tokens  # type: ignore
     from gui.plot_format import (  # type: ignore
         SIGNAL_DRAG_MIME,
@@ -274,7 +276,7 @@ class _SelectedSignalDelegate(QStyledItemDelegate):
                 has_num = bool(visible and val_display != "—")
                 unit_suffix = f" {unit}" if (show_units and unit and has_num) else ""
                 val_font = QFont(opt.font)
-                val_font.setFamily("JetBrains Mono")
+                val_font.setFamily(theme_loader.mono_font_family())
                 val_font.setStyleHint(QFont.StyleHint.Monospace)
                 val_font = _scaled_font(val_font, -1.5, weight=QFont.Weight.Medium)
                 val_fm = QFontMetrics(val_font)

@@ -19,10 +19,12 @@ from PySide6.QtWidgets import QApplication
 
 try:
     import icons as ui_icons  # type: ignore
+    import platform_polish  # type: ignore
     import theme_tokens  # type: ignore
     from log_setup import LOGGER_NAME  # type: ignore
 except ImportError:
     from gui import icons as ui_icons  # type: ignore
+    from gui import platform_polish  # type: ignore
     from gui import theme_tokens  # type: ignore
     from gui.log_setup import LOGGER_NAME  # type: ignore
 
@@ -35,10 +37,10 @@ _APP_ICON_CACHE: dict[str, QIcon] = {}
 _FONT_FAMILIES_CACHE: set[str] | None = None
 _THEME_QSS_CACHE: dict[str, str] = {}
 
-#: UI 字体候选：Windows 命中 YaHei UI，macOS 落到 PingFang SC（与 theme.qss 一致）。
-UI_FONT_FAMILIES = ("Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Segoe UI")
-#: 等宽字体候选（进度区右侧百分比/耗时）：Windows 命中 Consolas，macOS 落到 Menlo。
-MONO_FONT_FAMILIES = ("Consolas", "Cascadia Mono", "Menlo", "Monaco", "Courier New")
+#: UI 字体候选：Windows 优先 Segoe UI Variable / Segoe UI（拉丁+数字清晰，中文自然回落 YaHei UI），macOS 优先 PingFang SC。
+UI_FONT_FAMILIES = platform_polish.ui_font_families()
+#: 等宽字体候选：Windows 优先 Cascadia Mono / Consolas，macOS 优先 SF Mono / Menlo。
+MONO_FONT_FAMILIES = platform_polish.mono_font_families()
 #: theme.qss 里的全局字体声明（加载时会被替换成本机可用的族，见 load_theme）。
 THEME_FONT_DECL = ('font-family: "Microsoft YaHei UI", "Microsoft YaHei", '
                    '"PingFang SC", "Segoe UI", sans-serif;')
@@ -129,6 +131,8 @@ def _set_windows_app_user_model_id() -> None:
 def _cached_font_families() -> set[str]:
     """缓存本机字体族集合，避免每次切换主题反复查询 QFontDatabase。"""
     global _FONT_FAMILIES_CACHE
+    if QApplication.instance() is None:
+        return set()
     if _FONT_FAMILIES_CACHE is None:
         _FONT_FAMILIES_CACHE = set(QFontDatabase.families())
     return _FONT_FAMILIES_CACHE
@@ -217,14 +221,22 @@ def _runtime_mono_decl() -> str | None:
     return "font-family: " + ", ".join(families) + ", monospace;"
 
 
+def mono_font_family() -> str:
+    """返回本机首选等宽字体族名（供 QPainter / 委托绘制数值时跨平台统一使用）。"""
+    return _resolve_mono_family() or (
+        "Consolas" if platform_polish.is_windows() else "Menlo"
+    )
+
+
 def _ui_font() -> QFont:
     """挑一个本机真实存在的 UI 字体，避免 ``missing font family`` 警告。"""
     family = _resolve_font_family()
     if family:
-        return QFont(family, 9)
-    font = QFont()
-    font.setPointSize(9)
-    return font
+        font = QFont(family, 9)
+    else:
+        font = QFont()
+        font.setPointSize(9)
+    return platform_polish.configure_app_font(font)
 
 
 def _mono_font() -> QFont:
@@ -234,6 +246,9 @@ def _mono_font() -> QFont:
         QFontDatabase.SystemFont.FixedFont)
     font.setPointSize(9)
     font.setStyleHint(QFont.StyleHint.Monospace)
+    font.setStyleStrategy(
+        QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality
+    )
     return font
 
 
@@ -262,7 +277,9 @@ def load_theme(app: QApplication, mode: str | None = None) -> None:
     cached_qss = _THEME_QSS_CACHE.get(requested)
     if cached_qss is not None:
         theme_tokens.set_mode(requested)
+        platform_polish.apply_app_palette(app, requested)
         app.setStyleSheet(cached_qss)
+        platform_polish.refresh_all_windows_titlebar(app, requested)
         return
     theme_path = resolve_theme_path(requested)
     try:
@@ -279,5 +296,10 @@ def load_theme(app: QApplication, mode: str | None = None) -> None:
     if ui_assets is not None:
         assets_posix = ui_assets.resolve().as_posix()
         stylesheet = stylesheet.replace("url(assets/ui/", f"url({assets_posix}/")
+    win_overlay = platform_polish.windows_qss_overlay(active)
+    if win_overlay:
+        stylesheet = stylesheet + win_overlay
     _THEME_QSS_CACHE[active] = stylesheet
+    platform_polish.apply_app_palette(app, active)
     app.setStyleSheet(stylesheet)
+    platform_polish.refresh_all_windows_titlebar(app, active)

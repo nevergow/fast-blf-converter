@@ -161,3 +161,6 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
   - `gui/computed_expr.py` 增补公式长度（16 KiB）与编译后 AST 深度/节点数校验；`cli/schema.py` 新增 v2 错误码与 `loads_bounded` 并接入 `cli/mcp_server.py`、`cli/cmd_export.py`。
   - 新增 `tests/test_n1_security_baseline.py`（6/6）及 Rust `computed` 2 项安全单测；全量门禁 `sol-n1-security/run-yt_seaxb`：Release/Debug 构建、Rust 203+4、Pytest 158/158、Acceptance 56/56、9 项离屏自检、Git guard 全部通过（rc=0）。
   - 同步在 `docs/ROADMAP.md` 登记用户新增专项 UI 体验修复 U1–U5 及延后项 R1（`plot_view.py`/`main.py` 瘦身至 2000–3000 行，下阶段单独处理）。
+- **U1 Windows 界面显示效果优化**（接续 commit `52767f2`）：
+  - 新增 `gui/platform_polish.py`（并在 `packaging/FastBLFConverter.spec` 注册），涵盖 Windows 分数 DPI `PassThrough`、DirectWrite `PreferVerticalHinting` 与 9.75pt 字号对齐、Windows 优先 `Segoe UI Variable / Segoe UI`（中文回落 `Microsoft YaHei UI`）与 `Cascadia Mono / Consolas` 等宽字体栈、深浅双主题全量 Fusion `QPalette` 同步、DWM 深/浅色标题栏与 Win11 标题栏/边框底色融合（带全局事件过滤器自动覆盖全部顶层窗口与弹窗）、Windows 精修 QSS overlay；替换 `plot_selected_list.py` 与 `plot_view.py` 硬编码等宽字体为 `theme_loader.mono_font_family()`，同时修复 `_cached_font_families()` 在无 `QApplication` 时的安全降级。
+  - 新增 `tests/test_u1_windows_polish.py`（7/7）；验证门禁 `sol-u1-windows-polish/run-cvsssvp5`（Pytest 165/165、Acceptance 56/56、selftest / selftest-config / selftest-plot、Git guard 全通过）。

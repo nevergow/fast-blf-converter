@@ -67,6 +67,7 @@ a = Analysis(
         "dbc_filter",
         "main_worker",
         "main_dialogs",
+        "platform_polish",
         "theme_loader",
         "selftest_core",
         "selftest_convert",

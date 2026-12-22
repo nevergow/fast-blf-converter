@@ -72,6 +72,7 @@ try:
     import plot_y_range  # type: ignore
     from plot_live_readouts import LiveReadoutPanel  # type: ignore
     from plot_enum_query import EnumSampleQuery  # type: ignore
+    import theme_loader  # type: ignore
     import theme_tokens  # type: ignore
     import view_tabs  # type: ignore
 except ImportError:
@@ -94,6 +95,7 @@ except ImportError:
     from gui import plot_y_range  # type: ignore
     from gui.plot_live_readouts import LiveReadoutPanel  # type: ignore
     from gui.plot_enum_query import EnumSampleQuery  # type: ignore
+    from gui import theme_loader  # type: ignore
     from gui import theme_tokens  # type: ignore
     from gui import view_tabs  # type: ignore
 
@@ -3627,8 +3629,9 @@ class PlotCanvas(QWidget):
 
         name_font = _scaled_font(self.font(), -1.2, weight=QFont.Weight.DemiBold)
         sub_font = _scaled_font(self.font(), -2.0)
-        mono_font = QFont("SF Mono" if sys.platform == "darwin" else "Consolas")
-        mono_font.setPointSizeF(max(9.0, self.font().pointSizeF() - 1.8))
+        mono_font = _scaled_font(self.font(), -1.8)
+        mono_font.setFamily(theme_loader.mono_font_family())
+        mono_font.setStyleHint(QFont.StyleHint.Monospace)
         name_fm = QFontMetrics(name_font)
         sub_fm = QFontMetrics(sub_font)
         mono_fm = QFontMetrics(mono_font)
