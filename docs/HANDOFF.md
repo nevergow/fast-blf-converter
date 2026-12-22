@@ -189,4 +189,8 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 - **N4 类 Excel 声明式公式库与命名计算变量底座**（接续 commit `8000fd3`）：
   - Rust 内核：`plot_session/v2_ops.rs` 新增 `PlotSession.v2_derive`（按片段重置状态机求值、自动构建金字塔与统计并注册到 `state.computed`，支持同批次与跨进程链式引用）；`v2_expr.rs` 补齐 5 类函数与空值/缺口/循环单测。
   - Python 服务：新增 `cli/v2_derive.py`（拓扑排序、循环检测、通配符展开、manifest 持久化与 `replay_derived_into_session`）、`cli/v2_variables.py`（`VariableStore` 稳定 key、重命名保引用、依赖拓扑、上游失效 `downstream_dependents`、DBC SHA-256 指纹绑定自动恢复与异构 DBC 候选匹配）；接入 `cli/v2_filter.py`、`cli/v2_service.py` 与 `cli/main.py`（`derive` 子命令）。
-  - 测试：Rust `v2_expr` 4/4 + `tests/test_n4_v2_derive.py` 3/3（通过 Schema 2020-12 校验且保留 v1 `diff` 导数兼容）；回归 Rust 107 lib、Pytest 23/23、Acceptance 56/56、`--selftest` / `--selftest-plot` 全通过；下一步进入 **N5（aggregate / detect 精确分析）**。
+  - 测试：Rust `v2_expr` 4/4 + `tests/test_n4_v2_derive.py` 3/3（通过 Schema 2020-12 校验且保留 v1 `diff` 导数兼容）；回归 Rust 107 lib、Pytest 23/23、Acceptance 56/56、`--selftest` / `--selftest-plot` 全通过。
+- **N5 aggregate / detect 精确分析**（接续 commit `018b09b`）：
+  - Rust 内核：新增 `crates/fast_blf_core/src/plot_session/v2_analysis.rs`（`PlotSession.v2_aggregate` / `v2_detect`），落地全 9 种聚合指标与 `time_bucket` / `enum` 跨边界线性插值分段积分，以及 `threshold` / `state_change` / `edge` 三模式精确事件检测。
+  - Python 服务：新增 `cli/v2_aggregate.py`、`cli/v2_detect.py` 并接入 `cli/v2_service.py` 与 `cli/main.py`（`aggregate` / `detect` 子命令）。
+  - 测试：Rust `v2_analysis` 1/1 + `tests/test_n5_v2_aggregate_detect.py` 2/2（通过 Schema 2020-12 校验，且时间桶/枚举分组梯形积分总和与全域严格守恒）；回归 Rust 108 lib、Pytest 33/33、Acceptance 56/56、`--selftest` / `--selftest-plot` 全通过；下一步进入 **N6（render / export 与视觉初筛）**。

@@ -19,8 +19,10 @@ from cli.schema import (
     CliError,
     loads_bounded,
 )
+from cli.v2_aggregate import run_v2_aggregate
 from cli.v2_context import resolve_v2_context
 from cli.v2_derive import run_v2_derive
+from cli.v2_detect import run_v2_detect
 from cli.v2_filter import run_v2_filter
 from cli.v2_inspect import run_v2_inspect
 from cli.v2_schema import (
@@ -81,6 +83,10 @@ def execute_v2_request(request: dict[str, Any]) -> dict[str, Any]:
         return run_v2_filter(resolved, params, workspace=workspace)
     if cmd == "derive":
         return run_v2_derive(resolved, params, workspace=workspace)
+    if cmd == "aggregate":
+        return run_v2_aggregate(resolved, params)
+    if cmd == "detect":
+        return run_v2_detect(resolved, params)
 
     raise CliError(
         ERR_UNSUPPORTED,

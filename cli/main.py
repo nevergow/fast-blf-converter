@@ -328,6 +328,51 @@ def build_parser() -> argparse.ArgumentParser:
     p_drv.add_argument("--hz", type=float, default=None, help="Fixed Hz when --align fixed.")
     p_drv.add_argument("--max-gap", type=float, default=None, help="Optional max ZOH hold duration in seconds.")
 
+    p_agg = sub.add_parser(
+        "aggregate",
+        help="[v2.0] Compute exact scalar/grouped statistics (min/max/mean/std/quantile/trapz/duration_where/argmin/argmax).",
+    )
+    _add_common_source_args(p_agg, dbc_required=False, blf_required=False)
+    _add_v2_envelope_args(p_agg, default_version="2.0")
+    p_agg.add_argument("--signal", action="append", default=[], help="Target signal key or unambiguous name (repeatable).")
+    p_agg.add_argument(
+        "--metric",
+        action="append",
+        default=[],
+        metavar="ID:OP[:ARG]",
+        help="Metric spec, e.g. peak:max, p95:quantile:0.95, energy:trapz, hi_dur:duration_where:Current>10 (repeatable).",
+    )
+    p_agg.add_argument("--group-by-bucket", default="", help="Group by fixed time bucket width (e.g. '10s', '500ms').")
+    p_agg.add_argument("--group-by-enum", default="", help="Group by DBC enum signal key/name.")
+    p_agg.add_argument("--start", default=None, help="Window start.")
+    p_agg.add_argument("--end", default=None, help="Window end.")
+    p_agg.add_argument("--time-format", default="relative_s", choices=["relative_s", "relative_ms", "unix_s", "absolute"])
+    p_agg.add_argument("--align", default="union", choices=["union", "trigger", "fixed"])
+    p_agg.add_argument("--trigger", default="")
+    p_agg.add_argument("--hz", type=float, default=None)
+    p_agg.add_argument("--max-gap", type=float, default=None)
+    p_agg.add_argument("--limit", type=int, default=None)
+    p_agg.add_argument("--offset", type=int, default=None)
+
+    p_det = sub.add_parser(
+        "detect",
+        help="[v2.0] Detect threshold-duration, state_change, or slope/edge events.",
+    )
+    _add_common_source_args(p_det, dbc_required=False, blf_required=False)
+    _add_v2_envelope_args(p_det, default_version="2.0")
+    p_det.add_argument("--signal", default="", help="Target signal key or unambiguous name.")
+    p_det.add_argument("--mode", default="threshold", choices=["threshold", "state_change", "edge"])
+    p_det.add_argument("--op", default="", choices=["", "gt", "ge", "lt", "le", "eq", "ne"])
+    p_det.add_argument("--threshold", type=float, default=None)
+    p_det.add_argument("--direction", default="", choices=["", "rise", "fall", "either"])
+    p_det.add_argument("--slope-threshold", type=float, default=None)
+    p_det.add_argument("--min-duration", type=float, default=0.0)
+    p_det.add_argument("--start", default=None)
+    p_det.add_argument("--end", default=None)
+    p_det.add_argument("--time-format", default="relative_s", choices=["relative_s", "relative_ms", "unix_s", "absolute"])
+    p_det.add_argument("--limit", type=int, default=None)
+    p_det.add_argument("--offset", type=int, default=None)
+
     sub.add_parser(
         "mcp",
         help="Start the stdlib JSON-RPC 2.0 MCP server over stdio.",
@@ -509,6 +554,131 @@ def _build_v2_derive_request(args: argparse.Namespace) -> dict[str, object]:
     return req_obj
 
 
+def _parse_cli_metric_spec(raw: str) -> dict[str, object]:
+    parts = str(raw or "").split(":", 2)
+    if len(parts) < 2:
+        raise CliError(ERR_BAD_ARGS, f"Invalid --metric {raw!r}; expected ID:OP[:ARG]")
+    mid = parts[0].strip()
+    op = parts[1].strip()
+    arg = parts[2].strip() if len(parts) == 3 else ""
+    item: dict[str, object] = {"id": mid, "op": op}
+    if op == "quantile":
+        if not arg:
+            raise CliError(ERR_BAD_ARGS, f"quantile metric {mid!r} requires ':q' (e.g. p95:quantile:0.95)")
+        try:
+            item["q"] = float(arg)
+        except ValueError as exc:
+            raise CliError(ERR_BAD_ARGS, f"Invalid quantile value {arg!r}") from exc
+    elif op == "duration_where":
+        if not arg:
+            raise CliError(ERR_BAD_ARGS, f"duration_where metric {mid!r} requires ':CONDITION'")
+        item["condition"] = parse_v2_expr_text(arg)
+    return item
+
+
+def _build_v2_aggregate_request(args: argparse.Namespace) -> dict[str, object]:
+    if args.request:
+        conflict = any([
+            bool(args.blf), bool(args.dbc), bool(args.ref_id), bool(args.ref_path),
+            bool(args.signal), bool(args.metric), bool(args.group_by_bucket), bool(args.group_by_enum),
+            args.start is not None, args.end is not None, args.limit is not None, args.offset is not None,
+        ])
+        if conflict:
+            raise CliError(ERR_BAD_ARGS, "--request cannot be combined with individual CLI flags")
+        req = load_v2_request_json(args.request)
+        if req.get("command") != "aggregate":
+            raise CliError(ERR_BAD_ARGS, f"Request command mismatch: expected 'aggregate', got {req.get('command')!r}")
+        if args.workspace and "workspace" not in req:
+            req["workspace"] = args.workspace
+        return req
+
+    ctx = _build_v2_context_from_args(args)
+    win = _build_v2_window_from_args(args)
+    if win is not None:
+        ctx["window"] = win
+    metrics = [_parse_cli_metric_spec(m) for m in (args.metric or [])]
+    if not metrics:
+        metrics = [
+            {"id": "min", "op": "min"},
+            {"id": "max", "op": "max"},
+            {"id": "mean", "op": "mean"},
+        ]
+    params: dict[str, object] = {"signals": list(args.signal or []), "metrics": metrics}
+    if args.group_by_bucket and args.group_by_enum:
+        raise CliError(ERR_BAD_ARGS, "Cannot specify both --group-by-bucket and --group-by-enum")
+    if args.group_by_bucket:
+        params["group_by"] = {"mode": "time_bucket", "width": args.group_by_bucket}
+    elif args.group_by_enum:
+        params["group_by"] = {"mode": "enum", "signal": args.group_by_enum}
+    align = _build_v2_alignment_from_args(args)
+    if align is not None:
+        params["alignment"] = align
+    if args.limit is not None:
+        params["limit"] = args.limit
+    if args.offset is not None:
+        params["offset"] = args.offset
+    req_obj: dict[str, object] = {
+        "schema_version": SCHEMA_VERSION_V2,
+        "command": "aggregate",
+        "context": ctx,
+        "params": params,
+    }
+    if args.workspace:
+        req_obj["workspace"] = args.workspace
+    return req_obj
+
+
+def _build_v2_detect_request(args: argparse.Namespace) -> dict[str, object]:
+    if args.request:
+        conflict = any([
+            bool(args.blf), bool(args.dbc), bool(args.ref_id), bool(args.ref_path),
+            bool(args.signal), bool(args.op), args.threshold is not None,
+            bool(args.direction), args.slope_threshold is not None,
+            args.start is not None, args.end is not None, args.limit is not None, args.offset is not None,
+        ])
+        if conflict:
+            raise CliError(ERR_BAD_ARGS, "--request cannot be combined with individual CLI flags")
+        req = load_v2_request_json(args.request)
+        if req.get("command") != "detect":
+            raise CliError(ERR_BAD_ARGS, f"Request command mismatch: expected 'detect', got {req.get('command')!r}")
+        if args.workspace and "workspace" not in req:
+            req["workspace"] = args.workspace
+        return req
+
+    ctx = _build_v2_context_from_args(args)
+    win = _build_v2_window_from_args(args)
+    if win is not None:
+        ctx["window"] = win
+    params: dict[str, object] = {
+        "signal": args.signal,
+        "mode": args.mode,
+        "min_duration": args.min_duration,
+    }
+    if args.mode == "threshold":
+        if args.op:
+            params["op"] = args.op
+        if args.threshold is not None:
+            params["threshold"] = args.threshold
+    elif args.mode == "edge":
+        if args.direction:
+            params["direction"] = args.direction
+        if args.slope_threshold is not None:
+            params["slope_threshold"] = args.slope_threshold
+    if args.limit is not None:
+        params["limit"] = args.limit
+    if args.offset is not None:
+        params["offset"] = args.offset
+    req_obj: dict[str, object] = {
+        "schema_version": SCHEMA_VERSION_V2,
+        "command": "detect",
+        "context": ctx,
+        "params": params,
+    }
+    if args.workspace:
+        req_obj["workspace"] = args.workspace
+    return req_obj
+
+
 def _build_v2_inspect_request(args: argparse.Namespace) -> dict[str, object]:
     if args.request:
         conflict = any(
@@ -620,6 +790,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             payload = execute_v2_request(req)
         elif cmd == "derive":
             req = _build_v2_derive_request(args)
+            payload = execute_v2_request(req)
+        elif cmd == "aggregate":
+            req = _build_v2_aggregate_request(args)
+            payload = execute_v2_request(req)
+        elif cmd == "detect":
+            req = _build_v2_detect_request(args)
             payload = execute_v2_request(req)
         elif cmd in ("stats", "eval"):
             payload = run_stats_or_eval(

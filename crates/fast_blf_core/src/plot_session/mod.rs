@@ -34,6 +34,7 @@ use crate::frame_cache::{self, CacheMeta, CacheOptions, CachedMessageMeta};
 mod outlier;
 mod analysis;
 mod v2_ops;
+mod v2_analysis;
 mod perf_timing;
 use perf_timing::PerfTiming;
 mod viewport;
@@ -2654,6 +2655,34 @@ impl PlotSession {
             catch_session_panic("v2_derive", || inner.v2_derive_impl(&json_owned))
         })?;
         v2_ops::derive_results_to_pylist(py, &rows)
+    }
+
+    /// v2.0 AI primitive: exact scalar/grouped aggregations on raw/derived samples in Rust.
+    pub fn v2_aggregate<'py>(
+        &self,
+        py: Python<'py>,
+        spec_json: &str,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let json_owned = spec_json.to_string();
+        let inner = Arc::clone(&self.inner);
+        let rows = py.detach(move || {
+            catch_session_panic("v2_aggregate", || inner.v2_aggregate_impl(&json_owned))
+        })?;
+        v2_analysis::agg_rows_to_pylist(py, &rows)
+    }
+
+    /// v2.0 AI primitive: threshold, state_change, and edge event detection in Rust.
+    pub fn v2_detect<'py>(
+        &self,
+        py: Python<'py>,
+        spec_json: &str,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let json_owned = spec_json.to_string();
+        let inner = Arc::clone(&self.inner);
+        let events = py.detach(move || {
+            catch_session_panic("v2_detect", || inner.v2_detect_impl(&json_owned))
+        })?;
+        v2_analysis::detect_events_to_pylist(py, &events)
     }
 
     pub fn close(&self) {
