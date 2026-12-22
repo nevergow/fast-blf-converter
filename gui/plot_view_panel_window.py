@@ -35,7 +35,14 @@ class ViewRefFloatingWindow(QFrame):
     MIN_HEIGHT = 200
     MAX_HEIGHT = 1040
 
-    def __init__(self, parent: QWidget | None = None, *, title_key: str = "视图与参考线") -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        title_key: str = "视图与参考线",
+        default_width: int = DEFAULT_WIDTH,
+        default_height: int = 430,
+    ) -> None:
         super().__init__(parent, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
         self.setObjectName("viewStylePopover")
         self.setMinimumSize(self.MIN_WIDTH, self.MIN_HEIGHT)
@@ -46,8 +53,8 @@ class ViewRefFloatingWindow(QFrame):
         self._drag_offset: QPoint | None = None
         self._user_moved: bool = False
         self._user_resized: bool = False
-        self._expanded_width: int = self.DEFAULT_WIDTH
-        self._expanded_height: int = 430
+        self._expanded_width: int = max(self.MIN_WIDTH, min(self.MAX_WIDTH, int(default_width)))
+        self._expanded_height: int = max(self.MIN_HEIGHT, min(self.MAX_HEIGHT, int(default_height)))
 
         self._lay = QVBoxLayout(self)
         self._lay.setContentsMargins(0, 0, 0, 0)
@@ -145,7 +152,7 @@ class ViewRefFloatingWindow(QFrame):
             hint_h = (
                 max(self.MIN_HEIGHT, min(self.MAX_HEIGHT, self._expanded_height))
                 if self._user_resized
-                else max(320, min(560, self._expanded_height))
+                else max(self.MIN_HEIGHT, min(560, self._expanded_height))
             )
             self.resize(target_w, hint_h)
 

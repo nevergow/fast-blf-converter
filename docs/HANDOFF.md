@@ -173,3 +173,8 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 - **U4 信号标签折叠按钮图标修复**（接续 commit `ddf2a8a`）：
   - `gui/icons.py` 补齐 `"chevron-up"`、`"more-v"`、`"check-all"`、`"clear"` 矢量图标绘制分支；`gui/plot_minimap.py` 完善 `SignalChipStrip.btn_collapse` 展开/折叠双态提示。
   - 新增 `tests/test_u4_signal_chip_collapse_icon.py`；验证门禁 `sol-u4-chip-icon/run-411649l9`（Pytest 170/170、Acceptance 56/56、selftest-plot、Git guard 全通过）。
+- **U5 实时读数弹出独立悬浮窗 + 全列可调列宽**（接续 commit `4a1a869`）：
+  - `gui/plot_live_readouts.py` 取消末列强制拉伸（`setStretchLastSection(False)`）、为表头增加列分隔线、支持双击表头自适应宽度及 `ui_prefs.v1`（`live_readout_col_widths`）持久化；新增 `btn_popout` 与浮动模式（解除 126px 固定高）。
+  - `gui/plot_view.py` 与 `gui/plot_lane_popup.py` 接入 `readout_popover`（`ViewRefFloatingWindow`，默认 760×280，支持八方向缩放、置顶、关闭自动回到底部）。
+  - 新增 `tests/test_u5_live_readouts.py`；验证门禁 `sol-u5-live-readouts/run-frtl8eoe`（Pytest 172/172、Acceptance 56/56、selftest / selftest-plot、Git guard 全通过）。
+  - **专项 UI 体验修复 U1–U5 全部验收完成**；下一步进入阶段 A 的 **N2（AI v2 数据查询与基础工具链）**。

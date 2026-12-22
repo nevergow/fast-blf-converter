@@ -1,18 +1,19 @@
 """Shared, collapsible readout table for every preview mode."""
 from __future__ import annotations
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPoint, Qt, Signal
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPoint, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QCursor
 from PySide6.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QHeaderView,
                                QLabel, QMenu, QSizePolicy, QTableView, QToolButton, QVBoxLayout)
 
 try:
     import i18n
+    import icons as ui_icons
     import plot_enum
     import theme_tokens
     from plot_format import _finite, _fmt_legend_val, _format_delta_time, format_tick_time
 except ImportError:
-    from gui import i18n, plot_enum, theme_tokens
+    from gui import i18n, icons as ui_icons, plot_enum, theme_tokens
     from gui.plot_format import _finite, _fmt_legend_val, _format_delta_time, format_tick_time
 
 
@@ -78,9 +79,15 @@ class LiveReadoutModel(QAbstractTableModel):
 
 
 class LiveReadoutPanel(QFrame):
-    """A fixed bottom readout area, independent of the waveform and legend panes."""
+    """A collapsible readout table that can also pop out into a resizable floating window."""
+
+    DEFAULT_COLUMN_WIDTHS = (180, 68, 135, 118, 118, 118, 102)
+    MIN_COLUMN_WIDTH = 44
+    DOCKED_TABLE_HEIGHT = 126
+    PREF_KEY_COL_WIDTHS = "live_readout_col_widths"
 
     expanded_changed = Signal(bool)
+    popout_requested = Signal()
     capture_requested = Signal(str, float)
     color_requested = Signal(str)
     menu_requested = Signal(str, QPoint)
@@ -91,6 +98,8 @@ class LiveReadoutPanel(QFrame):
         super().__init__(parent)
         self.setObjectName("liveReadoutPanel")
         self._payload = {}
+        self._floating: bool = False
+        self._restoring_widths: bool = False
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
@@ -99,7 +108,7 @@ class LiveReadoutPanel(QFrame):
         bar.setFixedHeight(30)
         header = QHBoxLayout(bar)
         header.setContentsMargins(8, 0, 8, 0)
-        header.setSpacing(8)
+        header.setSpacing(6)
         self.toggle = QToolButton(bar)
         self.toggle.setObjectName("liveReadoutToggle")
         self.toggle.setCheckable(True)
@@ -116,6 +125,15 @@ class LiveReadoutPanel(QFrame):
             button.setObjectName("liveReadoutCapture")
             button.clicked.connect(lambda _checked=False, tag=tag: self._capture(tag))
             header.addWidget(button)
+        self.btn_popout = QToolButton(bar)
+        self.btn_popout.setObjectName("liveReadoutPopout")
+        self.btn_popout.setIcon(ui_icons.icon("popout", size=14))
+        self.btn_popout.setIconSize(QSize(14, 14))
+        self.btn_popout.setFixedSize(24, 24)
+        self.btn_popout.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_popout.setToolTip(i18n.tr("弹出为独立悬浮窗（关闭后自动回到底部）"))
+        self.btn_popout.clicked.connect(self.popout_requested.emit)
+        header.addWidget(self.btn_popout, 0, Qt.AlignmentFlag.AlignVCenter)
         outer.addWidget(bar)
 
         self.model = LiveReadoutModel(self)
@@ -128,25 +146,93 @@ class LiveReadoutPanel(QFrame):
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setDefaultSectionSize(23)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        self.table.horizontalHeader().setStretchLastSection(True)
-        for column, width in enumerate((180, 65, 135, 120, 120, 120, 100)):
-            self.table.setColumnWidth(column, width)
-        self.table.setFixedHeight(126)
+        h_hdr = self.table.horizontalHeader()
+        h_hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        h_hdr.setStretchLastSection(False)
+        h_hdr.setMinimumSectionSize(self.MIN_COLUMN_WIDTH)
+        h_hdr.setCascadingSectionResizes(False)
+        h_hdr.sectionResized.connect(self._on_section_resized)
+        h_hdr.sectionHandleDoubleClicked.connect(self.table.resizeColumnToContents)
+        self._load_saved_column_widths()
+        self.table.setFixedHeight(self.DOCKED_TABLE_HEIGHT)
         self.table.setMinimumWidth(0)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._on_table_context_menu)
         self.table.clicked.connect(self._on_table_clicked)
         self.table.doubleClicked.connect(self._on_table_double_clicked)
-        outer.addWidget(self.table)
+        outer.addWidget(self.table, 1)
         self.set_expanded(False)
         self.apply_theme()
+
+    def _load_saved_column_widths(self) -> None:
+        widths = list(self.DEFAULT_COLUMN_WIDTHS)
+        try:
+            saved = theme_tokens.load_ui_prefs().get(self.PREF_KEY_COL_WIDTHS)
+            if isinstance(saved, list) and len(saved) == len(self.DEFAULT_COLUMN_WIDTHS):
+                widths = [max(self.MIN_COLUMN_WIDTH, min(900, int(w))) for w in saved]
+        except Exception:
+            widths = list(self.DEFAULT_COLUMN_WIDTHS)
+        self.set_column_widths(widths, persist=False)
+
+    def column_widths(self) -> list[int]:
+        return [int(self.table.columnWidth(c)) for c in range(len(self.model.HEADERS))]
+
+    def set_column_widths(self, widths, *, persist: bool = False) -> None:
+        self._restoring_widths = True
+        try:
+            for col, w in enumerate(widths):
+                if col >= len(self.model.HEADERS):
+                    break
+                clamped = max(self.MIN_COLUMN_WIDTH, min(900, int(w)))
+                self.table.setColumnWidth(col, clamped)
+        finally:
+            self._restoring_widths = False
+        if persist:
+            self._persist_column_widths()
+
+    def reset_column_widths(self, *, persist: bool = True) -> None:
+        self.set_column_widths(self.DEFAULT_COLUMN_WIDTHS, persist=persist)
+
+    def _persist_column_widths(self) -> None:
+        try:
+            prefs = theme_tokens.load_ui_prefs()
+            prefs[self.PREF_KEY_COL_WIDTHS] = self.column_widths()
+            theme_tokens.save_ui_prefs(prefs)
+        except Exception:
+            pass
+
+    def _on_section_resized(self, _logical_index: int, _old_size: int, _new_size: int) -> None:
+        if self._restoring_widths:
+            return
+        self._persist_column_widths()
+
+    def is_floating(self) -> bool:
+        return bool(self._floating)
+
+    def set_popout_button_visible(self, visible: bool) -> None:
+        self.btn_popout.setVisible(bool(visible))
+
+    def set_floating_mode(self, floating: bool) -> None:
+        flag = bool(floating)
+        self._floating = flag
+        self.btn_popout.setVisible(not flag)
+        if flag:
+            self.table.setMinimumHeight(100)
+            self.table.setMaximumHeight(16777215)
+            self.set_expanded(True)
+        else:
+            self.table.setFixedHeight(self.DOCKED_TABLE_HEIGHT)
+
+    def is_collapsed(self) -> bool:
+        return not self.is_expanded()
 
     def is_expanded(self) -> bool:
         return self.toggle.isChecked()
 
     def set_expanded(self, expanded: bool) -> None:
         expanded = bool(expanded)
+        if self._floating and not expanded:
+            expanded = True
         if self.toggle.isChecked() != expanded:
             self.toggle.setChecked(expanded)
             return
@@ -238,17 +324,22 @@ class LiveReadoutPanel(QFrame):
         self.capture_b.setText(i18n.tr("设为 B"))
         for button in (self.capture_a, self.capture_b):
             button.setToolTip(i18n.tr("将最近一次定位的时间设为游标"))
+        self.btn_popout.setIcon(ui_icons.icon("popout", size=14))
+        self.btn_popout.setToolTip(i18n.tr("弹出为独立悬浮窗（关闭后自动回到底部）"))
         self.setStyleSheet(
             f"QFrame#liveReadoutPanel, QFrame#liveReadoutBar {{ background:{pal.surface_header}; }}"
             f"QFrame#liveReadoutBar {{ border-top:1px solid {pal.border}; }}"
-            f"QToolButton#liveReadoutToggle, QToolButton#liveReadoutCapture {{ border:0; padding:3px 6px; "
+            f"QToolButton#liveReadoutToggle, QToolButton#liveReadoutCapture, QToolButton#liveReadoutPopout "
+            f"{{ border:0; border-radius:4px; padding:3px 6px; "
             f"background:transparent; color:{pal.text_primary}; font-size:11px; }}"
-            f"QToolButton#liveReadoutToggle:hover, QToolButton#liveReadoutCapture:hover {{ background:{pal.hover}; }}"
+            f"QToolButton#liveReadoutToggle:hover, QToolButton#liveReadoutCapture:hover, "
+            f"QToolButton#liveReadoutPopout:hover {{ background:{pal.hover}; }}"
             f"QToolButton#liveReadoutCapture:disabled {{ color:{pal.text_muted}; }}"
             f"QLabel {{ color:{pal.text_secondary}; font-size:11px; }}"
             f"QTableView#liveReadoutTable {{ border:0; gridline-color:{pal.border}; background:{pal.surface}; "
             f"alternate-background-color:{pal.surface_header}; color:{pal.text_primary}; }}"
-            f"QHeaderView::section {{ padding:3px 5px; border:0; border-bottom:1px solid {pal.border}; "
+            f"QHeaderView::section {{ padding:3px 6px; border:0; border-right:1px solid {pal.border}; "
+            f"border-bottom:1px solid {pal.border}; "
             f"background:{pal.surface_header}; color:{pal.text_secondary}; }}"
         )
         self.model.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, len(self.model.HEADERS) - 1)

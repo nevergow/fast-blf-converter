@@ -24,10 +24,12 @@ try:
     import theme_tokens
     from plot_format import SeriesStyle
     from plot_live_readouts import LiveReadoutPanel
+    from plot_view_panel_window import ViewRefFloatingWindow
 except ImportError:
     from gui import i18n, icons as ui_icons, plot_signal_menu, plot_y_range, theme_tokens
     from gui.plot_format import SeriesStyle
     from gui.plot_live_readouts import LiveReadoutPanel
+    from gui.plot_view_panel_window import ViewRefFloatingWindow
 
 
 def _copy_style(style: SeriesStyle) -> SeriesStyle:
@@ -137,7 +139,9 @@ class LanePopupWindow(QDialog):
         self.canvas.lane_color_requested.connect(self.color_requested.emit)
         outer.addWidget(self.canvas, 1)
 
+        self._outer_layout = outer
         self.live_readouts = LiveReadoutPanel(self)
+        self.live_readouts.popout_requested.connect(self._popout_live_readouts)
         self.live_readouts.capture_requested.connect(self.canvas.set_cursor_time)
         self.live_readouts.color_requested.connect(self.color_requested.emit)
         self.live_readouts.menu_requested.connect(self._on_signal_menu_requested)
@@ -145,6 +149,10 @@ class LanePopupWindow(QDialog):
         self.live_readouts.computed_delete_requested.connect(self.computed_delete_requested.emit)
         self.canvas.cursor_data_changed.connect(self.live_readouts.update_payload)
         outer.addWidget(self.live_readouts, 0)
+        self.readout_popover = ViewRefFloatingWindow(
+            self, title_key="实时读数", default_width=760, default_height=280
+        )
+        self.readout_popover.closed.connect(self._on_readout_popover_closed)
 
         self.btn_ab.toggled.connect(self._on_ab_toggled)
         self.btn_fit.clicked.connect(self.canvas.fit_all)
@@ -464,7 +472,22 @@ class LanePopupWindow(QDialog):
         finally:
             self._sync_guard = False
 
+    def _popout_live_readouts(self) -> None:
+        self.live_readouts.set_floating_mode(True)
+        self.readout_popover.host_widget(self.live_readouts)
+        anchor = self.mapToGlobal(QPoint(max(380, self.width() // 2), max(260, self.height() - 40)))
+        self.readout_popover.show_above(anchor)
+
+    def _on_readout_popover_closed(self) -> None:
+        self.live_readouts.set_floating_mode(False)
+        if self.live_readouts.parentWidget() is not self:
+            self.live_readouts.setParent(self)
+            self._outer_layout.addWidget(self.live_readouts, 0)
+        self.live_readouts.setVisible(True)
+
     def closeEvent(self, event) -> None:  # noqa: N802
+        if hasattr(self, "readout_popover") and self.readout_popover.isVisible():
+            self.readout_popover.hide()
         self._disconnect_sync()
         # Detach session reference cleanly WITHOUT closing the shared PlotSession
         self.canvas._cancel_refinement()  # noqa: SLF001
@@ -480,6 +503,8 @@ class LanePopupWindow(QDialog):
         self.btn_fit.setText(i18n.tr("复位"))
         self.btn_close.setText(i18n.tr("关闭"))
         self.live_readouts.apply_theme()
+        if hasattr(self, "readout_popover"):
+            self.readout_popover.apply_theme()
         self.setStyleSheet(
             f"QDialog#lanePopupWindow {{ background: {pal.plot_bg}; }}"
             f"QFrame#lanePopupBar {{ background: {pal.surface_header}; border-bottom: 1px solid {pal.border}; }}"

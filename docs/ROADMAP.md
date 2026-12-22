@@ -124,7 +124,7 @@
 - [x] **U2 图例「信号名 / Y 值」两列列宽可调。** 在 `gui/plot_selected_panel.py` 表头新增可拖拽分隔句柄 `_LegendColResizeHandle`（悬停高亮 + `SplitHCursor`），支持自由调节「信号名」与「Y 值」列宽（安全夹紧、双击复位默认、宽度持久化到 `ui_prefs.v1`），并在 `gui/plot_selected_list.py` 委托绘制中严格对齐自定义列宽。单测 `tests/test_u2_legend_columns.py`，回归 `sol-u2-legend-cols/run-mkvg85ep` 全通过。
 - [x] **U3 弹出窗口均支持调整大小。** 在 `gui/platform_polish.py` 新增 `FramelessResizeController`（八方向边缘缩放 + 右下角可视手柄 `_CornerResizeGrip`），解除 `ViewRefFloatingWindow`、`CurveStylePopover`、`ViewStylePopover`、`AboutDialog`、`ExportProgressDialog` 等弹出窗与对话框的宽高锁定，记忆用户调宽/调高尺寸并启用 `setSizeGripEnabled(True)`。单测 `tests/test_u3_resizable_popups.py`，回归 `sol-u3-resizable-popups/run-776kzzqf` 全通过。
 - [x] **U4 信号标签折叠按钮图标修复。** 在 `gui/icons.py` 补齐 `"chevron-up"`、`"more-v"`、`"check-all"`、`"clear"` 矢量图标绘制分支，并完善 `SignalChipStrip` 展开/折叠双态提示（“收起信号标签栏”/“展开信号标签栏”），彻底解决展开时折叠按钮为空白正方形的问题。单测 `tests/test_u4_signal_chip_collapse_icon.py`，回归 `sol-u4-chip-icon/run-411649l9` 全通过。
-- [ ] **U5 实时读数面板支持独立弹出与全列可调列宽。** 为 `LiveReadoutPanel` 增加「弹出 / 收回」按钮，支持弹出可调大小的独立窗口并实时同步游标读数、设为 A/B 与右键操作；取消末列强制拉伸并增加表头列分隔线，确保所有列均可自由拖动调宽且与弹出窗口双向同步。
+- [x] **U5 实时读数面板支持独立弹出与全列可调列宽。** 为 `LiveReadoutPanel` 新增独立弹出按钮与浮动模式（复用可缩放置顶 `ViewRefFloatingWindow`，关闭自动回到底部并释放画布底部高度，`PreviewWorkspace` 与 `LanePopupWindow` 均支持），关闭末列强制拉伸并增加列分隔边框，全部 7 列均可自由拖动调宽、双击自适应并持久化至 `ui_prefs.v1`。单测 `tests/test_u5_live_readouts.py`，回归 `sol-u5-live-readouts/run-frtl8eoe` 全通过。
 
 ### 延后项（下阶段专项，本轮不实施）
 

@@ -6819,9 +6819,13 @@ class PreviewWorkspace(QWidget):
         self.minimap.fit_requested.connect(self._on_minimap_fit_requested)
         main_v.addWidget(self.minimap, 0)
 
+        self._main_col = main_col
+        self._main_v = main_v
+        self._readout_enabled = False
         self.live_readouts = LiveReadoutPanel(main_col)
         self.live_readouts.setVisible(False)
         self.live_readouts.expanded_changed.connect(lambda _expanded: self._position_floating_overlays())
+        self.live_readouts.popout_requested.connect(self.popout_live_readouts)
         self.live_readouts.capture_requested.connect(self._on_readout_capture)
         self.live_readouts.color_requested.connect(self._on_lane_color_requested)
         self.live_readouts.menu_requested.connect(self._show_signal_action_menu)
@@ -7002,6 +7006,11 @@ class PreviewWorkspace(QWidget):
         # 图例 · 已选信号独立悬浮窗（可自由拖动、置顶，关闭后自动归位右侧栏）
         self.legend_popover = ViewRefFloatingWindow(self, title_key="图例 · 已选信号")
         self.legend_popover.closed.connect(self._on_legend_popover_closed)
+        # 实时读数独立悬浮窗（可自由拖动、缩放、置顶，关闭后自动回到底部）
+        self.readout_popover = ViewRefFloatingWindow(
+            self, title_key="实时读数", default_width=760, default_height=280
+        )
+        self.readout_popover.closed.connect(self._on_readout_popover_closed)
         self.btn_pin_right_sidebar = self.selected_panel.btn_pin
 
         rp_lay.addWidget(self._right_splitter, 1)
@@ -7172,7 +7181,11 @@ class PreviewWorkspace(QWidget):
                   self.btn_ab, self.btn_ref_lines, self.btn_style, self.btn_export,
                   self._btn_xy_mode, *self._mode_buttons.values()):
             w.setEnabled(bool(enabled))
-        self.live_readouts.setVisible(bool(enabled))
+        self._readout_enabled = bool(enabled)
+        if not self._readout_enabled and hasattr(self, "readout_popover") and self.readout_popover.isVisible():
+            self.readout_popover.hide()
+        if self.live_readouts.parentWidget() is getattr(self, "_main_col", None):
+            self.live_readouts.setVisible(self._readout_enabled)
 
     # --------------------------------------------------- v1.0 悬浮控件与泳道联动 ----
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
@@ -7190,7 +7203,13 @@ class PreviewWorkspace(QWidget):
         if w < 120 or h < 120:
             return
         mm_h = self.minimap.height() if self.minimap.isVisible() else 0
-        readout_h = self.live_readouts.height() if hasattr(self, "live_readouts") and self.live_readouts.isVisible() else 0
+        readout_h = (
+            self.live_readouts.height()
+            if hasattr(self, "live_readouts")
+            and self.live_readouts.isVisible()
+            and self.live_readouts.parentWidget() is getattr(self, "_main_col", None)
+            else 0
+        )
         bottom_y = max(12, h - mm_h - readout_h - 46)
 
         qp_w = 0
@@ -7323,6 +7342,25 @@ class PreviewWorkspace(QWidget):
         self._return_selected_panel_to_right_pane()
         self._sync_right_pane_layout()
         self._sync_drawer_buttons()
+
+    def _return_live_readouts_to_bottom(self) -> None:
+        self.live_readouts.set_floating_mode(False)
+        if self.live_readouts.parentWidget() is not self._main_col:
+            self.live_readouts.setParent(self._main_col)
+            self._main_v.addWidget(self.live_readouts, 0)
+        self.live_readouts.setVisible(bool(self._readout_enabled))
+        self._position_floating_overlays()
+
+    def popout_live_readouts(self) -> None:
+        """将底部「实时读数」弹出为可自由拖动、缩放与置顶的独立悬浮窗；关闭后自动回到底部。"""
+        self.live_readouts.set_floating_mode(True)
+        self.readout_popover.host_widget(self.live_readouts)
+        anchor = self.mapToGlobal(QPoint(max(380, self.width() // 2), max(260, self.height() - 48)))
+        self.readout_popover.show_above(anchor)
+        self._position_floating_overlays()
+
+    def _on_readout_popover_closed(self) -> None:
+        self._return_live_readouts_to_bottom()
 
     def is_right_sidebar_pinned(self) -> bool:
         return bool(self.selected_panel.is_pinned())
@@ -10778,6 +10816,8 @@ class PreviewWorkspace(QWidget):
             self.btn_hud_customize.setToolTip(i18n.tr("自定义底部工具栏图标"))
         if hasattr(self, "legend_popover"):
             self.legend_popover.apply_theme()
+        if hasattr(self, "readout_popover"):
+            self.readout_popover.apply_theme()
         self.btn_maximize.setIcon(
             ui_icons.icon("minimize" if self._maximized else "maximize", size=15)
         )
