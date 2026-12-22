@@ -15,8 +15,8 @@ import ctypes
 import sys
 from typing import Any
 
-from PySide6.QtCore import QEvent, QObject, Qt
-from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPalette, QPen
 from PySide6.QtWidgets import QApplication, QWidget
 
 try:
@@ -325,3 +325,195 @@ def windows_qss_overlay(mode: str | None = None, platform: str | None = None) ->
         f"QScrollBar::handle:horizontal:hover {{ background: {pal.text_muted}; }}\n"
         f"QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0px; }}\n"
     )
+
+
+class _CornerResizeGrip(QWidget):
+    """无边框浮层右下角可拖拽调尺寸手柄，兼顾视觉提示与稳定缩放体验。"""
+
+    resized = Signal()
+
+    def __init__(self, target: QWidget) -> None:
+        super().__init__(target)
+        self._target = target
+        self.setObjectName("framelessCornerGrip")
+        self.setFixedSize(14, 14)
+        self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+        self.setToolTip("拖动调整窗口大小")
+        self._dragging = False
+        self._start_global = QPoint()
+        self._start_geo = QRect()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._start_global = event.globalPosition().toPoint()
+            self._start_geo = self._target.geometry()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._dragging and (event.buttons() & Qt.MouseButton.LeftButton):
+            delta = event.globalPosition().toPoint() - self._start_global
+            new_w = max(
+                self._target.minimumWidth(),
+                min(self._target.maximumWidth(), self._start_geo.width() + delta.x()),
+            )
+            new_h = max(
+                self._target.minimumHeight(),
+                min(self._target.maximumHeight(), self._start_geo.height() + delta.y()),
+            )
+            self._target.resize(new_w, new_h)
+            self.resized.emit()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if self._dragging and event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self.resized.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        pal = theme_tokens.current()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor(pal.text_muted), 1.3)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        w, h = self.width(), self.height()
+        painter.drawLine(w - 3, h - 7, w - 7, h - 3)
+        painter.drawLine(w - 3, h - 11, w - 11, h - 3)
+        painter.end()
+
+
+class FramelessResizeController(QObject):
+    """为无边框浮层 / 弹出窗口赋予八方向边缘拖拽缩放 + 右下角可视手柄能力。"""
+
+    BORDER = 6
+
+    def __init__(self, target: QWidget, *, on_resized=None) -> None:
+        super().__init__(target)
+        self._target = target
+        self._on_resized = on_resized
+        self._edges: int = 0
+        self._resizing: bool = False
+        self._start_global = QPoint()
+        self._start_geo = QRect()
+        target.setMouseTracking(True)
+        target.installEventFilter(self)
+        self._grip = _CornerResizeGrip(target)
+        self._grip.resized.connect(self._notify_resized)
+        self._reposition_grip()
+
+    @property
+    def grip(self) -> QWidget:
+        return self._grip
+
+    def is_resizing(self) -> bool:
+        return self._resizing
+
+    def hit_edges(self, pos: QPoint) -> int:
+        """返回位掩码：1=左 2=右 4=上 8=下。"""
+        r = self._target.rect()
+        b = self.BORDER
+        mask = 0
+        if pos.x() <= b:
+            mask |= 1
+        elif pos.x() >= r.width() - b:
+            mask |= 2
+        if pos.y() <= b:
+            mask |= 4
+        elif pos.y() >= r.height() - b:
+            mask |= 8
+        return mask
+
+    @staticmethod
+    def _cursor_for_edges(edges: int) -> Qt.CursorShape | None:
+        if edges in (1 | 4, 2 | 8):
+            return Qt.CursorShape.SizeFDiagCursor
+        if edges in (2 | 4, 1 | 8):
+            return Qt.CursorShape.SizeBDiagCursor
+        if edges in (1, 2):
+            return Qt.CursorShape.SizeHorCursor
+        if edges in (4, 8):
+            return Qt.CursorShape.SizeVerCursor
+        return None
+
+    def _reposition_grip(self) -> None:
+        w, h = self._target.width(), self._target.height()
+        gw, gh = self._grip.width(), self._grip.height()
+        self._grip.move(max(0, w - gw - 2), max(0, h - gh - 2))
+        self._grip.raise_()
+
+    def _notify_resized(self) -> None:
+        if callable(self._on_resized):
+            self._on_resized()
+
+    def _apply_resize(self, global_pos: QPoint) -> None:
+        delta = global_pos - self._start_global
+        geo = QRect(self._start_geo)
+        min_w = max(120, self._target.minimumWidth())
+        max_w = max(min_w, self._target.maximumWidth())
+        min_h = max(80, self._target.minimumHeight())
+        max_h = max(min_h, self._target.maximumHeight())
+
+        if self._edges & 2:  # right
+            new_w = max(min_w, min(max_w, self._start_geo.width() + delta.x()))
+            geo.setWidth(new_w)
+        elif self._edges & 1:  # left
+            new_w = max(min_w, min(max_w, self._start_geo.width() - delta.x()))
+            geo.setLeft(self._start_geo.right() - new_w + 1)
+
+        if self._edges & 8:  # bottom
+            new_h = max(min_h, min(max_h, self._start_geo.height() + delta.y()))
+            geo.setHeight(new_h)
+        elif self._edges & 4:  # top
+            new_h = max(min_h, min(max_h, self._start_geo.height() - delta.y()))
+            geo.setTop(self._start_geo.bottom() - new_h + 1)
+
+        self._target.setGeometry(geo)
+        self._notify_resized()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if watched is not self._target:
+            return False
+        etype = event.type()
+        if etype in (QEvent.Type.Resize, QEvent.Type.Show):
+            self._reposition_grip()
+            return False
+        if etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position().toPoint()
+            edges = self.hit_edges(pos)
+            if edges:
+                self._edges = edges
+                self._resizing = True
+                self._start_global = event.globalPosition().toPoint()
+                self._start_geo = self._target.geometry()
+                event.accept()
+                return True
+        elif etype == QEvent.Type.MouseMove:
+            if self._resizing and (event.buttons() & Qt.MouseButton.LeftButton):
+                self._apply_resize(event.globalPosition().toPoint())
+                event.accept()
+                return True
+            edges = self.hit_edges(event.position().toPoint())
+            cur = self._cursor_for_edges(edges)
+            if cur is not None:
+                self._target.setCursor(cur)
+            else:
+                self._target.unsetCursor()
+        elif etype == QEvent.Type.MouseButtonRelease and self._resizing:
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._resizing = False
+                self._edges = 0
+                self._target.unsetCursor()
+                self._notify_resized()
+                event.accept()
+                return True
+        elif etype == QEvent.Type.Leave and not self._resizing:
+            self._target.unsetCursor()
+        return False

@@ -167,3 +167,6 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 - **U2 图例「信号名 / Y 值」列宽可调**（接续 commit `a987b05`）：
   - `gui/plot_selected_panel.py` 新增 `_LegendColResizeHandle` 拖曳句柄，表头「信号名 / Y 值」支持实时拖动调宽、安全边界夹紧、双击恢复默认及 `ui_prefs.v1`（`legend_val_col_width`）持久化；`gui/plot_selected_list.py` 委托与列表同步支持 `set_val_col_width()` 并按列宽对齐绘制。
   - 新增 `tests/test_u2_legend_columns.py`；验证门禁 `sol-u2-legend-cols/run-mkvg85ep`（Pytest 166/166、Acceptance 56/56、selftest-plot、Git guard 全通过）。
+- **U3 弹出的框全部支持调整大小**（接续 commit `671ded0`）：
+  - `gui/platform_polish.py` 新增 `FramelessResizeController` 与 `_CornerResizeGrip`（八方向边缘缩放 + 右下角拖拽手柄）；接入 `ViewRefFloatingWindow`、`CurveStylePopover`、`ViewStylePopover` 并记住用户缩放尺寸；解除 `AboutDialog`、`ExportProgressDialog` 固定宽度/最大宽度限制并为关键对话框开启 `setSizeGripEnabled(True)`。
+  - 新增 `tests/test_u3_resizable_popups.py`；验证门禁 `sol-u3-resizable-popups/run-776kzzqf`（Pytest 168/168、Acceptance 56/56、selftest-plot、Git guard 全通过）。

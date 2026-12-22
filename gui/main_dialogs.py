@@ -71,6 +71,7 @@ class CacheSettingsDialog(QDialog):
         self.setWindowTitle("帧缓存设置")
         self.setModal(True)
         self.setMinimumWidth(520)
+        self.setSizeGripEnabled(True)
         self._values: tuple[int, str | None] = (
             int(budget), str(cache_dir) if cache_dir else None)
         outer = QVBoxLayout(self)
@@ -645,7 +646,9 @@ class AboutDialog(QDialog):
         self.setObjectName("aboutDialog")
         self.setWindowTitle("关于 Fast BLF Converter")
         self.setModal(True)
-        self.setFixedWidth(480)
+        self.setMinimumSize(440, 300)
+        self.resize(480, 360)
+        self.setSizeGripEnabled(True)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 18, 20, 16)

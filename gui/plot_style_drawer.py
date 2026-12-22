@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 try:
     import icons as ui_icons  # type: ignore
     import palettes as color_palettes  # type: ignore
+    import platform_polish  # type: ignore
     import theme_tokens  # type: ignore
     from plot_dialogs import CurveColorPickerDialog  # type: ignore
     from plot_format import (  # type: ignore
@@ -45,6 +46,7 @@ try:
 except ImportError:
     from gui import icons as ui_icons  # type: ignore
     from gui import palettes as color_palettes  # type: ignore
+    from gui import platform_polish  # type: ignore
     from gui import theme_tokens  # type: ignore
     from gui.plot_dialogs import CurveColorPickerDialog  # type: ignore
     from gui.plot_format import (  # type: ignore
@@ -1252,7 +1254,9 @@ class CurveStylePopover(QFrame):
         super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
         self.setObjectName("curveStylePopover")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setFixedWidth(296)
+        self.setMinimumSize(268, 280)
+        self.setMaximumSize(760, 900)
+        self._user_resized = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -1279,14 +1283,24 @@ class CurveStylePopover(QFrame):
 
         self.style_panel = ChartStyleDrawer(include_global=False, parent=self)
         outer.addWidget(self.style_panel, 1)
-        self.resize(284, 344)
+        self._resize_ctrl = platform_polish.FramelessResizeController(
+            self, on_resized=self._on_user_resized
+        )
+        self.resize(300, 400)
         self.apply_theme()
+
+    def _on_user_resized(self) -> None:
+        self._user_resized = True
 
     def show_near(self, global_pos: QPoint) -> None:
         """在目标行齿轮左侧弹出并自动避让屏幕边缘。"""
-        self.adjustSize()
-        w = max(296, self.width())
-        h = max(380, min(560, self.sizeHint().height() + 4))
+        if self._user_resized:
+            w = max(self.minimumWidth(), self.width())
+            h = max(self.minimumHeight(), self.height())
+        else:
+            self.adjustSize()
+            w = max(300, self.width())
+            h = max(380, min(560, self.sizeHint().height() + 4))
         self.resize(w, h)
         x = global_pos.x() - w - 10
         y = global_pos.y() - 28

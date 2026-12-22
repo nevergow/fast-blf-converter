@@ -15,9 +15,10 @@ from PySide6.QtWidgets import (
 try:
     import i18n
     import icons as ui_icons
+    import platform_polish
     import theme_tokens
 except ImportError:
-    from gui import i18n, icons as ui_icons, theme_tokens
+    from gui import i18n, icons as ui_icons, platform_polish, theme_tokens
 
 
 class ViewRefFloatingWindow(QFrame):
@@ -29,17 +30,23 @@ class ViewRefFloatingWindow(QFrame):
     TITLE_BAR_H = 32
     COLLAPSED_HOST_H = 34
     DEFAULT_WIDTH = 344
+    MIN_WIDTH = 260
+    MAX_WIDTH = 1280
+    MIN_HEIGHT = 200
+    MAX_HEIGHT = 1040
 
     def __init__(self, parent: QWidget | None = None, *, title_key: str = "视图与参考线") -> None:
         super().__init__(parent, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
         self.setObjectName("viewStylePopover")
-        self.setFixedWidth(self.DEFAULT_WIDTH)
-        self.setMaximumHeight(540)
+        self.setMinimumSize(self.MIN_WIDTH, self.MIN_HEIGHT)
+        self.setMaximumSize(self.MAX_WIDTH, self.MAX_HEIGHT)
         self._title_key: str = str(title_key or "视图与参考线")
         self._hosted: QWidget | None = None
         self._stay_on_top: bool = False
         self._drag_offset: QPoint | None = None
         self._user_moved: bool = False
+        self._user_resized: bool = False
+        self._expanded_width: int = self.DEFAULT_WIDTH
         self._expanded_height: int = 430
 
         self._lay = QVBoxLayout(self)
@@ -81,7 +88,18 @@ class ViewRefFloatingWindow(QFrame):
         hdr.addWidget(self.btn_close, 0)
 
         self._lay.addWidget(self._title_bar, 0)
+        self._resize_ctrl = platform_polish.FramelessResizeController(
+            self, on_resized=self._on_user_resized
+        )
+        self.resize(self._expanded_width, self._expanded_height)
         self.apply_theme()
+
+    def _on_user_resized(self) -> None:
+        self._user_resized = True
+        collapsed = bool(getattr(self._hosted, "is_collapsed", lambda: False)()) if self._hosted is not None else False
+        self._expanded_width = max(self.MIN_WIDTH, self.width())
+        if not collapsed:
+            self._expanded_height = max(self.MIN_HEIGHT, self.height())
 
     def host_widget(self, w: QWidget) -> None:
         """Adopt *w* (typically AxisViewPanel) and ensure zero stale height constraints."""
@@ -106,25 +124,30 @@ class ViewRefFloatingWindow(QFrame):
             self.sync_hosted_size()
 
     def sync_hosted_size(self) -> None:
-        """Keep the floating frame tightly fitted to its hosted panel (no vertical blank gaps)."""
+        """Keep the floating frame tightly fitted to its hosted panel while respecting user resizing."""
         w = self._hosted
         if w is None or w.parentWidget() is not self:
             return
         collapsed = bool(getattr(w, "is_collapsed", lambda: False)())
+        target_w = max(self.MIN_WIDTH, min(self.MAX_WIDTH, self._expanded_width))
         if collapsed:
             w.setMinimumHeight(self.COLLAPSED_HOST_H)
             w.setMaximumHeight(self.COLLAPSED_HOST_H)
             target_h = self.TITLE_BAR_H + self.COLLAPSED_HOST_H + 2
             self.setMinimumHeight(target_h)
             self.setMaximumHeight(target_h)
-            self.resize(self.DEFAULT_WIDTH, target_h)
+            self.resize(target_w, target_h)
         else:
             w.setMinimumHeight(140)
             w.setMaximumHeight(16777215)
-            self.setMinimumHeight(200)
-            self.setMaximumHeight(540)
-            hint_h = max(320, min(500, self._expanded_height))
-            self.resize(self.DEFAULT_WIDTH, hint_h)
+            self.setMinimumHeight(self.MIN_HEIGHT)
+            self.setMaximumHeight(self.MAX_HEIGHT)
+            hint_h = (
+                max(self.MIN_HEIGHT, min(self.MAX_HEIGHT, self._expanded_height))
+                if self._user_resized
+                else max(320, min(560, self._expanded_height))
+            )
+            self.resize(target_w, hint_h)
 
     def is_stay_on_top(self) -> bool:
         return bool(self._stay_on_top)
@@ -177,6 +200,8 @@ class ViewRefFloatingWindow(QFrame):
         self.raise_()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
+        if self._resize_ctrl.is_resizing():
+            return
         if event.button() == Qt.MouseButton.LeftButton and event.position().y() <= self.TITLE_BAR_H:
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             self._title_bar.setCursor(Qt.CursorShape.ClosedHandCursor)

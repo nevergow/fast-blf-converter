@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 try:
     import i18n  # type: ignore
     import icons as ui_icons  # type: ignore
+    import platform_polish  # type: ignore
     import theme_tokens  # type: ignore
     from plot_enum import float_cursor_values  # type: ignore
     from plot_format import (  # type: ignore
@@ -49,6 +50,7 @@ try:
 except ImportError:
     from gui import i18n  # type: ignore
     from gui import icons as ui_icons  # type: ignore
+    from gui import platform_polish  # type: ignore
     from gui import theme_tokens  # type: ignore
     from gui.plot_enum import float_cursor_values  # type: ignore
     from gui.plot_format import (  # type: ignore
@@ -703,12 +705,20 @@ class ViewStylePopover(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
         self.setObjectName("viewStylePopover")
-        self.setFixedWidth(332)
-        self.setMaximumHeight(520)
+        self.setMinimumSize(268, 240)
+        self.setMaximumSize(920, 900)
+        self._user_resized = False
         self._lay = QVBoxLayout(self)
         self._lay.setContentsMargins(0, 0, 0, 0)
         self._lay.setSpacing(0)
         self._hosted: QWidget | None = None
+        self._resize_ctrl = platform_polish.FramelessResizeController(
+            self, on_resized=self._on_user_resized
+        )
+        self.resize(332, 420)
+
+    def _on_user_resized(self) -> None:
+        self._user_resized = True
 
     def host_widget(self, w: QWidget) -> None:
         if self._hosted is w and w.parentWidget() is self:
@@ -719,9 +729,14 @@ class ViewStylePopover(QFrame):
         self._lay.addWidget(w, 1)
 
     def show_above(self, anchor_global: QPoint) -> None:
-        self.adjustSize()
-        h = min(500, max(360, self.sizeHint().height()))
-        self.resize(332, h)
+        if self._user_resized:
+            w = max(self.minimumWidth(), self.width())
+            h = max(self.minimumHeight(), self.height())
+        else:
+            self.adjustSize()
+            w = max(332, self.width())
+            h = min(560, max(360, self.sizeHint().height()))
+        self.resize(w, h)
         screen = QApplication.screenAt(anchor_global) or QApplication.primaryScreen()
         geo = screen.availableGeometry() if screen is not None else QRect(0, 0, 1440, 900)
         x = max(geo.left() + 8, min(anchor_global.x() - self.width() // 2, geo.right() - self.width() - 8))

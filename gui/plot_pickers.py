@@ -71,7 +71,7 @@ class ExportProgressDialog(QDialog):
         self.setObjectName("exportProgressDialog")
         self.setWindowTitle(title)
         self.setMinimumWidth(410)
-        self.setMaximumWidth(520)
+        self.setSizeGripEnabled(True)
         self.setModal(False)
         self._out_path: str = ""
         self._finished: bool = False
