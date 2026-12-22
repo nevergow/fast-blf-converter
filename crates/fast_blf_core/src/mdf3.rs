@@ -93,6 +93,11 @@ pub enum MdfConversion {
     Logarithmic([f64; 7]),
     /// 类型 9：ASAM-MCD2 `RAT_FUNC` `(p1*x^2 + p2*x + p3) / (p4*x^2 + p5*x + p6)`。
     Rational([f64; 6]),
+    /// MDF 4.x 类型 6：区间查表 `(key_min, key_max, val)` + 默认值。
+    RangeTabular {
+        ranges: Vec<(f64, f64, f64)>,
+        default: f64,
+    },
 }
 
 impl MdfConversion {
@@ -189,6 +194,14 @@ impl MdfConversion {
                     num / den
                 }
             }
+            Self::RangeTabular { ranges, default } => {
+                for &(lo, hi, val) in ranges {
+                    if raw >= lo && raw <= hi {
+                        return val;
+                    }
+                }
+                *default
+            }
         }
     }
 
@@ -200,7 +213,23 @@ impl MdfConversion {
     }
 }
 
-/// 单个通道（`CNBLOCK`）描述。
+/// MDF 4.x 数据分块描述符（兼容 `##DT` 原始块与 `##DZ` 压缩块）。
+#[derive(Debug, Clone)]
+pub enum MdfDataChunk {
+    Raw {
+        offset: u64,
+        len: u64,
+    },
+    Deflate {
+        offset: u64,
+        comp_len: u64,
+        org_len: u64,
+        zip_type: u8,
+        zip_param: u32,
+    },
+}
+
+/// 单个通道（`CNBLOCK` / `##CN`）描述。
 #[derive(Debug, Clone)]
 pub struct MdfChannel {
     pub name: String,
@@ -215,9 +244,17 @@ pub struct MdfChannel {
     pub min: Option<f64>,
     pub max: Option<f64>,
     pub sampling_rate_s: Option<f64>,
+    /// MDF 4.x 虚拟主/数据通道（`cn_type == 3 || 6`）：物理值由 `conversion.apply(rec_idx)` 合成。
+    pub is_virtual_master: bool,
+    /// MDF 4.x 失效位索引（位于每条记录末尾 `inval_bytes` 区）。
+    pub inval_bit_pos: Option<u32>,
+    /// MDF 4.x 全无效标志（`cn_flags & 0x01 != 0`）。
+    pub all_invalid: bool,
+    /// 值到文本枚举映射（MDF 4.x `##CC` type 7 等）。
+    pub enum_values: BTreeMap<i64, String>,
 }
 
-/// 单个通道组（`CGBLOCK`）描述。
+/// 单个通道组（`CGBLOCK` / `##CG`）描述。
 #[derive(Debug, Clone)]
 pub struct MdfChannelGroup {
     pub dg_index: usize,
@@ -232,6 +269,14 @@ pub struct MdfChannelGroup {
     pub channels: Vec<MdfChannel>,
     /// 估算或声明的采样周期（毫秒）。
     pub cycle_ms: Option<f64>,
+    /// MDF 4.x 记录 ID 字节数（0/1/2/4/8；MDF 3.x 未排序时为 1）。
+    pub rec_id_size: u8,
+    /// MDF 4.x 每条记录末尾的失效字节数（`cg_inval_bytes`）。
+    pub inval_bytes: usize,
+    /// MDF 4.x 64 位记录 ID。
+    pub record_id_u64: u64,
+    /// MDF 4.x 数据分块序列（`##DT`/`##DZ`/`##DL`/`##HL`）；MDF 3.x 为空并走 `data_offset`。
+    pub data_chunks: Vec<MdfDataChunk>,
 }
 
 /// 已解析元数据的 MDF 3.x 文件句柄。
@@ -249,16 +294,16 @@ pub struct Mdf3File {
     pub groups: Vec<MdfChannelGroup>,
 }
 
-/// 快速判断路径是否为 MDF 3.x（`.dat` / `.mdf`）文件。
+/// 快速判断路径是否为 MDF 3.x / 4.x（`.dat` / `.mdf` / `.mf4`）文件。
 ///
-/// 先检查扩展名或魔数 `"MDF     "`，避免误判 BLF 文件。
+/// 先检查扩展名或魔数 `"MDF     "` / `"UnFinMF "`，避免误判 BLF 文件。
 pub fn is_mdf3_path(path: &Path) -> bool {
     let ext_match = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| {
             let low = e.to_ascii_lowercase();
-            low == "dat" || low == "mdf"
+            low == "dat" || low == "mdf" || low == "mf4"
         })
         .unwrap_or(false);
     if ext_match {
@@ -267,13 +312,13 @@ pub fn is_mdf3_path(path: &Path) -> bool {
     has_mdf3_magic(path)
 }
 
-/// 仅通过前 8 字节魔数检查文件头是否为 `"MDF     "`。
+/// 仅通过前 8 字节魔数检查文件头是否为 `"MDF     "` 或 `"UnFinMF "`。
 pub fn has_mdf3_magic(path: &Path) -> bool {
     let Ok(mut f) = File::open(path) else {
         return false;
     };
     let mut magic = [0u8; 8];
-    f.read_exact(&mut magic).is_ok() && &magic == b"MDF     "
+    f.read_exact(&mut magic).is_ok() && (&magic == b"MDF     " || &magic == b"UnFinMF ")
 }
 
 /// 仅读取 MDF 3.x 文件的启动时间基准（供 `read_file_timing` 复用）。
@@ -420,7 +465,7 @@ fn parse_hd_date_time(date_str: &str, time_str: &str) -> Option<WallClock> {
 }
 
 /// 从文件属性（创建时间优先，失败时取修改时间）计算本地墙钟时间作为回退。
-fn fallback_file_metadata_time(path: &Path) -> (Option<WallClock>, f64) {
+pub(crate) fn fallback_file_metadata_time(path: &Path) -> (Option<WallClock>, f64) {
     let Ok(meta) = std::fs::metadata(path) else {
         return (None, 0.0);
     };
@@ -847,7 +892,7 @@ fn clean_group_name(raw: &str, fallback_idx: usize) -> String {
 }
 
 impl Mdf3File {
-    /// 轻量读取 `IDBLOCK + HDBLOCK` 启动时间，不遍历后续块。
+    /// 轻量读取 `IDBLOCK + HDBLOCK` 启动时间，不遍历后续块（自动兼容 MDF 3.x / 4.x）。
     pub fn read_header_only(path: &Path) -> Result<(Option<WallClock>, f64, StartTimeSource), CoreError> {
         let mut file = File::open(path)
             .map_err(|e| CoreError::blf_open(format!("无法打开 DAT/MDF 文件 {}：{e}", path.display())))?;
@@ -855,7 +900,7 @@ impl Mdf3File {
             .metadata()
             .map_err(|e| CoreError::blf_open(format!("无法读取文件元数据：{e}")))?
             .len();
-        if file_size < 128 {
+        if file_size < 104 {
             return Err(CoreError::blf_parse(format!(
                 "DAT/MDF 文件过小（{file_size} 字节）：{}",
                 path.display()
@@ -864,9 +909,18 @@ impl Mdf3File {
         let mut id_buf = [0u8; 64];
         file.read_exact(&mut id_buf)
             .map_err(|e| CoreError::blf_parse(format!("读取 MDF IDBLOCK 失败：{e}")))?;
+        if crate::mdf4::is_mdf4_header(&id_buf) {
+            return crate::mdf4::read_mdf4_header_only(path);
+        }
+        if file_size < 128 {
+            return Err(CoreError::blf_parse(format!(
+                "DAT/MDF 文件过小（{file_size} 字节）：{}",
+                path.display()
+            )));
+        }
         if &id_buf[0..8] != b"MDF     " {
             return Err(CoreError::blf_parse(format!(
-                "文件头不是标准 ASAM MDF 3.x（期望 \"MDF     \"）：{}",
+                "文件头不是标准 ASAM MDF 3.x/4.x（期望 \"MDF     \"）：{}",
                 path.display()
             )));
         }
@@ -901,7 +955,7 @@ impl Mdf3File {
         ))
     }
 
-    /// 打开并解析 MDF 3.x 全部元数据块（不读取采样数据体，大文件毫秒级返回）。
+    /// 打开并解析 MDF 3.x / 4.x 全部元数据块（不读取采样数据体，大文件毫秒级返回）。
     pub fn open(path: &Path) -> Result<Self, CoreError> {
         let mut file = File::open(path)
             .map_err(|e| CoreError::blf_open(format!("无法打开 DAT/MDF 文件 {}：{e}", path.display())))?;
@@ -909,7 +963,7 @@ impl Mdf3File {
             .metadata()
             .map_err(|e| CoreError::blf_open(format!("无法读取文件元数据：{e}")))?
             .len();
-        if file_size < 128 {
+        if file_size < 104 {
             return Err(CoreError::blf_parse(format!(
                 "DAT/MDF 文件过小（{file_size} 字节）：{}",
                 path.display()
@@ -918,9 +972,18 @@ impl Mdf3File {
         let mut id_buf = [0u8; 64];
         file.read_exact(&mut id_buf)
             .map_err(|e| CoreError::blf_parse(format!("读取 MDF IDBLOCK 失败：{e}")))?;
+        if crate::mdf4::is_mdf4_header(&id_buf) {
+            return crate::mdf4::open_mdf4(path);
+        }
+        if file_size < 128 {
+            return Err(CoreError::blf_parse(format!(
+                "DAT/MDF 文件过小（{file_size} 字节）：{}",
+                path.display()
+            )));
+        }
         if &id_buf[0..8] != b"MDF     " {
             return Err(CoreError::blf_parse(format!(
-                "文件头不是标准 ASAM MDF 3.x（期望 \"MDF     \"）：{}",
+                "文件头不是标准 ASAM MDF 3.x/4.x（期望 \"MDF     \"）：{}",
                 path.display()
             )));
         }
@@ -1109,6 +1172,10 @@ impl Mdf3File {
                         min: cc_min.or(cn_min),
                         max: cc_max.or(cn_max),
                         sampling_rate_s,
+                        is_virtual_master: false,
+                        inval_bit_pos: None,
+                        all_invalid: false,
+                        enum_values: BTreeMap::new(),
                     };
                     if is_time {
                         if time_ch.is_none() {
@@ -1177,6 +1244,10 @@ impl Mdf3File {
                         time_channel: time_ch,
                         channels: data_chs,
                         cycle_ms,
+                        rec_id_size: if num_record_ids > 0 { 1 } else { 0 },
+                        inval_bytes: 0,
+                        record_id_u64: record_id as u64,
+                        data_chunks: Vec::new(),
                     });
                 }
 
@@ -1217,6 +1288,16 @@ impl Mdf3File {
         F: FnMut(&[f64], &[Vec<Option<f64>>]) -> Result<(), CoreError>,
         B: Fn(u64),
     {
+        if self.version_num >= 400 {
+            return crate::mdf4::stream_mdf4_group_signals(
+                self,
+                group,
+                selected_indices,
+                cancel,
+                on_bytes,
+                on_batch,
+            );
+        }
         if selected_indices.is_empty()
             || group.data_offset == 0
             || group.record_size == 0
@@ -1484,8 +1565,16 @@ pub fn build_mdf_message_plans(files: &[Mdf3File]) -> Vec<MessagePlan> {
                         min: ch.min,
                         max: ch.max,
                         mux_rule: None,
-                        enum_values: Vec::new(),
-                        comment: None,
+                        enum_values: ch
+                            .enum_values
+                            .iter()
+                            .map(|(&k, v)| (k, v.clone()))
+                            .collect(),
+                        comment: if ch.description.is_empty() {
+                            None
+                        } else {
+                            Some(ch.description.clone())
+                        },
                     });
                 }
             }

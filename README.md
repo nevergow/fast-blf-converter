@@ -27,7 +27,7 @@
 
 # Fast BLF Converter
 
-Fast BLF Converter is an offline desktop tool for Windows and macOS that opens Vector BLF (CAN / CAN FD) and INCA DAT / MDF 3.x vehicle test recordings, plots min/max-preserving waveforms, and exports decoded data to CSV, Parquet, Excel, or interactive HTML reports. No Python installation or administrator privileges are required for the desktop builds.
+Fast BLF Converter is an offline desktop tool for Windows and macOS that opens Vector BLF (CAN / CAN FD) and INCA DAT / ASAM MDF 3.x & 4.x (`.dat`, `.mdf`, `.mf4`) vehicle test recordings, plots min/max-preserving waveforms, and exports decoded data to CSV, Parquet, Excel, or interactive HTML reports. No Python installation or administrator privileges are required for the desktop builds.
 
 ## Download and install
 
@@ -44,7 +44,7 @@ Download the package for your platform from [GitHub Releases](https://github.com
 > xattr -cr /Applications/FastBLFConverter.app
 > ```
 
-**Release notes:** See [V2.0.0 release notes](docs/releases/v2.0.0.md) for full changes, upgrade notes, and limitations.
+**Release notes:** See [V2.0.1 release notes](docs/releases/v2.0.1.md) (and [V2.0.0](docs/releases/v2.0.0.md)) for full changes, upgrade notes, and limitations.
 
 ## Quick start
 
@@ -56,11 +56,11 @@ Follow this path to open your first recording, inspect waveforms, and export res
 2. **Match DBC files to CAN channels.** In the left **Sources** drawer, right-click a channel (`Ch1`, `Ch2`, …; up to 64 channels via **Add Channel…**) and choose **Add DBC…**, or drag a `.dbc` file onto a channel. Parse errors appear inline on the channel row without blocking other channels.
 3. **Select signals and load the plot.** Search by signal, message, unit, or CAN ID (`Ctrl+F`), check the signals you need, and click **Load Plot**.
 
-### 2. Open INCA DAT / MDF 3.x recordings (no DBC required)
+### 2. Open INCA DAT / ASAM MDF 3.x & 4.x recordings (no DBC required)
 
-INCA `.dat` and ASAM MDF 3.x (`.mdf`) files carry their own channel groups, signal names, units, and conversion formulas.
+INCA `.dat` and ASAM MDF 3.x / 4.x (`.mdf`, `.mf4`) files carry their own channel groups, signal names, units, and conversion formulas (including MDF 4.x `##DZ` Deflate / transposed blocks, `##DL` / `##HL` chunk lists, virtual master time channels, and invalidation bits).
 
-1. Drag `.dat` or `.mdf` files directly into the window (or add them via **File → Add Files**).
+1. Drag `.dat`, `.mdf`, or `.mf4` files directly into the window (or add them via **File → Add Files**).
 2. Skip DBC binding — signals appear automatically under the dedicated MDF channel group in **Sources**.
 3. Search, check the signals you want, and click **Load Plot** or switch straight to **Batch Export**.
 
@@ -99,6 +99,14 @@ INCA `.dat` and ASAM MDF 3.x (`.mdf`) files carry their own channel groups, sign
 
 Wide-table resampling enforces a `20,000,000` grid-point cap and a configurable memory budget (default `1536 MB`) to avoid out-of-memory crashes on long high-frequency logs.
 
+## What is new in V2.0.1
+
+Key additions and fixes in **V2.0.1** ([full release notes](docs/releases/v2.0.1.md)):
+
+- **Native ASAM MDF 4.x (`.mf4` / `.mdf` v4) support:** Pure-Rust MDF 4.00–4.20 parser & streaming decoder (`crates/fast_blf_core/src/mdf4.rs`) supporting `##DT`, `##DZ` (Deflate and Transposition + Deflate), `##DL` / `##HL` multi-chunk lists, sorted & unsorted (`rec_id_size = 1/2/4/8`) data groups, virtual master time channels, invalidation bits, and `##CC` conversions (linear, rational, tabular, range-tabular, and enum labels) across GUI, CLI/MCP, preview, and batch export.
+- **Automatic incremental prefetch for computed signals:** Formulas referencing unchecked/uncached CAN or MDF signals during an active preview session now automatically prefetch only the missing messages/signals in the background and plot the computed curve once ready — without manually checking or plotting raw input signals.
+- **Major UI performance & widget-leak fixes:** Virtualized the formula editor signal list (~60×–100× faster startup on 2,000–10,000 DBC signals, O(1) autocomplete), replaced Qt 6's global `app.setStyleSheet()` event storm with per-top-level-window QSS switching (~4.7× faster clean / 37×–185× faster after dialogs), eliminated modal dialog, context menu, and color-swatch widget leaks, deduplicated `SignalChipStrip` rebuilds, and prevented large-DBC `QComboBox` polish stalls.
+
 ## What is new in V2.0.0
 
 Key additions in **V2.0.0** ([full release notes](docs/releases/v2.0.0.md)):
@@ -111,13 +119,13 @@ Key additions in **V2.0.0** ([full release notes](docs/releases/v2.0.0.md)):
 
 ## How data flows
 
-BLF recordings require per-channel DBC bindings, while INCA DAT / MDF 3.x files decode directly from their embedded channel metadata; in V2.0.0, external Excel/CSV bench files also enter the same Rust session for timeline alignment and visualization.
+BLF recordings require per-channel DBC bindings, while INCA DAT / ASAM MDF 3.x & 4.x files decode directly from their embedded channel metadata; external Excel/CSV bench files also enter the same Rust session for timeline alignment and visualization.
 
 ```mermaid
 flowchart LR
     BLF["Vector BLF (.blf)"] --> DEC["CAN/FD & DBC Decoder"]
     DBC["DBC Files (.dbc)"] --> DEC
-    MDF["INCA DAT / MDF 3.x (.dat, .mdf)"] --> MDFP["MDF 3.x Parser (no DBC)"]
+    MDF["INCA DAT / MDF 3.x & 4.x (.dat, .mdf, .mf4)"] --> MDFP["MDF 3.x / 4.x Parser (no DBC)"]
     EXT["Bench Excel / CSV (V2.0.0)"] --> EXTP["External Table Parser"]
 
     DEC --> CORE["Rust Core (fast_blf_core)"]
@@ -179,7 +187,7 @@ The measurements below are historical synthetic benchmarks recorded on **macOS A
 
 - **Desktop release platforms:** Official GitHub Releases ship Windows x64 (`FastBLFConverter-portable.zip`) and macOS Apple Silicon `arm64` (`FastBLFConverter-macos-arm64.dmg`). Intel macOS (`x86_64`) and Linux desktop bundles are not provided (Linux CI runs automated headless tests only).
 - **Code signing & notarization:** Release binaries are not commercially signed or Apple-notarized. macOS users must run `xattr -cr /Applications/FastBLFConverter.app` on first launch; Windows SmartScreen may prompt on first run.
-- **MDF version support:** INCA `.dat` / `.mdf` support covers ASAM **MDF 3.x (3.00–3.30)** only. MDF 4.x (`.mf4`) is not supported by the Rust `mdf3` parser.
+- **MDF version support:** Supports ASAM **MDF 3.x (3.00–3.30)** and **MDF 4.x (4.00–4.20, `.mf4`)** fixed-length numeric channels, virtual master time channels, invalidation bits, `##DT`/`##DZ` (Deflate & Transposition+Deflate)/`##DL`/`##HL`, and `##CC` conversions. Non-numeric string/VLSD channels and raw CAN bus-logged MDF4 frames are skipped.
 - **Excel sheet caps:** `.xlsx` export enforces Excel's 1,048,575 data-row and 16,384 column per-sheet limits and automatically falls back to CSV when exceeded.
 - **No separate CLI-only Release archive:** `fast-blf-cli` is bundled inside the V2.0.0 desktop packages rather than published as a standalone download.
 - **CLI v1.0 DBC requirement:** In v1.0 CLI commands, subcommands other than `inspect` require DBC bindings; v2.0 session helpers also support MDF inputs.
@@ -283,7 +291,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs each `tests/tes
 
 | Path | Role |
 | --- | --- |
-| [`crates/fast_blf_core/`](crates/fast_blf_core/) | Rust core: BLF/MDF3/external-table decoding, DBC parsing, expressions, waveform cache, and CSV/Parquet/XLSX export. |
+| [`crates/fast_blf_core/`](crates/fast_blf_core/) | Rust core: BLF/MDF3/MDF4/external-table decoding, DBC parsing, expressions, waveform cache, and CSV/Parquet/XLSX export. |
 | [`gui/`](gui/) | PySide6 desktop app (`main.py`, `plot_view.py`, formula editor, external bench data UI, `.fbc` sessions, updater). |
 | [`cli/`](cli/) | Headless CLI (`main.py`, `entrypoint.py`), v1/v2 services, Toolbox v1.0, and stdio MCP server (`mcp_server.py`). |
 | [`packaging/`](packaging/) | PyInstaller `FastBLFConverter.spec` (`onedir` GUI + `fast-blf-cli`) and app icons. |

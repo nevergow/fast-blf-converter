@@ -1228,7 +1228,11 @@ class MainWindow(QMainWindow):
         if self.quiet_dialogs:
             return
         dlg = self.build_signal_stats_dialog()
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.setParent(None)
+            dlg.deleteLater()
 
     def _build_about_info(self) -> dict:
         py_ver = sys.version.split()[0]
@@ -1262,7 +1266,11 @@ class MainWindow(QMainWindow):
         if self.quiet_dialogs:
             return
         dlg = self.build_about_dialog()
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.setParent(None)
+            dlg.deleteLater()
 
     def _rebuild_quick_presets_submenu(self) -> None:
         menu = getattr(self, "_menu_quick_presets", None)
@@ -1801,11 +1809,11 @@ class MainWindow(QMainWindow):
         blf_empty_lay = QVBoxLayout(blf_empty_page)
         blf_empty_lay.setContentsMargins(10, 8, 10, 8)
         blf_empty_lay.setSpacing(4)
-        self.btn_blf_empty_add = QPushButton("+ 添加或拖入 .blf / .dat 文件", blf_empty_page)
+        self.btn_blf_empty_add = QPushButton("+ 添加或拖入 .blf / .dat / .mf4 文件", blf_empty_page)
         self.btn_blf_empty_add.setObjectName("dashedAddButton")
         self.btn_blf_empty_add.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_blf_empty_add.setMinimumHeight(40)
-        self.btn_blf_empty_add.setToolTip("点击选择 .blf / INCA .dat / .mdf 文件，或直接拖拽文件/文件夹至此")
+        self.btn_blf_empty_add.setToolTip("点击选择 .blf / INCA .dat / .mdf / .mf4 文件，或直接拖拽文件/文件夹至此")
         blf_empty_lay.addWidget(self.btn_blf_empty_add, 1)
         self._blf_side_stack.addWidget(blf_empty_page)
 
@@ -2038,7 +2046,7 @@ class MainWindow(QMainWindow):
         self.btn_add_blf_dashed.setObjectName("primaryButton")
         self.btn_add_blf_dashed.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_add_blf_dashed.setFixedHeight(26)
-        self.btn_add_blf_dashed.setToolTip("选择 .blf / .dat 文件或直接拖入列表（Ctrl+O）")
+        self.btn_add_blf_dashed.setToolTip("选择 .blf / .dat / .mf4 文件或直接拖入列表（Ctrl+O）")
         qh_row.addWidget(self.btn_add_blf_dashed, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.btn_queue_parse_toggle = QToolButton(q_head)
@@ -3643,7 +3651,7 @@ class MainWindow(QMainWindow):
                 self.export_formula_panel.apply_theme()
             if hasattr(self, "slice_timeline"):
                 self.slice_timeline.apply_theme()
-            if hasattr(self, "settings_drawer"):
+            if hasattr(self, "settings_drawer") and self.settings_drawer.isVisible():
                 self.settings_drawer.apply_theme()
             if hasattr(self, "toast"):
                 self.toast.apply_theme()
@@ -3743,7 +3751,15 @@ class MainWindow(QMainWindow):
         self.btn_settings_cfg.setIcon(ui_icons.icon("folder-open", size=13))
         self.lbl_settings_error.setStyleSheet(f"color: {pal.error};")
         self.file_tree.refresh_theme_icon()
-        self._sync_blf_accordion()
+        if hasattr(self, "blf_side_list"):
+            x_ico = ui_icons.icon("x", size=11)
+            for row_idx in range(self.blf_side_list.count()):
+                li = self.blf_side_list.item(row_idx)
+                row_w = self.blf_side_list.itemWidget(li) if li is not None else None
+                if row_w is not None:
+                    rm_btn = row_w.findChild(QToolButton, "blfMiniRemoveBtn")
+                    if rm_btn is not None:
+                        rm_btn.setIcon(x_ico)
         self._sync_theme_button()
 
         # 刷新文件状态列前景色
@@ -4236,28 +4252,35 @@ class MainWindow(QMainWindow):
 
     def apply_language(self) -> None:
         """实时同步主窗口、波形工作区与设置抽屉的全部文案至当前语言。"""
-        pref = i18n.get_language_pref()
-        for btn, key in (
-            (getattr(self, "btn_lang_auto", None), "auto"),
-            (getattr(self, "btn_lang_zh", None), "zh"),
-            (getattr(self, "btn_lang_en", None), "en"),
-        ):
-            if btn is not None:
-                btn.blockSignals(True)
-                btn.setChecked(pref == key)
-                btn.blockSignals(False)
-        i18n.translate_widget_tree(self)
-        if hasattr(self, "preview_workspace"):
-            self.preview_workspace.apply_language()
-        if hasattr(self, "export_formula_panel"):
-            self.export_formula_panel.apply_language()
-        if hasattr(self, "external_data_panel"):
-            self.external_data_panel.apply_language()
-        self._sync_export_estimate()
-        self._update_sidebar_compact_headers()
-        if hasattr(self, "mode_switch"):
-            self.mode_switch.updateGeometry()
-            self.mode_switch.update()
+        was_updates = self.updatesEnabled()
+        self.setUpdatesEnabled(False)
+        try:
+            pref = i18n.get_language_pref()
+            for btn, key in (
+                (getattr(self, "btn_lang_auto", None), "auto"),
+                (getattr(self, "btn_lang_zh", None), "zh"),
+                (getattr(self, "btn_lang_en", None), "en"),
+            ):
+                if btn is not None:
+                    btn.blockSignals(True)
+                    btn.setChecked(pref == key)
+                    btn.blockSignals(False)
+            i18n.translate_widget_tree(self)
+            if hasattr(self, "preview_workspace"):
+                self.preview_workspace.apply_language()
+            if hasattr(self, "export_formula_panel"):
+                self.export_formula_panel.apply_language()
+            if hasattr(self, "external_data_panel"):
+                self.external_data_panel.apply_language()
+            self._sync_export_estimate()
+            self._update_sidebar_compact_headers()
+            if hasattr(self, "mode_switch"):
+                self.mode_switch.updateGeometry()
+                self.mode_switch.update()
+        finally:
+            self.setUpdatesEnabled(was_updates)
+            if was_updates:
+                self.update()
 
     def _set_slice_time_mode(self, mode: str) -> None:
         target = "absolute" if str(mode).lower() == "absolute" else "relative"
@@ -4557,7 +4580,7 @@ class MainWindow(QMainWindow):
             self,
             "添加日志文件 / 外部台架数据 / 工程文件",
             start_dir,
-            "全部支持文件 (*.blf *.dat *.mdf *.xlsx *.csv *.tsv *.fbc);;Vector BLF / INCA (*.blf *.dat *.mdf);;台架 Excel / CSV (*.xlsx *.csv *.tsv);;工程会话 (*.fbc);;所有文件 (*)",
+            "全部支持文件 (*.blf *.dat *.mdf *.mf4 *.xlsx *.csv *.tsv *.fbc);;Vector BLF / MDF (*.blf *.dat *.mdf *.mf4);;台架 Excel / CSV (*.xlsx *.csv *.tsv);;工程会话 (*.fbc);;所有文件 (*)",
         )
         if paths:
             self._remember_dir("last_blf_dir", paths[0])
@@ -6961,12 +6984,22 @@ class MainWindow(QMainWindow):
                         continue
                     start_t = ch_info.get("start_time") or ""
                     start_src = ch_info.get("start_time_source") or ""
-                    tip_lines = ["INCA / MDF (.dat) 测量数据（无需 DBC）"]
+                    tip_lines = ["INCA / MDF (.dat / .mdf / .mf4) 测量数据（无需 DBC）"]
                     if start_t:
                         tip_lines.append(f"启动时间：{start_t}")
                     if start_src:
                         tip_lines.append(f"时间来源：{start_src}")
-                    title = f"INCA / MDF (.dat)  ·  {start_t[:19]}" if start_t else "INCA / MDF (.dat)"
+                    mdf_exts = {
+                        Path(e.path).suffix.lower()
+                        for e in self.entries
+                        if Path(e.path).suffix.lower() in (".dat", ".mdf", ".mf4")
+                    }
+                    mdf_tag = ".mf4" if mdf_exts == {".mf4"} else ".dat"
+                    title = (
+                        f"INCA / MDF ({mdf_tag})  ·  {start_t[:19]}"
+                        if start_t
+                        else f"INCA / MDF ({mdf_tag})"
+                    )
                     pal = theme_tokens.current()
                     ch_item = self._make_node(
                         title, NODE_CHANNEL, f"INCA MDF DAT Ch{channel}",
@@ -7970,9 +8003,13 @@ class MainWindow(QMainWindow):
             preview_fn=preview_fn,
             parent=self,
         )
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        spec = dlg.current_spec()
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            spec = dlg.current_spec()
+        finally:
+            dlg.setParent(None)
+            dlg.deleteLater()
         cat_keys = [s["key"] for s in avail]
         ok, err = ws.register_computed_signal(spec, catalog_keys=cat_keys)
         if spec.key not in self._selected_order:
@@ -7981,8 +8018,15 @@ class MainWindow(QMainWindow):
         self._sync_selected_panel()
         self.refresh_export_formula_panel()
         if ok:
-            verb = "已更新" if existing is not None else "已添加"
-            self._notify(f"计算信号「ƒ {spec.name}」{verb}", level="success", toast=True)
+            if spec.key in getattr(ws, "_pending_computed_keys", set()):
+                self._notify(
+                    f"计算信号「ƒ {spec.name}」已保存，正在后台增量加载依赖信号…",
+                    level="info",
+                    toast=True,
+                )
+            else:
+                verb = "已更新" if existing is not None else "已添加"
+                self._notify(f"计算信号「ƒ {spec.name}」{verb}", level="success", toast=True)
         else:
             self._notify(f"计算信号「ƒ {spec.name}」已保存，但暂无法求值：{err}", level="warning", toast=True)
 
@@ -9990,13 +10034,17 @@ class MainWindow(QMainWindow):
                     recipe = external_recipes.make_default_recipe_from_inspect(insp)
                 else:
                     dlg = external_import_dialog.ExternalImportDialog(file_path=p, parent=self)
-                    if dlg.exec() != QDialog.DialogCode.Accepted:
-                        continue
                     try:
-                        recipe = dlg.build_recipe()
-                    except Exception as exc:  # noqa: BLE001
-                        self._notify(f"外部数据配置无效：{exc}", level="warning", toast=True)
-                        continue
+                        if dlg.exec() != QDialog.DialogCode.Accepted:
+                            continue
+                        try:
+                            recipe = dlg.build_recipe()
+                        except Exception as exc:  # noqa: BLE001
+                            self._notify(f"外部数据配置无效：{exc}", level="warning", toast=True)
+                            continue
+                    finally:
+                        dlg.setParent(None)
+                        dlg.deleteLater()
             sid = self.external_sources.new_source_id(p)
             rec = external_data_panel.ExternalSourceRecord(
                 source_id=sid,
@@ -10025,9 +10073,13 @@ class MainWindow(QMainWindow):
             initial_recipe=rec.recipe,
             parent=self,
         )
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return False
-        rec.recipe = dlg.build_recipe()
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return False
+            rec.recipe = dlg.build_recipe()
+        finally:
+            dlg.setParent(None)
+            dlg.deleteLater()
         rec.sheet_name = rec.recipe.get("sheet_name")
         sess = self._active_plot_session()
         if sess is not None:

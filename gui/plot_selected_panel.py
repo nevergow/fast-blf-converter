@@ -943,7 +943,11 @@ class SelectedSignalsPanel(QFrame):
                 if hidden_keys else None
             )
             act_clear = menu.addAction(ui_icons.icon("trash", size=14), "清空全部已选")
-            chosen = menu.exec(self.list.viewport().mapToGlobal(pos))
+            try:
+                chosen = menu.exec(self.list.viewport().mapToGlobal(pos))
+            finally:
+                menu.setParent(None)
+                menu.deleteLater()
             if chosen is act_units:
                 self.set_show_units(not self.show_units(), emit=True)
             elif chosen is act_new_comp:
@@ -961,7 +965,11 @@ class SelectedSignalsPanel(QFrame):
                 menu.addAction(ui_icons.icon("waveform", size=14), "从已加载信号快速添加…")
                 if self._session_active else None
             )
-            chosen = menu.exec(self.list.viewport().mapToGlobal(pos))
+            try:
+                chosen = menu.exec(self.list.viewport().mapToGlobal(pos))
+            finally:
+                menu.setParent(None)
+                menu.deleteLater()
             if chosen is act_units:
                 self.set_show_units(not self.show_units(), emit=True)
             elif chosen is act_new_comp:

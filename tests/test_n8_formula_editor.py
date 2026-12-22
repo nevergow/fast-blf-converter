@@ -200,3 +200,94 @@ def test_dialog_end_to_end_interactions_variables_and_themes(qt_env) -> None:
     dlg.apply_theme(theme_tokens.DARK_MODE)
     app.processEvents()
     dlg.close()
+
+
+def test_virtualized_signal_list_and_large_catalog_performance(qt_env) -> None:
+    app, _cfg = qt_env
+    sigs = [
+        {
+            "key": f"ch1/Msg_{i // 10:03d}/Sig_{i:04d}",
+            "signal": f"Sig_{i:04d}",
+            "message": f"Msg_{i // 10:03d}",
+            "channel": 1,
+            "unit": "V" if i % 2 == 0 else "A",
+        }
+        for i in range(1200)
+    ]
+    existing = computed_expr.ComputedSignalSpec(
+        name="LargeCatalogCheck",
+        unit="kW",
+        expr="[Sig_0000] * [Sig_0001] / 1000",
+        vars={},
+    )
+    dlg = computed_expr.ComputedSignalDialog(available_signals=sigs, existing=existing)
+    try:
+        rp = dlg.resource_panel
+        # Virtualized QListView creates zero per-signal child QWidgets
+        assert rp._sig_model.rowCount() == 1200
+        assert len(rp.findChildren(type(rp._sig_view))) == 1
+
+        # Search filtering in virtualized list works immediately
+        rp.set_current_tab(rp.TAB_SIGNALS)
+        rp.edit_sig_search.setText("Sig_042")
+        app.processEvents()
+        assert rp._sig_model.rowCount() == 10
+        assert rp.lbl_sig_count.text() == "10 项"
+
+        # Clicking '+' rect emits token insertion into editor
+        inserted: list[str] = []
+        rp.insert_token_requested.connect(lambda tok, _off: inserted.append(tok))
+        first_idx = rp._sig_model.index(0, 0)
+        entry = first_idx.data(rp._sig_model.ENTRY_ROLE)
+        assert entry is not None and entry.token == "[Sig_0420]"
+        rp._sig_view.token_activated.emit(entry.token)
+        assert inserted == ["[Sig_0420]"]
+
+        # Lazy A/B combo populates on demand when formula introduces A/B
+        assert dlg._ab_combos_populated is False
+        dlg.edit_expr.setText("A + B")
+        app.processEvents()
+        assert dlg._ab_combos_populated is True
+        assert dlg.combo_var_a.count() == 1201
+
+        # Lazy trigger combo populates on demand when switching to trigger mode
+        assert dlg._trigger_combo_populated is False
+        trig_idx = dlg.combo_align.findData("trigger")
+        dlg.combo_align.setCurrentIndex(trig_idx)
+        app.processEvents()
+        assert dlg._trigger_combo_populated is True
+        assert dlg.combo_trigger.count() == 1200
+
+        # Autocomplete caps candidates cleanly without O(N^2) stall
+        dlg.edit_expr.setText("[Sig_01")
+        dlg.edit_expr.setCursorPosition(len("[Sig_01"))
+        dlg.edit_expr.trigger_autocomplete(force=True)
+        app.processEvents()
+        assert dlg.edit_expr._popup.isVisible()
+        assert dlg.edit_expr._popup.list_widget.count() == 10
+    finally:
+        dlg.close()
+        dlg.setParent(None)
+        dlg.deleteLater()
+
+
+def test_chart_style_drawer_reuses_swatches_across_theme_switches(qt_env) -> None:
+    from PySide6.QtWidgets import QToolButton
+    from gui import plot_style_drawer
+
+    app, _cfg = qt_env
+    drawer = plot_style_drawer.ChartStyleDrawer()
+    try:
+        initial_btns = list(drawer._swatch_buttons)
+        assert len(initial_btns) > 0
+        initial_ids = [id(b) for b, _ in initial_btns]
+        for mode in (theme_tokens.DARK_MODE, theme_tokens.LIGHT_MODE, theme_tokens.DARK_MODE):
+            theme_tokens.set_mode(mode)
+            drawer.apply_theme()
+        after_ids = [id(b) for b, _ in drawer._swatch_buttons]
+        assert after_ids == initial_ids
+        all_swatches = drawer._swatch_wrap.findChildren(QToolButton, "styleColorSwatch")
+        assert len(all_swatches) == len(initial_btns)
+    finally:
+        drawer.close()
+        drawer.deleteLater()

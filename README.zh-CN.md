@@ -27,7 +27,7 @@
 
 # Fast BLF Converter
 
-Fast BLF Converter 是一款面向 Windows 和 macOS 的离线桌面日志分析工具，可直接读取 Vector BLF（CAN / CAN FD）与 INCA DAT / MDF 3.x 车辆测试数据，在保留瞬时极值的前提下查看信号波形，并将结果导出为 CSV、Parquet、多 Sheet Excel 或离线交互式 HTML 报告。桌面发行包无需安装 Python，也不需要管理员权限。
+Fast BLF Converter 是一款面向 Windows 和 macOS 的离线桌面日志分析工具，可直接读取 Vector BLF（CAN / CAN FD）与 INCA DAT / ASAM MDF 3.x & 4.x（`.dat`、`.mdf`、`.mf4`）车辆测试数据，在保留瞬时极值的前提下查看信号波形，并将结果导出为 CSV、Parquet、多 Sheet Excel 或离线交互式 HTML 报告。桌面发行包无需安装 Python，也不需要管理员权限。
 
 ## 下载与安装
 
@@ -44,7 +44,7 @@ Fast BLF Converter 是一款面向 Windows 和 macOS 的离线桌面日志分析
 > xattr -cr /Applications/FastBLFConverter.app
 > ```
 
-**发布说明**：完整的版本更新、升级提示与已知限制见 [V2.0.0 发布说明](docs/releases/v2.0.0.md)。
+**发布说明**：完整的版本更新、升级提示与已知限制见 [V2.0.1 发布说明](docs/releases/v2.0.1.md)（历史大版本见 [V2.0.0](docs/releases/v2.0.0.md)）。
 
 ## 快速上手
 
@@ -56,11 +56,11 @@ Fast BLF Converter 是一款面向 Windows 和 macOS 的离线桌面日志分析
 2. **按通道绑定 DBC**：在左侧 **数据源** 栏中，右键对应 CAN 通道（`Ch1`、`Ch2`…，可通过 **添加通道…** 扩展至 1–64 通道）选择 **添加 DBC…**，或直接把 `.dbc` 文件拖到目标通道行。单个 DBC 解析失败只在该通道行红字提示，不弹窗、不影响其他通道。
 3. **选信号并加载波形**：通过搜索框（`Ctrl+F`）按信号名、报文名、单位或 CAN ID 筛选，勾选目标信号后点击 **开始预览**。
 
-### 2. 打开 INCA DAT / MDF 3.x 文件（无需 DBC）
+### 2. 打开 INCA DAT / ASAM MDF 3.x & 4.x 文件（无需 DBC）
 
-INCA `.dat` 与 ASAM MDF 3.x（`.mdf`）文件自身包含通道组、信号名、单位及物理量换算公式，**不需要**绑定 DBC。
+INCA `.dat` 与 ASAM MDF 3.x / 4.x（`.mdf`、`.mf4`）文件自身包含通道组、信号名、单位及物理量换算公式（原生支持 MDF 4.x `##DZ` Deflate / 转置压缩块、`##DL` / `##HL` 分块链表、虚拟时间主通道与失效位），**不需要**绑定 DBC。
 
-1. 直接将 `.dat` 或 `.mdf` 文件拖入窗口，或通过 **文件 → 添加文件** 打开。
+1. 直接将 `.dat`、`.mdf` 或 `.mf4` 文件拖入窗口，或通过 **文件 → 添加文件** 打开。
 2. 跳过 DBC 绑定——解析出的信号会自动挂载到 **数据源** 中的 MDF 专属通道分组。
 3. 勾选所需信号后，即可点击 **开始预览** 看波形，或直接切到 **批量导出**。
 
@@ -99,6 +99,14 @@ INCA `.dat` 与 ASAM MDF 3.x（`.mdf`）文件自身包含通道组、信号名�
 
 宽表重采样内置 `20,000,000` 网格点上限与可配置内存预算（默认 `1536 MB`），防止长时高频日志合并宽表时触发内存溢出。
 
+## V2.0.1 更新要点
+
+**V2.0.1** 的主要新增能力与性能优化（[完整发布说明](docs/releases/v2.0.1.md)）：
+
+- **原生支持 ASAM MDF 4.x（`.mf4` / `.mdf` v4）**：新增纯 Rust MDF 4.00–4.20 解析与流式解码引擎（`crates/fast_blf_core/src/mdf4.rs`），支持 `##DT`、`##DZ`（Deflate 与 Transposition + Deflate）、`##DL` / `##HL` 分块链表、已排序与未排序多 CG（`rec_id_size = 1/2/4/8`）、虚拟时间主通道、失效位与 `##CC` 物理换算/枚举表，全面贯通 GUI 预览、计算信号、CLI/MCP 与批量导出。
+- **计算信号未缓存依赖自动后台增量预取**：在已打开的预览会话中，选择任意未勾选的 CAN 或 MDF 信号编写公式时，系统会自动在后台仅增量补采缺失报文/信号并在完成后自动求值出图，无需手动勾选原始信号，也不会把原始输入信号强制画入画布。
+- **界面响应性能与内存泄漏深度修复**：虚拟化公式编辑器信号列表（2,000–10,000 信号下弹窗打开提速约 60×–100×，补全修复为 $O(1)$ 查表）；绕开 Qt 6 `app.setStyleSheet()` 全树事件风暴并按顶层窗口应用缓存主题 QSS（浅/深色切换常规提速 4.7×，打开过公式弹窗后提速 37×–185×）；修复弹窗/右键菜单/色块控件泄漏、去重 `SignalChipStrip` 冗余重建并消除大信号下拉框 `polish` 卡顿。
+
 ## V2.0.0 核心特性
 
 **V2.0.0** 的主要新增能力（[完整发布说明](docs/releases/v2.0.0.md)）：
@@ -111,13 +119,13 @@ INCA `.dat` 与 ASAM MDF 3.x（`.mdf`）文件自身包含通道组、信号名�
 
 ## 数据流概览
 
-Vector BLF 日志按 CAN 通道绑定 DBC 后解码，INCA DAT / MDF 3.x 文件无需 DBC 即可直接读取内嵌通道定义；在 V2.0.0 中，外部台架 Excel/CSV 数据也会进入同一 Rust 核心会话，与总线波形对齐联动。
+Vector BLF 日志按 CAN 通道绑定 DBC 后解码，INCA DAT / ASAM MDF 3.x & 4.x 文件无需 DBC 即可直接读取内嵌通道定义；外部台架 Excel/CSV 数据也会进入同一 Rust 核心会话，与总线波形对齐联动。
 
 ```mermaid
 flowchart LR
     BLF["Vector BLF (.blf)"] --> DEC["CAN/FD 与 DBC 解码"]
     DBC["DBC 文件 (.dbc)"] --> DEC
-    MDF["INCA DAT / MDF 3.x (.dat, .mdf)"] --> MDFP["MDF 3.x 解析（无需 DBC）"]
+    MDF["INCA DAT / MDF 3.x & 4.x (.dat, .mdf, .mf4)"] --> MDFP["MDF 3.x / 4.x 解析（无需 DBC）"]
     EXT["外部台架 Excel / CSV（V2.0.0）"] --> EXTP["外部数据表解析"]
 
     DEC --> CORE["Rust 内核 (fast_blf_core)"]
@@ -179,7 +187,7 @@ stdio MCP 服务共暴露 **5 个 v1.0 兼容工具**（`blf_inspect`、`blf_sta
 
 - **桌面发行平台范围**：官方 GitHub Releases 仅提供 Windows x64（`FastBLFConverter-portable.zip`）与 macOS Apple Silicon `arm64`（`FastBLFConverter-macos-arm64.dmg`）。不提供 Intel macOS（`x86_64`）或 Linux 桌面安装包（Linux CI 仅运行自动化无头测试）。
 - **代码签名与公证**：开源发行包未做商业代码签名与 Apple 公证。macOS 首次启动需执行 `xattr -cr /Applications/FastBLFConverter.app`；Windows 首次运行可能触发 SmartScreen 提示。
-- **MDF 版本范围**：INCA `.dat` / `.mdf` 解析器仅支持 ASAM **MDF 3.x（3.00–3.30）**，不支持 MDF 4.x（`.mf4`）。
+- **MDF 版本范围**：原生支持 ASAM **MDF 3.x（3.00–3.30）** 与 **MDF 4.x（4.00–4.20，`.mf4`）** 的定长数值通道、虚拟时间主通道、失效位、`##DT`/`##DZ`（含转置压缩）/`##DL`/`##HL` 及 `##CC` 换算；非数值字符串/VLSD 通道与 MDF4 原始总线帧封装（Bus Logging）暂跳过。
 - **Excel 单表上限**：`.xlsx` 导出受限于单 Sheet 1,048,575 数据行与 16,384 列；超限时自动切换为 CSV，不会静默截断。
 - **无独立 CLI-only 发行包**：`fast-blf-cli` 随 V2.0.0 桌面发行包一并交付，不单独发布 CLI 压缩包。
 - **CLI v1.0 的 DBC 限制**：v1.0 CLI 中除 `inspect` 外其余子命令均要求提供 DBC；v2.0 会话支持 BLF+DBC 与 MDF 输入。
@@ -283,7 +291,7 @@ CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）按测试文件逐
 
 | 路径 | 职责 |
 | --- | --- |
-| [`crates/fast_blf_core/`](crates/fast_blf_core/) | Rust 内核：BLF / MDF3 / 外部台架表解析、DBC 解码、表达式引擎、波形缓存与 CSV/Parquet/XLSX 导出。 |
+| [`crates/fast_blf_core/`](crates/fast_blf_core/) | Rust 内核：BLF / MDF3 / MDF4 / 外部台架表解析、DBC 解码、表达式引擎、波形缓存与 CSV/Parquet/XLSX 导出。 |
 | [`gui/`](gui/) | PySide6 桌面界面（`main.py`、`plot_view.py`、公式编辑器、外部台架数据面板、`.fbc` 会话与更新器）。 |
 | [`cli/`](cli/) | 无界面 CLI（`main.py`、`entrypoint.py`）、v1/v2 服务、Toolbox v1.0 与 stdio MCP 服务（`mcp_server.py`）。 |
 | [`packaging/`](packaging/) | PyInstaller 打包配置 `FastBLFConverter.spec`（`onedir` GUI + `fast-blf-cli`）与应用图标。 |

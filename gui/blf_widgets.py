@@ -48,7 +48,7 @@ STATUS_PENDING, STATUS_PARSING, STATUS_MERGING, STATUS_DONE, STATUS_FAILED = (
 )
 
 #: 支持的日志文件后缀（Vector BLF + ETAS INCA DAT / ASAM MDF 3.x）。
-LOG_FILE_EXTS = (".blf", ".dat", ".mdf")
+LOG_FILE_EXTS = (".blf", ".dat", ".mdf", ".mf4")
 #: INCA / MDF 3.x 在统一信号树中的专属虚拟通道号（与 Rust `mdf3::MDF_VIRTUAL_CHANNEL` 一致）。
 MDF_VIRTUAL_CHANNEL = 100
 
@@ -226,7 +226,7 @@ class BlfFileTree(QTreeWidget):
             ui_icons.pixmap("upload-drop", size=24, color=theme_tokens.current().icon_empty))
         ov_layout.addWidget(self._empty_icon_lbl)
 
-        title_lbl = QLabel("拖入 .blf / .dat 日志文件至此", self._empty_overlay)
+        title_lbl = QLabel("拖入 .blf / .dat / .mf4 日志文件至此", self._empty_overlay)
         title_lbl.setObjectName("emptyDropTitle")
         title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         ov_layout.addWidget(title_lbl)
@@ -292,7 +292,7 @@ class BlfFileTree(QTreeWidget):
 
     @staticmethod
     def _blf_paths(mime) -> list[str]:
-        """接受 ``.blf`` / ``.dat`` / ``.mdf`` 文件以及包含日志的文件夹（递归扫描）。"""
+        """接受 ``.blf`` / ``.dat`` / ``.mdf`` / ``.mf4`` 文件以及包含日志的文件夹（递归扫描）。"""
         found: list[str] = []
         seen: set[str] = set()
         if not mime.hasUrls():

@@ -316,7 +316,7 @@ class FormulaCodeEditor(QPlainTextEdit):
     # (inner_token, span_start, span_end, global_pos)
     pill_clicked = Signal(str, int, int, QPoint)
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, apply_initial_theme: bool = True) -> None:
         super().__init__(parent)
         self.setObjectName("formulaCodeEditor")
         self.setAcceptDrops(True)
@@ -332,6 +332,7 @@ class FormulaCodeEditor(QPlainTextEdit):
         self._variables: list[dict[str, Any]] = []
         self._known_signal_tokens: set[str] = set()
         self._known_variable_tokens: set[str] = set()
+        self._sig_name_counts: dict[str, int] = {}
         self._drop_cursor_pos: int | None = None
         self._pill_hit_rects: list[tuple[QRectF, str, int, int]] = []
         self._completion_span: tuple[int, int] = (0, 0)
@@ -346,7 +347,8 @@ class FormulaCodeEditor(QPlainTextEdit):
         self.updateRequest.connect(self._update_line_number_area)
         self.textChanged.connect(self._on_inner_text_changed)
         self._update_line_number_area_width(0)
-        self.apply_theme()
+        if apply_initial_theme:
+            self.apply_theme()
 
     # ---- Compatibility API (mirrors QLineEdit used by existing tests) ----
     def text(self) -> str:
@@ -394,10 +396,13 @@ class FormulaCodeEditor(QPlainTextEdit):
         self,
         signals: list[dict[str, Any]],
         variables: list[dict[str, Any]] | None = None,
+        *,
+        rehighlight: bool = True,
     ) -> None:
         self._signals = list(signals or [])
         self._variables = list(variables or [])
         self._known_signal_tokens = set()
+        self._sig_name_counts = {}
         for s in self._signals:
             k = str(s.get("key") or "").strip()
             nm = str(s.get("signal") or "").strip()
@@ -405,14 +410,16 @@ class FormulaCodeEditor(QPlainTextEdit):
                 self._known_signal_tokens.add(k)
             if nm:
                 self._known_signal_tokens.add(nm)
+                self._sig_name_counts[nm] = self._sig_name_counts.get(nm, 0) + 1
         self._known_variable_tokens = set()
         for v in self._variables:
             for cand in (v.get("name"), v.get("key"), v.get("id")):
                 c_str = str(cand or "").strip()
                 if c_str:
                     self._known_variable_tokens.add(c_str)
-        self._highlighter.rehighlight()
-        self.viewport().update()
+        if rehighlight:
+            self._highlighter.rehighlight()
+            self.viewport().update()
 
     def apply_theme(self, mode: str | None = None) -> None:
         c = _editor_colors(mode)
@@ -665,7 +672,7 @@ class FormulaCodeEditor(QPlainTextEdit):
     def _signal_token(self, sig: dict[str, Any]) -> str:
         name = str(sig.get("signal") or "").strip()
         key = str(sig.get("key") or "").strip()
-        cnt = sum(1 for s in self._signals if str(s.get("signal") or "").strip() == name)
+        cnt = self._sig_name_counts.get(name, 0)
         if name and cnt == 1 and "[" not in name and "]" not in name:
             return f"[{name}]"
         return f"[{key}]"
@@ -674,6 +681,7 @@ class FormulaCodeEditor(QPlainTextEdit):
         txt = self.toPlainText()
         pos = self.cursorPosition()
         before = txt[:pos]
+        max_cands = 10
 
         # Case 1: Inside an unclosed `[prefix` -> match signals & variables
         lb = before.rfind("[")
@@ -696,24 +704,29 @@ class FormulaCodeEditor(QPlainTextEdit):
                         insert_text=f"[{vname}]",
                     )
                 )
-            for s in self._signals:
-                nm = str(s.get("signal") or s.get("key") or "")
-                msg = str(s.get("message") or "")
-                ch = str(s.get("channel") or "1")
-                unit = str(s.get("unit") or "")
-                key = str(s.get("key") or "")
-                if needle and needle not in nm.lower() and needle not in msg.lower() and needle not in key.lower():
-                    continue
-                sub = f"CH{ch} / {msg}" if msg else key
-                cands.append(
-                    CompletionCandidate(
-                        kind="signal",
-                        title=nm,
-                        subtitle=sub,
-                        badge=unit,
-                        insert_text=self._signal_token(s),
+                if len(cands) >= max_cands:
+                    break
+            if len(cands) < max_cands:
+                for s in self._signals:
+                    nm = str(s.get("signal") or s.get("key") or "")
+                    msg = str(s.get("message") or "")
+                    key = str(s.get("key") or "")
+                    if needle and needle not in nm.lower() and needle not in msg.lower() and needle not in key.lower():
+                        continue
+                    ch = str(s.get("channel") or "1")
+                    unit = str(s.get("unit") or "")
+                    sub = f"CH{ch} / {msg}" if msg else key
+                    cands.append(
+                        CompletionCandidate(
+                            kind="signal",
+                            title=nm,
+                            subtitle=sub,
+                            badge=unit,
+                            insert_text=self._signal_token(s),
+                        )
                     )
-                )
+                    if len(cands) >= max_cands:
+                        break
             if cands:
                 self._completion_span = (lb, pos)
                 self._show_popup("匹配信号", cands)
@@ -747,34 +760,42 @@ class FormulaCodeEditor(QPlainTextEdit):
                     cursor_offset=fn.cursor_offset,
                 )
             )
-        for v in self._variables:
-            vname = str(v.get("name") or "")
-            if needle and needle not in vname.lower():
-                continue
-            cands.append(
-                CompletionCandidate(
-                    kind="variable",
-                    title=vname,
-                    subtitle=str(v.get("description") or "计算变量"),
-                    badge=str(v.get("unit") or ""),
-                    insert_text=f"[{vname}]",
+            if len(cands) >= max_cands:
+                break
+        if len(cands) < max_cands:
+            for v in self._variables:
+                vname = str(v.get("name") or "")
+                if needle and needle not in vname.lower():
+                    continue
+                cands.append(
+                    CompletionCandidate(
+                        kind="variable",
+                        title=vname,
+                        subtitle=str(v.get("description") or "计算变量"),
+                        badge=str(v.get("unit") or ""),
+                        insert_text=f"[{vname}]",
+                    )
                 )
-            )
-        for s in self._signals:
-            nm = str(s.get("signal") or "")
-            if needle and needle not in nm.lower():
-                continue
-            ch = str(s.get("channel") or "1")
-            msg = str(s.get("message") or "")
-            cands.append(
-                CompletionCandidate(
-                    kind="signal",
-                    title=nm,
-                    subtitle=f"CH{ch} / {msg}" if msg else str(s.get("key") or ""),
-                    badge=str(s.get("unit") or ""),
-                    insert_text=self._signal_token(s),
+                if len(cands) >= max_cands:
+                    break
+        if len(cands) < max_cands:
+            for s in self._signals:
+                nm = str(s.get("signal") or "")
+                if needle and needle not in nm.lower():
+                    continue
+                ch = str(s.get("channel") or "1")
+                msg = str(s.get("message") or "")
+                cands.append(
+                    CompletionCandidate(
+                        kind="signal",
+                        title=nm,
+                        subtitle=f"CH{ch} / {msg}" if msg else str(s.get("key") or ""),
+                        badge=str(s.get("unit") or ""),
+                        insert_text=self._signal_token(s),
+                    )
                 )
-            )
+                if len(cands) >= max_cands:
+                    break
 
         if cands:
             header = "匹配函数与信号" if any(c.kind == "function" for c in cands) else "匹配信号"

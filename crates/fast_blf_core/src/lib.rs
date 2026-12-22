@@ -27,6 +27,7 @@ pub mod external_table;
 mod fast_blf;
 pub mod frame_cache;
 pub mod mdf3;
+pub mod mdf4;
 pub mod plot_session;
 mod series;
 pub mod v2_expr;

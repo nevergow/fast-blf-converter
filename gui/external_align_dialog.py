@@ -70,11 +70,15 @@ class ExternalAlignDialog(QDialog):
         root.addWidget(QLabel("按电流突变沿自动建议偏移（基于 Rust 斜率突变检测）：", self))
         e_row = QHBoxLayout()
         self.combo_ref = QComboBox(self)
+        self.combo_ref.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_ref.setMinimumContentsLength(10)
         for s in ref_signals:
             nm = str(s.get("signal") or s.get("label") or s.get("key") or "")
             un = str(s.get("unit") or "").strip()
             self.combo_ref.addItem(f"{nm} ({un})" if un else nm, s.get("key"))
         self.combo_ext = QComboBox(self)
+        self.combo_ext.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_ext.setMinimumContentsLength(10)
         for s in ext_signals:
             nm = str(s.get("signal") or s.get("label") or s.get("key") or "")
             un = str(s.get("unit") or "").strip()

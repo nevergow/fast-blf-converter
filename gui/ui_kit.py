@@ -1067,6 +1067,8 @@ class SlideDrawer(QWidget):
             self.page_changed.emit(name)
 
     def open_drawer(self, *, animate: bool = True) -> None:
+        if getattr(self, "_applied_theme_mode", None) != theme_tokens.get_mode():
+            self.apply_theme()
         if self._active_page is None and self._pages:
             first_name = next(iter(self._pages))
             title, widget = self._pages[first_name]
@@ -1190,6 +1192,7 @@ class SlideDrawer(QWidget):
 
     def apply_theme(self) -> None:
         pal = theme_tokens.current()
+        self._applied_theme_mode = pal.mode
         self._inner.setStyleSheet(
             f"#SlideDrawerInner {{"
             f"  background-color: {pal.surface};"

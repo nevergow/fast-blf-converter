@@ -359,6 +359,10 @@ class ReferenceLineDialog(QDialog):
         lbl_t.setObjectName("styleFieldLabel")
         lay.addWidget(lbl_t)
         self.combo_target = QComboBox(self)
+        self.combo_target.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.combo_target.setMinimumContentsLength(10)
         self.combo_target.setIconSize(QSize(10, 10))
         target_sel = existing.target_key if existing is not None else (default_target or "")
         sel_idx = 0

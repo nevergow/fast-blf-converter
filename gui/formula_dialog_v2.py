@@ -92,10 +92,12 @@ class SignalDetailPopover(QFrame):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setObjectName("formulaDetailPopover")
         self.setFixedWidth(290)
         self._on_replace = on_replace
         self._all_signals = all_signals
+        self._replace_combo_populated = False
         pal = theme_tokens.current()
         is_dark = pal.mode == theme_tokens.DARK_MODE
         bg = "#232320" if is_dark else "#FFFFFF"
@@ -148,13 +150,10 @@ class SignalDetailPopover(QFrame):
         self._lbl_path.setVisible(False)
         lay.addWidget(self._lbl_path)
 
-        # Inline replacement picker (shown on click of 替换信号)
+        # Inline replacement picker (populated lazily on click of 替换信号)
         self._replace_combo = QComboBox(self)
-        for s in all_signals:
-            sn = str(s.get("signal") or s.get("key") or "")
-            su = str(s.get("unit") or "")
-            sm = str(s.get("message") or "")
-            self._replace_combo.addItem(f"{sn} ({su or sm})", str(s.get("key") or ""))
+        self._replace_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._replace_combo.setMinimumContentsLength(10)
         self._replace_combo.setVisible(False)
         self._replace_combo.activated.connect(self._apply_replace)
         lay.addWidget(self._replace_combo)
@@ -169,7 +168,7 @@ class SignalDetailPopover(QFrame):
         btn_rep.setFlat(True)
         btn_rep.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_rep.setStyleSheet(f"color: {pal.accent}; font-weight: 600; font-size: 12px; border: none;")
-        btn_rep.clicked.connect(lambda: self._replace_combo.setVisible(not self._replace_combo.isVisible()))
+        btn_rep.clicked.connect(self._toggle_replace_combo)
 
         btn_path = QPushButton("查看完整路径", self)
         btn_path.setFlat(True)
@@ -182,11 +181,25 @@ class SignalDetailPopover(QFrame):
         foot.addWidget(btn_path)
         lay.addLayout(foot)
 
+    def _toggle_replace_combo(self) -> None:
+        if not self._replace_combo_populated:
+            self._replace_combo_populated = True
+            self._replace_combo.blockSignals(True)
+            try:
+                for s in self._all_signals:
+                    sn = str(s.get("signal") or s.get("key") or "")
+                    su = str(s.get("unit") or "")
+                    sm = str(s.get("message") or "")
+                    self._replace_combo.addItem(f"{sn} ({su or sm})", str(s.get("key") or ""))
+            finally:
+                self._replace_combo.blockSignals(False)
+        self._replace_combo.setVisible(not self._replace_combo.isVisible())
+
     def _apply_replace(self, index: int) -> None:
         key = str(self._replace_combo.itemData(index) or "")
         if key:
             self._on_replace(key)
-        self.hide()
+        self.close()
 
 
 class SaveTemplateDialog(QDialog):
@@ -332,6 +345,8 @@ class VariableRebindDialog(QDialog):
             row = QHBoxLayout()
             row.addWidget(QLabel(f"槽位 {sid}：", self), 0)
             cb = QComboBox(self)
+            cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            cb.setMinimumContentsLength(10)
             cb.addItem("（请选择信号）", "")
             # Put suggested candidates first, then all catalog signals
             seen: set[str] = set()
@@ -428,15 +443,29 @@ class ComputedSignalDialogV2(QDialog):
         self._is_editing = existing is not None
         self._compiled_ok = False
         self._dirty = False
-        self._dbc_fp = _compute_dbc_fingerprint(self._signals)
+        self._building_ui = True
+        self._ab_combos_populated = False
+        self._ab_initial_existing = existing
+        self._trigger_combo_populated = False
+        self._pending_trigger_key = str(existing.trigger_key or "") if existing is not None else ""
+        self._list_signals_cache: QListWidget | None = None
+        self._vars_by_name: dict[str, Any] = {}
+        self._dbc_fp_cache: str | None = None
         self._var_store = VariableStore(Path(preset_store.config_dir()) / "computed_variables.json")
 
         self._build_ui(existing)
-        self._refresh_variables_state()
+        self._building_ui = False
+        self._refresh_variables_state(rehighlight=False)
         self.apply_theme()
         self._dirty = False
         self._update_dirty_indicator()
         self._validate_live()
+
+    @property
+    def _dbc_fp(self) -> str:
+        if self._dbc_fp_cache is None:
+            self._dbc_fp_cache = _compute_dbc_fingerprint(self._signals)
+        return self._dbc_fp_cache
 
     def _build_ui(self, existing: Any | None) -> None:
         root = QVBoxLayout(self)
@@ -563,7 +592,9 @@ class ComputedSignalDialogV2(QDialog):
         op_lay.addWidget(self.btn_clear_expr)
         ec_lay.addWidget(op_bar)
 
-        self.edit_expr = formula_editor_widget.FormulaCodeEditor(editor_card)
+        self.edit_expr = formula_editor_widget.FormulaCodeEditor(
+            editor_card, apply_initial_theme=False
+        )
         self.edit_expr.setMinimumHeight(175)
         self.edit_expr.setText(existing.expr if existing is not None else "")
         self.edit_expr.textChangedStr.connect(self._on_expr_edited)
@@ -581,13 +612,25 @@ class ComputedSignalDialogV2(QDialog):
         ab_lay.setSpacing(8)
         ab_lay.addWidget(QLabel("占位变量  A =", self._ab_strip))
         self.combo_var_a = QComboBox(self._ab_strip)
+        self.combo_var_a.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_var_a.setMinimumContentsLength(10)
         self.combo_var_a.setMinimumWidth(0)
         ab_lay.addWidget(self.combo_var_a, 1)
         ab_lay.addWidget(QLabel("B =", self._ab_strip))
         self.combo_var_b = QComboBox(self._ab_strip)
+        self.combo_var_b.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_var_b.setMinimumContentsLength(10)
         self.combo_var_b.setMinimumWidth(0)
         ab_lay.addWidget(self.combo_var_b, 1)
-        self._populate_ab_combos(existing)
+        need_ab_now = (
+            len(self._signals) <= 200
+            or (
+                existing is not None
+                and (bool(getattr(existing, "vars", None)) or self._uses_ab_placeholders(existing.expr))
+            )
+        )
+        if need_ab_now:
+            self._populate_ab_combos(existing)
         self.combo_var_a.currentIndexChanged.connect(self._on_field_edited)
         self.combo_var_b.currentIndexChanged.connect(self._on_field_edited)
         left.addWidget(self._ab_strip)
@@ -616,9 +659,9 @@ class ComputedSignalDialogV2(QDialog):
 
         self.combo_trigger = QComboBox(left_wrap)
         self.combo_trigger.setObjectName("formulaCombo")
+        self.combo_trigger.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_trigger.setMinimumContentsLength(10)
         self.combo_trigger.setVisible(False)
-        for s in self._signals:
-            self.combo_trigger.addItem(self._sig_label(s), s["key"])
         align_row.addWidget(self.combo_trigger, 1)
 
         self.spin_hz = QDoubleSpinBox(left_wrap)
@@ -635,11 +678,8 @@ class ComputedSignalDialogV2(QDialog):
                 if self.combo_align.itemData(i) == existing.align_mode:
                     self.combo_align.setCurrentIndex(i)
                     break
-            if existing.trigger_key:
-                for i in range(self.combo_trigger.count()):
-                    if self.combo_trigger.itemData(i) == existing.trigger_key:
-                        self.combo_trigger.setCurrentIndex(i)
-                        break
+            if existing.align_mode == "trigger":
+                self._ensure_trigger_combo_populated()
 
         # 6) Trial Preview section + 4-column summary card (`01`..`10`)
         prev_hdr = QHBoxLayout()
@@ -701,6 +741,8 @@ class ComputedSignalDialogV2(QDialog):
             signals=self._signals,
             builtin_presets=self._ce.COMPUTED_PRESETS,
             parent=body,
+            apply_initial_theme=False,
+            load_variables=False,
         )
         self.resource_panel.insert_token_requested.connect(self._insert_snippet)
         self.resource_panel.apply_builtin_preset.connect(self._on_apply_builtin_preset)
@@ -740,22 +782,44 @@ class ComputedSignalDialogV2(QDialog):
 
         self._on_align_changed()
 
-        # Lightweight hidden compatibility widgets for legacy automated tests (`test_v011_features.py`)
-        self.list_signals = QListWidget(self)
-        self.list_signals.setVisible(False)
-        for s in self._signals:
-            it = QListWidgetItem(self._sig_label(s))
-            it.setData(Qt.ItemDataRole.UserRole, str(s.get("key") or ""))
-            self.list_signals.addItem(it)
-        if self.list_signals.count() > 0:
-            self.list_signals.setCurrentRow(0)
-
         self._examples_box = QFrame(self)
         self._examples_box.setVisible(False)
         self.btn_toggle_examples = QToolButton(self)
         self.btn_toggle_examples.setCheckable(True)
         self.btn_toggle_examples.setVisible(False)
         self.btn_toggle_examples.toggled.connect(lambda checked: self._examples_box.setVisible(bool(checked)))
+
+    @property
+    def list_signals(self) -> QListWidget:
+        """Lazy compatibility QListWidget for legacy tests (`test_v011_features.py`)."""
+        if self._list_signals_cache is None:
+            lw = QListWidget(self)
+            lw.setVisible(False)
+            for s in self._signals:
+                it = QListWidgetItem(self._sig_label(s))
+                it.setData(Qt.ItemDataRole.UserRole, str(s.get("key") or ""))
+                lw.addItem(it)
+            if lw.count() > 0:
+                lw.setCurrentRow(0)
+            self._list_signals_cache = lw
+        return self._list_signals_cache
+
+    def _ensure_trigger_combo_populated(self) -> None:
+        if self._trigger_combo_populated:
+            return
+        self._trigger_combo_populated = True
+        self.combo_trigger.blockSignals(True)
+        try:
+            target_idx = -1
+            for i, s in enumerate(self._signals):
+                key = str(s["key"])
+                self.combo_trigger.addItem(self._sig_label(s), key)
+                if self._pending_trigger_key and key == self._pending_trigger_key:
+                    target_idx = i
+            if target_idx >= 0:
+                self.combo_trigger.setCurrentIndex(target_idx)
+        finally:
+            self.combo_trigger.blockSignals(False)
 
     def _on_insert_selected_signal(self) -> None:
         item = self.list_signals.currentItem()
@@ -774,31 +838,35 @@ class ComputedSignalDialogV2(QDialog):
         return f"{name}{u_part}{m_part}"
 
     def _populate_ab_combos(self, existing: Any | None) -> None:
-        self.combo_var_a.clear()
-        self.combo_var_b.clear()
-        self.combo_var_a.addItem("（未绑定 A）", "")
-        self.combo_var_b.addItem("（未绑定 B）", "")
-        for s in self._signals:
-            lbl = self._sig_label(s)
-            key = str(s["key"])
-            self.combo_var_a.addItem(lbl, key)
-            self.combo_var_b.addItem(lbl, key)
-        if existing is not None:
-            va = existing.vars.get("A", "")
-            vb = existing.vars.get("B", "")
-            for i in range(self.combo_var_a.count()):
-                if self.combo_var_a.itemData(i) == va:
-                    self.combo_var_a.setCurrentIndex(i)
-                    break
-            for i in range(self.combo_var_b.count()):
-                if self.combo_var_b.itemData(i) == vb:
-                    self.combo_var_b.setCurrentIndex(i)
-                    break
-        else:
-            if len(self._signals) >= 1:
-                self.combo_var_a.setCurrentIndex(1)
-            if len(self._signals) >= 2:
-                self.combo_var_b.setCurrentIndex(2)
+        self._ab_combos_populated = True
+        self.combo_var_a.blockSignals(True)
+        self.combo_var_b.blockSignals(True)
+        try:
+            self.combo_var_a.clear()
+            self.combo_var_b.clear()
+            self.combo_var_a.addItem("（未绑定 A）", "")
+            self.combo_var_b.addItem("（未绑定 B）", "")
+            va = existing.vars.get("A", "") if existing is not None else ""
+            vb = existing.vars.get("B", "") if existing is not None else ""
+            idx_a = 1 if (existing is None and len(self._signals) >= 1) else 0
+            idx_b = 2 if (existing is None and len(self._signals) >= 2) else 0
+            for idx, s in enumerate(self._signals, start=1):
+                lbl = self._sig_label(s)
+                key = str(s["key"])
+                self.combo_var_a.addItem(lbl, key)
+                self.combo_var_b.addItem(lbl, key)
+                if existing is not None:
+                    if va and key == va:
+                        idx_a = idx
+                    if vb and key == vb:
+                        idx_b = idx
+            if idx_a < self.combo_var_a.count():
+                self.combo_var_a.setCurrentIndex(idx_a)
+            if idx_b < self.combo_var_b.count():
+                self.combo_var_b.setCurrentIndex(idx_b)
+        finally:
+            self.combo_var_a.blockSignals(False)
+            self.combo_var_b.blockSignals(False)
 
     def _token_for_signal_key(self, key: str) -> str:
         nm = self._key_to_name.get(key, "")
@@ -868,9 +936,13 @@ class ComputedSignalDialogV2(QDialog):
 
     def _on_save_as_template(self) -> None:
         dlg = SaveTemplateDialog(default_name=self.edit_name.text().strip(), parent=self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        name, desc, bind_mode = dlg.values()
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            name, desc, bind_mode = dlg.values()
+        finally:
+            dlg.setParent(None)
+            dlg.deleteLater()
         if not name or not self.edit_expr.text().strip():
             return
         spec = self.current_spec()
@@ -892,9 +964,13 @@ class ComputedSignalDialogV2(QDialog):
             default_unit=self.edit_unit.text().strip(),
             parent=self,
         )
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        name, unit, desc = dlg.values()
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            name, unit, desc = dlg.values()
+        finally:
+            dlg.setParent(None)
+            dlg.deleteLater()
         expr = self.edit_expr.text().strip()
         if not name or not expr:
             return
@@ -927,20 +1003,26 @@ class ComputedSignalDialogV2(QDialog):
         self._refresh_variables_state()
         self.resource_panel.set_current_tab(self.resource_panel.TAB_VARIABLES)
 
-    def _refresh_variables_state(self) -> None:
+    def _refresh_variables_state(self, *, rehighlight: bool = True) -> None:
         ready: list[dict[str, Any]] = []
         unbound: list[dict[str, Any]] = []
-        avail_catalog = [
-            {
-                "key": str(s.get("key") or ""),
-                "signal": str(s.get("signal") or ""),
-                "name": str(s.get("signal") or ""),
-                "unit": str(s.get("unit") or ""),
-                "message": str(s.get("message") or ""),
-            }
-            for s in self._signals
-        ]
-        for rec in self._var_store.list_all():
+        all_recs = self._var_store.list_all()
+        self._vars_by_name = {v.name: v for v in all_recs}
+        avail_catalog = (
+            [
+                {
+                    "key": str(s.get("key") or ""),
+                    "signal": str(s.get("signal") or ""),
+                    "name": str(s.get("signal") or ""),
+                    "unit": str(s.get("unit") or ""),
+                    "message": str(s.get("message") or ""),
+                }
+                for s in self._signals
+            ]
+            if all_recs
+            else []
+        )
+        for rec in all_recs:
             res = self._var_store.resolve_bindings_for_dbc(rec.id, [self._dbc_fp], avail_catalog)
             unbound_map = dict(res.get("unbound") or {})
             entry = {
@@ -958,7 +1040,7 @@ class ComputedSignalDialogV2(QDialog):
             else:
                 ready.append(entry)
         self.resource_panel.set_variables_data(ready, unbound)
-        self.edit_expr.set_catalog(self._signals, ready + unbound)
+        self.edit_expr.set_catalog(self._signals, ready + unbound, rehighlight=rehighlight)
 
     def _on_edit_variable(self, var_id: str) -> None:
         rec = self._var_store.get(var_id)
@@ -998,9 +1080,13 @@ class ComputedSignalDialogV2(QDialog):
             all_signals=self._signals,
             parent=self,
         )
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        chosen = dlg.chosen_bindings()
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            chosen = dlg.chosen_bindings()
+        finally:
+            dlg.setParent(None)
+            dlg.deleteLater()
         if not chosen:
             return
         new_bindings: dict[str, DbcBindingRecord] = {}
@@ -1051,9 +1137,13 @@ class ComputedSignalDialogV2(QDialog):
         dlg = SaveTemplateDialog(default_name=tpl.name, default_desc=tpl.description, parent=self)
         if tpl.bind_mode == "keep":
             dlg.radio_keep.setChecked(True)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        name, desc, bind_mode = dlg.values()
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            name, desc, bind_mode = dlg.values()
+        finally:
+            dlg.setParent(None)
+            dlg.deleteLater()
         if not name:
             return
         tpl.name = name
@@ -1084,13 +1174,18 @@ class ComputedSignalDialogV2(QDialog):
 
     def _on_align_changed(self) -> None:
         mode = str(self.combo_align.currentData() or "union")
+        if mode == "trigger":
+            self._ensure_trigger_combo_populated()
         self.combo_trigger.setVisible(mode == "trigger")
         self.spin_hz.setVisible(mode == "fixed")
-        self._validate_live()
+        if not getattr(self, "_building_ui", False):
+            self._validate_live()
 
     def _expand_variable_refs(self, expr: str) -> str:
         """Inline named variable references `[VarName]` into valid expression text for compilation."""
-        by_name = {v.name: v for v in self._var_store.list_all()}
+        by_name = self._vars_by_name
+        if not by_name:
+            return expr
         out = expr
         for _ in range(8):
             changed = False
@@ -1135,8 +1230,11 @@ class ComputedSignalDialogV2(QDialog):
         if not hasattr(self, "lbl_status") or not hasattr(self, "btn_ok"):
             return
         pal = theme_tokens.current()
+        uses_ab = self._uses_ab_placeholders(self.edit_expr.text())
+        if uses_ab and not self._ab_combos_populated:
+            self._populate_ab_combos(self._ab_initial_existing)
         spec = self.current_spec()
-        self._ab_strip.setVisible(self._uses_ab_placeholders(spec.expr))
+        self._ab_strip.setVisible(uses_ab)
 
         if not self.edit_name.text().strip():
             self._compiled_ok = False
@@ -1421,9 +1519,10 @@ class ComputedSignalDialogV2(QDialog):
                 color: {primary_dis_fg};
             }}
             """
+            + self.resource_panel.build_stylesheet(mode)
         )
         self.edit_expr.apply_theme(mode)
-        self.resource_panel.apply_theme(mode)
+        self.resource_panel.apply_theme(mode, apply_qss=False)
 
 
 __all__ = [

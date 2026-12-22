@@ -152,6 +152,10 @@ struct SessionState {
     time_format: TimeFormat,
     prefetch: PrefetchStatus,
     prefetch_queue: BTreeSet<(u32, u32)>,
+    /// MDF 通道组按需预取时额外请求的信号 `(frame_id, signal_name)`（如计算信号依赖的未勾选 MDF 信号）。
+    prefetch_mdf_signals: HashSet<(u32, String)>,
+    /// 已尝试预取过的报文（即使 BLF 中该报文 0 帧，也视为已检查，避免待求值计算信号死等）。
+    prefetched_messages: HashSet<(u32, u32)>,
     warnings: Vec<String>,
     /// `view()` 真实读盘/解码错误累计数（A6：不许静默）。
     view_errors: u64,
@@ -161,6 +165,8 @@ struct SessionState {
     signal_filters: HashMap<String, OutlierFilter>,
     /// v0.11：用户在会话内定义的计算信号（`calc/... -> ComputedSignalData`）。
     computed: HashMap<String, Arc<ComputedSignalData>>,
+    /// 依赖报文正在后台增量预取中的待求值计算信号（`calc/... -> spec_json`）。
+    pending_computed: BTreeMap<String, String>,
     /// Stage C：外部台架 Excel/CSV 数据源（保留未偏移原始时间戳以便 O(N) 调整 Δt）。
     external_sources: HashMap<String, v2_external::ExternalSourceState>,
     closed: bool,
@@ -931,6 +937,11 @@ impl SessionInner {
                     }
                     continue;
                 }
+                if state.pending_computed.contains_key(key) {
+                    state.active.insert(key.clone());
+                    pending += 1;
+                    continue;
+                }
                 let Some(&catalog_index) = self.catalog_by_key.get(key) else {
                     continue;
                 };
@@ -1216,7 +1227,12 @@ impl SessionInner {
         };
         let known_computed: HashSet<String> = {
             let state = self.lock_state();
-            state.computed.keys().cloned().collect()
+            state
+                .computed
+                .keys()
+                .chain(state.pending_computed.keys())
+                .cloned()
+                .collect()
         };
         let unknown: Vec<&str> = wanted
             .iter()
@@ -1562,17 +1578,34 @@ impl SessionInner {
 
     /// v0.11：解析 JSON 规范并在原始帧缓存样本上求值计算信号。
     fn evaluate_computed_from_json(&self, spec_json: &str) -> Result<ComputedSignalData, CoreError> {
+        self.evaluate_computed_from_json_inner(spec_json, false)
+    }
+
+    fn evaluate_computed_from_json_inner(
+        &self,
+        spec_json: &str,
+        allow_empty_prefetched: bool,
+    ) -> Result<ComputedSignalData, CoreError> {
         let spec = computed::parse_computed_spec(spec_json)?;
         let ref_keys = computed::collect_referenced_keys(&spec);
         if ref_keys.is_empty() {
             return Err(CoreError::bad_config("计算公式至少需要引用一个输入信号"));
         }
-        let (dir, meta, existing_computed) = {
+        let (dir, meta, existing_computed, prefetched_msgs) = {
             let state = self.lock_state();
             if state.closed {
                 return Err(CoreError::bad_config("预览会话已关闭"));
             }
-            (state.dir.clone(), Arc::clone(&state.meta), state.computed.clone())
+            (
+                state.dir.clone(),
+                Arc::clone(&state.meta),
+                state.computed.clone(),
+                if allow_empty_prefetched {
+                    state.prefetched_messages.clone()
+                } else {
+                    HashSet::new()
+                },
+            )
         };
 
         // 按报文分组读取原始样本（同报文多个信号只读一遍 .bin；已定义的计算信号支持链式引用）
@@ -1604,8 +1637,12 @@ impl SessionInner {
                 .segment_for_signal(cat.channel, cat.frame_id, &cat.signal.name)
                 .is_none()
             {
+                if allow_empty_prefetched && prefetched_msgs.contains(&(cat.channel, cat.frame_id)) {
+                    raw_streams.insert(key.clone(), Vec::new());
+                    continue;
+                }
                 return Err(CoreError::bad_config(format!(
-                    "输入信号 `{key}` 尚未进入帧缓存，请先勾选该信号并刷新预览"
+                    "输入信号 `{key}` 尚未进入帧缓存（确定保存后将自动后台增量加载）"
                 )));
             }
             by_msg
@@ -1890,11 +1927,14 @@ pub fn open_session_cancellable(
         time_format: config.time_format,
         prefetch: PrefetchStatus::default(),
         prefetch_queue: BTreeSet::new(),
+        prefetch_mdf_signals: HashSet::new(),
+        prefetched_messages: HashSet::new(),
         warnings,
         view_errors: 0,
         view_error_first: None,
         signal_filters: HashMap::new(),
         computed: HashMap::new(),
+        pending_computed: BTreeMap::new(),
         external_sources: HashMap::new(),
         closed: false,
     };
@@ -2518,38 +2558,150 @@ impl PlotSession {
     ///
     /// Rust 侧（测试/嵌入）也直接调用它而没有 `Python` 参数，因此这里用
     /// `try_attach` 取 GIL 令牌后**立刻 detach** 再取 state 锁：绝不在持 GIL 时等锁。
-    /// v0.11：添加或更新一个基于原始样本计算的虚拟信号，构建金字塔并立即可绘。
+    /// v0.11+：添加或更新基于原始样本计算的虚拟信号；若依赖信号尚未进帧缓存，自动后台增量预取并在完成后自动求值。
     pub fn add_computed_signal<'py>(
         &self,
         py: Python<'py>,
         spec_json: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
+        enum AddComputedOutcome {
+            Ready(Arc<ComputedSignalData>),
+            Pending {
+                key: String,
+                name: String,
+                unit: Option<String>,
+                missing_keys: Vec<String>,
+            },
+        }
         let json_owned = spec_json.to_string();
         let inner = Arc::clone(&self.inner);
-        let data = py.detach(move || {
+        let outcome = py.detach(move || {
             catch_session_panic("add_computed_signal", || {
-                let comp = inner.evaluate_computed_from_json(&json_owned)?;
+                let spec = computed::parse_computed_spec(&json_owned)?;
+                let ref_keys = computed::collect_referenced_keys(&spec);
+                if ref_keys.is_empty() {
+                    return Err(CoreError::bad_config("计算公式至少需要引用一个输入信号"));
+                }
+
+                let mut missing_msgs: BTreeSet<(u32, u32)> = BTreeSet::new();
+                let mut missing_mdf: Vec<(u32, String)> = Vec::new();
+                let mut missing_keys: Vec<String> = Vec::new();
+                let mut waiting_on_computed = false;
+                {
+                    let mut state = inner.lock_state();
+                    if state.closed {
+                        return Err(CoreError::bad_config("预览会话已关闭"));
+                    }
+                    for key in &ref_keys {
+                        if key == &spec.key {
+                            return Err(CoreError::bad_config(format!(
+                                "计算信号 `{key}` 不能递归引用自身"
+                            )));
+                        }
+                        if state.computed.contains_key(key) {
+                            continue;
+                        }
+                        if state.pending_computed.contains_key(key) {
+                            waiting_on_computed = true;
+                            missing_keys.push(key.clone());
+                            continue;
+                        }
+                        let Some(&idx) = inner.catalog_by_key.get(key.as_str()) else {
+                            return Err(CoreError::bad_config(format!(
+                                "计算公式引用的信号 `{key}` 不存在于当前 DBC 中"
+                            )));
+                        };
+                        let cat = &inner.catalog[idx];
+                        let msg_key = (cat.channel, cat.frame_id);
+                        if state
+                            .meta
+                            .segment_for_signal(cat.channel, cat.frame_id, &cat.signal.name)
+                            .is_none()
+                            && !state.prefetched_messages.contains(&msg_key)
+                        {
+                            if inner.messages.contains_key(&msg_key) {
+                                missing_msgs.insert(msg_key);
+                                if cat.channel == crate::mdf3::MDF_VIRTUAL_CHANNEL {
+                                    missing_mdf.push((cat.frame_id, cat.signal.name.clone()));
+                                }
+                                missing_keys.push(key.clone());
+                            } else {
+                                return Err(CoreError::bad_config(format!(
+                                    "输入信号 `{key}` 所在报文无法加载"
+                                )));
+                            }
+                        }
+                    }
+
+                    if !missing_msgs.is_empty() || waiting_on_computed {
+                        state.computed.remove(&spec.key);
+                        state
+                            .pending_computed
+                            .insert(spec.key.clone(), json_owned.clone());
+                        state.active.insert(spec.key.clone());
+                        for mk in &missing_msgs {
+                            state.prefetch_queue.insert(*mk);
+                        }
+                        for mdf_sig in missing_mdf {
+                            state.prefetch_mdf_signals.insert(mdf_sig);
+                        }
+                    }
+                }
+
+                if !missing_msgs.is_empty() || waiting_on_computed {
+                    if !missing_msgs.is_empty() {
+                        start_prefetch(Arc::clone(&inner));
+                    }
+                    return Ok(AddComputedOutcome::Pending {
+                        key: spec.key,
+                        name: spec.name,
+                        unit: spec.unit.filter(|u| !u.trim().is_empty()),
+                        missing_keys,
+                    });
+                }
+
+                let comp = inner.evaluate_computed_from_json_inner(&json_owned, true)?;
                 let mut state = inner.lock_state();
                 if state.closed {
                     return Err(CoreError::bad_config("预览会话已关闭"));
                 }
                 let arc = Arc::new(comp);
+                state.pending_computed.remove(&arc.key);
                 state.computed.insert(arc.key.clone(), Arc::clone(&arc));
                 state.active.insert(arc.key.clone());
-                Ok(arc)
+                Ok(AddComputedOutcome::Ready(arc))
             })
         })?;
         let out = PyDict::new(py);
-        out.set_item("ok", true)?;
-        out.set_item("key", &data.key)?;
-        out.set_item("name", &data.name)?;
-        out.set_item("unit", data.unit.as_deref())?;
-        out.set_item("count", data.stats.count)?;
-        out.set_item("vmin", data.stats.vmin)?;
-        out.set_item("vmax", data.stats.vmax)?;
-        out.set_item("mean", data.stats.mean)?;
-        out.set_item("first", data.stats.first)?;
-        out.set_item("last", data.stats.last)?;
+        match outcome {
+            AddComputedOutcome::Ready(data) => {
+                out.set_item("ok", true)?;
+                out.set_item("pending", false)?;
+                out.set_item("key", &data.key)?;
+                out.set_item("name", &data.name)?;
+                out.set_item("unit", data.unit.as_deref())?;
+                out.set_item("count", data.stats.count)?;
+                out.set_item("vmin", data.stats.vmin)?;
+                out.set_item("vmax", data.stats.vmax)?;
+                out.set_item("mean", data.stats.mean)?;
+                out.set_item("first", data.stats.first)?;
+                out.set_item("last", data.stats.last)?;
+            }
+            AddComputedOutcome::Pending {
+                key,
+                name,
+                unit,
+                missing_keys,
+            } => {
+                out.set_item("ok", true)?;
+                out.set_item("pending", true)?;
+                out.set_item("key", key)?;
+                out.set_item("name", name)?;
+                out.set_item("unit", unit.as_deref())?;
+                out.set_item("count", 0u64)?;
+                out.set_item("missing_keys", missing_keys)?;
+            }
+        }
         Ok(out)
     }
 
@@ -2585,7 +2737,9 @@ impl PlotSession {
             let mut state = inner.lock_state();
             state.active.remove(&key_owned);
             state.signal_filters.remove(&key_owned);
-            state.computed.remove(&key_owned).is_some()
+            let rm_pending = state.pending_computed.remove(&key_owned).is_some();
+            let rm_comp = state.computed.remove(&key_owned).is_some();
+            rm_comp || rm_pending
         });
         Ok(existed)
     }
@@ -2882,24 +3036,42 @@ fn prefetch_worker_loop(inner: &Arc<SessionInner>) {
             batch
         };
 
-        let active_mdf: HashSet<_> = {
-            let state = inner.lock_state();
-            state.active.iter().filter_map(|key| {
-                let signal = &inner.catalog[*inner.catalog_by_key.get(key)?];
-                (signal.channel == crate::mdf3::MDF_VIRTUAL_CHANNEL)
-                    .then_some((signal.frame_id, signal.signal.name.as_str()))
-            }).collect()
+        let active_mdf: HashSet<(u32, String)> = {
+            let mut state = inner.lock_state();
+            let mut wanted: HashSet<(u32, String)> = state
+                .active
+                .iter()
+                .filter_map(|key| {
+                    let signal = &inner.catalog[*inner.catalog_by_key.get(key)?];
+                    (signal.channel == crate::mdf3::MDF_VIRTUAL_CHANNEL)
+                        .then_some((signal.frame_id, signal.signal.name.clone()))
+                })
+                .collect();
+            let batch_fids: HashSet<u32> = batch
+                .iter()
+                .filter(|(ch, _)| *ch == crate::mdf3::MDF_VIRTUAL_CHANNEL)
+                .map(|(_, fid)| *fid)
+                .collect();
+            for item in state.prefetch_mdf_signals.iter() {
+                if batch_fids.contains(&item.0) {
+                    wanted.insert(item.clone());
+                }
+            }
+            state
+                .prefetch_mdf_signals
+                .retain(|(fid, _)| !batch_fids.contains(fid));
+            wanted
         };
         let plans: Vec<MessagePlan> = batch
             .iter()
             .filter_map(|key| {
                 let full = inner.messages.get(key)?;
                 if full.channel == crate::mdf3::MDF_VIRTUAL_CHANNEL {
-                    // MDF 通道组按需仅缓存当前 active 中请求的信号，避免把 500 路未选信号全落盘
+                    // MDF 通道组按需仅缓存当前 active 及待求值计算信号请求的信号，避免把 500 路未选信号全落盘
                     let filtered_sigs: Vec<SignalPlan> = full
                         .signals
                         .iter()
-                        .filter(|sig| active_mdf.contains(&(full.frame_id, sig.name.as_str())))
+                        .filter(|sig| active_mdf.contains(&(full.frame_id, sig.name.clone())))
                         .cloned()
                         .collect();
                     let signals = if filtered_sigs.is_empty() {
@@ -3044,6 +3216,92 @@ fn prefetch_worker_loop(inner: &Arc<SessionInner>) {
                             state
                                 .warnings
                                 .push(format!("构建包络金字塔失败：{}", err.message));
+                        }
+                    }
+                }
+
+                {
+                    let mut state = inner.lock_state();
+                    for mk in &batch {
+                        state.prefetched_messages.insert(*mk);
+                    }
+                }
+                // 自动物化依赖已就绪的待求值计算信号（最多 8 轮以支持链式依赖）
+                for _pass in 0..8 {
+                    let ready_specs: Vec<(String, String)> = {
+                        let state = inner.lock_state();
+                        if state.closed || state.pending_computed.is_empty() {
+                            break;
+                        }
+                        let mut ready = Vec::new();
+                        for (comp_key, spec_json) in &state.pending_computed {
+                            let Ok(spec) = computed::parse_computed_spec(spec_json) else {
+                                ready.push((comp_key.clone(), spec_json.clone()));
+                                continue;
+                            };
+                            let refs = computed::collect_referenced_keys(&spec);
+                            let all_ready = refs.iter().all(|rk| {
+                                if state.computed.contains_key(rk) {
+                                    return true;
+                                }
+                                if state.pending_computed.contains_key(rk) {
+                                    return false;
+                                }
+                                inner
+                                    .catalog_by_key
+                                    .get(rk.as_str())
+                                    .map(|&idx| {
+                                        let cat = &inner.catalog[idx];
+                                        let mk = (cat.channel, cat.frame_id);
+                                        state
+                                            .meta
+                                            .segment_for_signal(
+                                                cat.channel,
+                                                cat.frame_id,
+                                                &cat.signal.name,
+                                            )
+                                            .is_some()
+                                            || state.prefetched_messages.contains(&mk)
+                                    })
+                                    .unwrap_or(true)
+                            });
+                            if all_ready {
+                                ready.push((comp_key.clone(), spec_json.clone()));
+                            }
+                        }
+                        ready
+                    };
+                    if ready_specs.is_empty() {
+                        break;
+                    }
+                    for (comp_key, spec_json) in ready_specs {
+                        let eval_res = inner.evaluate_computed_from_json_inner(&spec_json, true);
+                        let mut state = inner.lock_state();
+                        if state.closed {
+                            return;
+                        }
+                        // 仅当 pending_computed 中仍是同一份 spec_json 时落盘（防止并发编辑覆盖新公式）
+                        let still_same = state
+                            .pending_computed
+                            .get(&comp_key)
+                            .map(|cur| cur == &spec_json)
+                            .unwrap_or(false);
+                        if !still_same {
+                            continue;
+                        }
+                        state.pending_computed.remove(&comp_key);
+                        match eval_res {
+                            Ok(comp) => {
+                                let arc = Arc::new(comp);
+                                state.computed.insert(arc.key.clone(), arc);
+                                state.active.insert(comp_key);
+                            }
+                            Err(err) => {
+                                state.warnings.push(format!(
+                                    "后台物化计算信号 `{comp_key}` 失败：{}",
+                                    err.message
+                                ));
+                            }
                         }
                     }
                 }
@@ -3599,11 +3857,14 @@ mod tests {
             time_format: TimeFormat::RelativeS,
             prefetch: PrefetchStatus::default(),
             prefetch_queue: BTreeSet::new(),
+            prefetch_mdf_signals: HashSet::new(),
+            prefetched_messages: HashSet::new(),
             warnings: Vec::new(),
             view_errors: 0,
             view_error_first: None,
             signal_filters: HashMap::new(),
             computed: HashMap::new(),
+            pending_computed: BTreeMap::new(),
             external_sources: HashMap::new(),
             closed: false,
         };

@@ -149,7 +149,7 @@ def build_fbc_project(
     view_state: dict[str, Any],
     mapping_snapshot: dict[str, Any] | None = None,
     name: str | None = None,
-    app_version: str = "2.0.0",
+    app_version: str = "2.0.1",
     created_at: str | None = None,
 ) -> dict[str, Any]:
     """Assemble a schema-valid `.fbc` project payload with relative paths and file fingerprints."""

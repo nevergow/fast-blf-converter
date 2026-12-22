@@ -384,6 +384,8 @@ class SignalChipStrip(QFrame):
         self._val_labels: dict[str, QLabel] = {}
         self._chip_frames: dict[str, QFrame] = {}
         self._collapsed: bool = False
+        self._dirty_rebuild: bool = False
+        self._last_rebuild_sig: tuple | None = None
 
         outer = QHBoxLayout(self)
         outer.setContentsMargins(8, 0, 10, 0)
@@ -458,6 +460,9 @@ class SignalChipStrip(QFrame):
         self.btn_add_sig.setVisible(not flag)
         self.btn_add_calc.setVisible(not flag)
         self._lbl_collapsed_summary.setVisible(flag)
+        if not flag and self._dirty_rebuild:
+            self._dirty_rebuild = False
+            self._rebuild()
         self._update_collapsed_summary()
         self.setFixedHeight(self.COLLAPSED_H if flag else self.EXPANDED_H)
         self.btn_collapse.setIcon(ui_icons.icon("chevron-down" if flag else "chevron-up", size=13))
@@ -471,6 +476,28 @@ class SignalChipStrip(QFrame):
         self._items = list(items or [])
         self._selected_key = selected_key
         self._update_collapsed_summary()
+        pal = theme_tokens.current()
+        sig = (
+            pal.mode,
+            self._selected_key,
+            tuple(
+                (
+                    str(it.get("key") or ""),
+                    str(it.get("name") or ""),
+                    str(it.get("color") or ""),
+                    bool(it.get("visible", True)),
+                    str(it.get("value") or ""),
+                )
+                for it in self._items
+            ),
+        )
+        if sig == self._last_rebuild_sig and not self._dirty_rebuild:
+            return
+        self._last_rebuild_sig = sig
+        if self._collapsed:
+            self._dirty_rebuild = True
+            return
+        self._dirty_rebuild = False
         self._rebuild()
 
     def set_selected_key(self, key: str | None) -> None:
@@ -489,93 +516,90 @@ class SignalChipStrip(QFrame):
     def _rebuild(self) -> None:
         self._val_labels.clear()
         self._chip_frames.clear()
-        while self._row.count() > 0:
-            it = self._row.takeAt(0)
-            w = it.widget() if it is not None else None
-            if w is not None:
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
-        pal = theme_tokens.current()
-        for item in self._items:
-            key = str(item.get("key") or "")
-            name = str(item.get("name") or key)
-            color = str(item.get("color") or pal.accent)
-            vis = bool(item.get("visible", True))
-            val_txt = str(item.get("value") or "")
-            card = QFrame(self._host)
-            card.setObjectName("signalChipCard")
-            card.setFixedHeight(28)
-            card.setProperty("selected", key == self._selected_key)
-            card.setProperty("hiddenSig", not vis)
-            cl = QHBoxLayout(card)
-            cl.setContentsMargins(0, 0, 5, 0)
-            cl.setSpacing(6)
+        self._host.setUpdatesEnabled(False)
+        try:
+            while self._row.count() > 0:
+                it = self._row.takeAt(0)
+                w = it.widget() if it is not None else None
+                if w is not None:
+                    w.hide()
+                    w.setParent(None)
+                    w.deleteLater()
+            pal = theme_tokens.current()
+            for item in self._items:
+                key = str(item.get("key") or "")
+                name = str(item.get("name") or key)
+                color = str(item.get("color") or pal.accent)
+                vis = bool(item.get("visible", True))
+                val_txt = str(item.get("value") or "")
+                card = QFrame(self._host)
+                card.setObjectName("signalChipCard")
+                card.setFixedHeight(28)
+                card.setProperty("selected", key == self._selected_key)
+                card.setProperty("hiddenSig", not vis)
+                cl = QHBoxLayout(card)
+                cl.setContentsMargins(0, 0, 5, 0)
+                cl.setSpacing(6)
 
-            bar = QToolButton(card)
-            bar.setObjectName("signalChipColorBtn")
-            bar.setFixedSize(8, 26)
-            bar.setCursor(Qt.CursorShape.PointingHandCursor)
-            bar.setToolTip(i18n.tr("修改曲线颜色"))
-            bar.setStyleSheet(
-                f"QToolButton {{ background: {color}; border: none; "
-                f"border-top-left-radius: 6px; border-bottom-left-radius: 6px; }}"
-            )
-            bar.clicked.connect(lambda _c=False, k=key: self.color_requested.emit(k))
-            cl.addWidget(bar, 0)
-
-            btn_name = QToolButton(card)
-            btn_name.setText(f"ƒ {name}" if key.startswith("calc/") else name)
-            btn_name.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn_name.setStyleSheet(
-                f"QToolButton {{ background: transparent; border: none; padding: 0px 2px; "
-                f"font-size: 12px; font-weight: 600; "
-                f"color: {pal.text_primary if vis else pal.text_muted}; }}"
-            )
-            btn_name.clicked.connect(lambda _c=False, k=key: self.signal_selected.emit(k))
-            cl.addWidget(btn_name, 0)
-
-            lbl_val = QLabel(val_txt, card)
-            lbl_val.setTextFormat(Qt.TextFormat.PlainText)
-            lbl_val.setStyleSheet(
-                f"QLabel {{ background: transparent; color: {pal.text_secondary}; "
-                f"font-size: 11px; font-family: 'SF Mono', Menlo, Consolas, monospace; }}"
-            )
-            lbl_val.setVisible(bool(val_txt))
-            cl.addWidget(lbl_val, 0)
-            self._val_labels[key] = lbl_val
-
-            btn_eye = QToolButton(card)
-            btn_eye.setIcon(ui_icons.icon("eye" if vis else "eye-off", size=13))
-            btn_eye.setIconSize(QSize(13, 13))
-            btn_eye.setFixedSize(20, 20)
-            btn_eye.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn_eye.setStyleSheet("QToolButton { background: transparent; border: none; }")
-            btn_eye.clicked.connect(lambda _c=False, k=key, nv=(not vis): self.visibility_toggled.emit(k, nv))
-            cl.addWidget(btn_eye, 0)
-
-            btn_more = QToolButton(card)
-            btn_more.setObjectName("signalChipMoreBtn")
-            btn_more.setIcon(ui_icons.icon("more", size=13))
-            btn_more.setIconSize(QSize(13, 13))
-            btn_more.setFixedSize(20, 20)
-            btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn_more.setToolTip(i18n.tr("更多信号设置"))
-            btn_more.setStyleSheet("QToolButton { background: transparent; border: none; }")
-            btn_more.clicked.connect(
-                lambda _c=False, k=key, v=vis, b=btn_more: self._open_chip_menu(
-                    k, v, b.mapToGlobal(QPoint(b.width() // 2, b.height() + 4))
+                bar = QToolButton(card)
+                bar.setObjectName("signalChipColorBtn")
+                bar.setFixedSize(8, 26)
+                bar.setCursor(Qt.CursorShape.PointingHandCursor)
+                bar.setToolTip(i18n.tr("修改曲线颜色"))
+                bar.setStyleSheet(
+                    f"QToolButton {{ background: {color}; border: none; "
+                    f"border-top-left-radius: 6px; border-bottom-left-radius: 6px; }}"
                 )
-            )
-            cl.addWidget(btn_more, 0)
+                bar.clicked.connect(lambda _c=False, k=key: self.color_requested.emit(k))
+                cl.addWidget(bar, 0)
 
-            card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-            card.customContextMenuRequested.connect(
-                lambda pos, k=key, v=vis, c=card: self._on_chip_context_menu(k, v, c, pos)
-            )
-            self._chip_frames[key] = card
-            self._row.addWidget(card, 0)
-        self._row.addStretch(1)
+                btn_name = QToolButton(card)
+                btn_name.setObjectName("signalChipNameBtn")
+                btn_name.setProperty("hiddenSig", not vis)
+                btn_name.setText(f"ƒ {name}" if key.startswith("calc/") else name)
+                btn_name.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_name.clicked.connect(lambda _c=False, k=key: self.signal_selected.emit(k))
+                cl.addWidget(btn_name, 0)
+
+                lbl_val = QLabel(val_txt, card)
+                lbl_val.setObjectName("signalChipValLbl")
+                lbl_val.setTextFormat(Qt.TextFormat.PlainText)
+                lbl_val.setVisible(bool(val_txt))
+                cl.addWidget(lbl_val, 0)
+                self._val_labels[key] = lbl_val
+
+                btn_eye = QToolButton(card)
+                btn_eye.setObjectName("signalChipIconBtn")
+                btn_eye.setIcon(ui_icons.icon("eye" if vis else "eye-off", size=13))
+                btn_eye.setIconSize(QSize(13, 13))
+                btn_eye.setFixedSize(20, 20)
+                btn_eye.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_eye.clicked.connect(lambda _c=False, k=key, nv=(not vis): self.visibility_toggled.emit(k, nv))
+                cl.addWidget(btn_eye, 0)
+
+                btn_more = QToolButton(card)
+                btn_more.setObjectName("signalChipMoreBtn")
+                btn_more.setIcon(ui_icons.icon("more", size=13))
+                btn_more.setIconSize(QSize(13, 13))
+                btn_more.setFixedSize(20, 20)
+                btn_more.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_more.setToolTip(i18n.tr("更多信号设置"))
+                btn_more.clicked.connect(
+                    lambda _c=False, k=key, v=vis, b=btn_more: self._open_chip_menu(
+                        k, v, b.mapToGlobal(QPoint(b.width() // 2, b.height() + 4))
+                    )
+                )
+                cl.addWidget(btn_more, 0)
+
+                card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                card.customContextMenuRequested.connect(
+                    lambda pos, k=key, v=vis, c=card: self._on_chip_context_menu(k, v, c, pos)
+                )
+                self._chip_frames[key] = card
+                self._row.addWidget(card, 0)
+            self._row.addStretch(1)
+        finally:
+            self._host.setUpdatesEnabled(True)
 
     def _open_chip_menu(self, key: str, visible: bool, gpos: QPoint) -> None:
         if self.receivers("2menu_requested(QString,QPoint)") > 0:
@@ -588,7 +612,11 @@ class SignalChipStrip(QFrame):
             i18n.tr("在画布中隐藏") if visible else i18n.tr("在画布中显示"),
         )
         act_style = menu.addAction(ui_icons.icon("gear", size=14), i18n.tr("曲线样式设置") + "…")
-        chosen = menu.exec(gpos)
+        try:
+            chosen = menu.exec(gpos)
+        finally:
+            menu.setParent(None)
+            menu.deleteLater()
         if chosen is act_color:
             self.color_requested.emit(key)
         elif chosen is act_vis:
@@ -610,8 +638,21 @@ class SignalChipStrip(QFrame):
         self._lbl_collapsed_summary.setStyleSheet(
             f"QLabel#signalChipSummary {{ color: {pal.text_secondary}; font-size: 11.5px; font-weight: 500; background: transparent; }}"
         )
+        self._host.setStyleSheet(
+            f"QToolButton#signalChipNameBtn {{ background: transparent; border: none; padding: 0px 2px; "
+            f"font-size: 12px; font-weight: 600; color: {pal.text_primary}; }}"
+            f"QToolButton#signalChipNameBtn[hiddenSig=\"true\"] {{ color: {pal.text_muted}; }}"
+            f"QLabel#signalChipValLbl {{ background: transparent; color: {pal.text_secondary}; "
+            f"font-size: 11px; font-family: 'SF Mono', Menlo, Consolas, monospace; }}"
+            f"QToolButton#signalChipIconBtn, QToolButton#signalChipMoreBtn {{ background: transparent; border: none; }}"
+        )
         self._update_collapsed_summary()
-        self._rebuild()
+        self._last_rebuild_sig = None
+        if self._collapsed:
+            self._dirty_rebuild = True
+        else:
+            self._dirty_rebuild = False
+            self._rebuild()
 
 
 class CursorFloatStrip(QFrame):

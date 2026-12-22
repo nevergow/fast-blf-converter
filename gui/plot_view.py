@@ -6300,6 +6300,7 @@ class PreviewWorkspace(QWidget):
         self._streaming_preview_active: bool = False
         self._prefetch_pending_refresh: bool = False
         self._uncached_keys: set[str] = set()
+        self._pending_computed_keys: set[str] = set()
         self._show_units: bool = bool(self._view_settings.get("show_units", True))
         self._palette_id: str = color_palettes.get_palette(
             str(self._view_settings.get("palette_id") or "")
@@ -7559,7 +7560,11 @@ class PreviewWorkspace(QWidget):
             can_xy=self.has_data(),
             can_remove=True,
         )
-        chosen = menu.exec(global_pos)
+        try:
+            chosen = menu.exec(global_pos)
+        finally:
+            menu.setParent(None)
+            menu.deleteLater()
         if chosen is None:
             return
         if chosen is acts.get("style"):
@@ -7597,7 +7602,11 @@ class PreviewWorkspace(QWidget):
             meta = self.canvas._signal_meta.get(k) or {}  # noqa: SLF001
             name = str(meta.get("signal") or k)
             acts[menu.addAction(name)] = k
-        chosen = menu.exec(self.btn_hud_hidden_sigs.mapToGlobal(QPoint(0, -menu.sizeHint().height())))
+        try:
+            chosen = menu.exec(self.btn_hud_hidden_sigs.mapToGlobal(QPoint(0, -menu.sizeHint().height())))
+        finally:
+            menu.setParent(None)
+            menu.deleteLater()
         if chosen is act_all:
             for k in hidden:
                 self.canvas.set_key_visible(k, True)
@@ -8334,8 +8343,12 @@ class PreviewWorkspace(QWidget):
             allow_x_axis=(getattr(self, "_x_mode", "time") == "xy"),
             parent=self,
         )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            self.add_reference_line(dlg.result_line())
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self.add_reference_line(dlg.result_line())
+        finally:
+            dlg.setParent(None)
+            dlg.deleteLater()
 
     def _on_ref_line_toggled(self, line_id: str, visible: bool) -> None:
         self.canvas.set_reference_line_visible(line_id, visible)
@@ -8352,10 +8365,14 @@ class PreviewWorkspace(QWidget):
             allow_x_axis=(getattr(self, "_x_mode", "time") == "xy"),
             parent=self,
         )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            self.canvas.update_reference_line(dlg.result_line())
-            self._sync_ref_lines_panel()
-            self._emit_settings()
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                self.canvas.update_reference_line(dlg.result_line())
+                self._sync_ref_lines_panel()
+                self._emit_settings()
+        finally:
+            dlg.setParent(None)
+            dlg.deleteLater()
 
     def _on_delete_ref_line_requested(self, line_id: str) -> None:
         existing = next((ln for ln in self.canvas.reference_lines() if ln.id == line_id), None)
@@ -8403,11 +8420,15 @@ class PreviewWorkspace(QWidget):
             current_decimals=cur_dec,
             parent=self,
         )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            unit_ov, dec_ov = dlg.result_overrides()
-            self.set_signal_display_override(
-                key, unit_override=unit_ov, decimals_override=dec_ov
-            )
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                unit_ov, dec_ov = dlg.result_overrides()
+                self.set_signal_display_override(
+                    key, unit_override=unit_ov, decimals_override=dec_ov
+                )
+        finally:
+            dlg.setParent(None)
+            dlg.deleteLater()
 
     # ------------------------------------------------- Common Axis 分组共轴 ----
     def group_map_for_legend(self) -> dict[str, tuple[str, str]]:
@@ -9232,6 +9253,7 @@ class PreviewWorkspace(QWidget):
         self._prefetch_seen_busy = False
         self._prefetch_pending_refresh = False
         self._uncached_keys.clear()
+        self._pending_computed_keys.clear()
         self._warm_pyramid_keys.clear()
         self._materialized_computed_json.clear()
         self._last_drawer_sig = None
@@ -10156,6 +10178,15 @@ class PreviewWorkspace(QWidget):
         self.canvas.set_stats(stats)
         pending_still = {str(r.get("key")) for r in stats if r.get("pending") and r.get("key")}
         self._uncached_keys = pending_still
+        resolved_computed = [k for k in list(self._pending_computed_keys) if k not in pending_still]
+        for ck in resolved_computed:
+            self._pending_computed_keys.discard(ck)
+            self._warm_pyramid_keys.add(ck)
+            meta = self.canvas._signal_meta.get(ck)  # noqa: SLF001
+            if isinstance(meta, dict):
+                meta["cached"] = True
+            self.canvas._cache.pop(ck, None)  # noqa: SLF001
+            self.canvas._geometry.pop(ck, None)  # noqa: SLF001
         for item in (info.get("signals") or []):
             key = str(item.get("key"))
             if key in self.canvas._signal_meta:  # noqa: SLF001
@@ -10433,15 +10464,29 @@ class PreviewWorkspace(QWidget):
                 self._emit_settings()
             return False, reason
 
+        is_pending = bool(res.get("pending")) if isinstance(res, dict) else False
         self._computed_errors.pop(spec.key, None)
-        self._warm_pyramid_keys.add(spec.key)
+        if is_pending:
+            self._pending_computed_keys.add(spec.key)
+            self._loading_keys.add(spec.key)
+            self._uncached_keys.add(spec.key)
+            self._warm_pyramid_keys.discard(spec.key)
+            self._prefetch_pending_refresh = True
+            self._prefetch_idle_ticks = 0
+            if not self._prefetch_timer.isActive():
+                self._prefetch_timer.start()
+        else:
+            self._pending_computed_keys.discard(spec.key)
+            self._loading_keys.discard(spec.key)
+            self._uncached_keys.discard(spec.key)
+            self._warm_pyramid_keys.add(spec.key)
         self.canvas._signal_meta[spec.key] = {  # noqa: SLF001
             "key": spec.key,
             "channel": 0,
             "message": "计算信号",
             "signal": spec.name,
             "unit": spec.unit,
-            "cached": True,
+            "cached": not is_pending,
             "computed": True,
             "expr": spec.expr,
         }
@@ -10454,6 +10499,7 @@ class PreviewWorkspace(QWidget):
                 "mean": res.get("mean"),
                 "first": res.get("first"),
                 "last": res.get("last"),
+                "pending": is_pending,
             }
         if spec.key not in self.canvas._keys:  # noqa: SLF001
             self.canvas._keys.append(spec.key)  # noqa: SLF001
@@ -10484,6 +10530,7 @@ class PreviewWorkspace(QWidget):
         self._computed_errors.pop(str(key or ""), None)
         self._materialized_computed_json.pop(str(key or ""), None)
         self._warm_pyramid_keys.discard(str(key or ""))
+        self._pending_computed_keys.discard(str(key or ""))
         self.canvas._tab_cache_store.pop(str(key or ""), None)  # noqa: SLF001
         if self._session is not None and hasattr(self._session, "remove_computed_signal"):
             try:
@@ -10833,14 +10880,6 @@ class PreviewWorkspace(QWidget):
         self._empty_icon.setPixmap(ui_icons.icon("waveform", size=38, color=pal.icon_empty).pixmap(38, 38))
 
         is_dark = pal.mode == theme_tokens.DARK_MODE
-        hud_bg = "rgba(28, 28, 26, 245)" if is_dark else "rgba(255, 255, 255, 244)"
-        hud_bd = "#3C3A36" if is_dark else "#D4D0C7"
-        seg_bg = "#131312" if is_dark else "#EFECE5"
-        on_bg = "#2D211B" if is_dark else "#F8EAE5"
-        on_fg = "#E89A7B" if is_dark else "#A63F22"
-        on_bd = "#633F30" if is_dark else "#E7C4B8"
-        view_chk_bg = "#ECEAE4" if is_dark else "#1C1B19"
-        view_chk_fg = "#181816" if is_dark else "#FCFBF9"
         shadow_col = QColor(0, 0, 0, 120) if is_dark else QColor(28, 27, 25, 26)
         for ov in (getattr(self, "floating_hud", None),
                    getattr(self, "floating_quick_pill", None),
@@ -10848,76 +10887,22 @@ class PreviewWorkspace(QWidget):
             if ov is not None and isinstance(ov.graphicsEffect(), QGraphicsDropShadowEffect):
                 ov.graphicsEffect().setColor(shadow_col)
 
-        self.setStyleSheet(
-            f"QWidget#previewWorkspace {{ background: {pal.plot_bg}; }}"
-            f"QFrame#plotLocalBar {{ background: {pal.surface_header}; "
-            f"border-bottom: 1px solid {pal.border}; }}"
-            f"QFrame#plotBarDivider {{ background: {pal.border}; border: none; }}"
-            f"QFrame#floatingHudBar, QFrame#floatingQuickPill {{ background: {hud_bg}; "
-            f"border: 1px solid {hud_bd}; border-radius: 10px; }}"
-            f"QFrame#cursorFloatStrip {{ background: {hud_bg}; border: 1px solid {hud_bd}; "
-            f"border-radius: 8px; }}"
-            f"QFrame#signalChipStrip {{ background: {pal.surface_header}; "
-            f"border-bottom: 1px solid {pal.border}; }}"
-            f"QFrame#signalChipCard {{ background: {pal.surface}; border: 1px solid {pal.border}; "
-            f"border-radius: 7px; }}"
-            f"QFrame#signalChipCard[selected=\"true\"] {{ border: 1.5px solid {pal.text_primary}; }}"
-            f"QToolButton#signalChipAddBtn {{ background: transparent; color: {pal.text_secondary}; "
-            f"border: 1px dashed {pal.border_hover}; border-radius: 7px; padding: 0px 9px; font-size: 11.5px; }}"
-            f"QToolButton#signalChipAddBtn:hover {{ background: {pal.surface}; color: {pal.text_primary}; "
-            f"border-color: {pal.text_primary}; }}"
-            f"QToolButton#hudQuickBtn {{ background: transparent; color: {pal.text_primary}; "
-            f"border: 1px solid transparent; border-radius: 6px; padding: 0px 8px; font-size: 11.5px; font-weight: 500; }}"
-            f"QToolButton#hudQuickBtn:hover {{ background: {pal.hover}; }}"
-            f"QToolButton#plotIconBtn {{ background: transparent; color: {pal.text_secondary}; "
-            f"border: 1px solid transparent; border-radius: 6px; padding: 0px; }}"
-            f"QToolButton#plotIconBtn:hover {{ background: {pal.hover}; color: {pal.text_primary}; }}"
-            f"QToolButton#plotIconBtn:pressed {{ background: {pal.row_selected}; }}"
-            f"QToolButton#plotIconBtn:checked {{ background: {pal.accent_soft_bg}; color: {pal.accent_soft_text}; "
-            f"border-color: {pal.accent_soft_border}; }}"
-            f"QToolButton#plotIconBtn:disabled {{ color: {pal.icon_disabled}; }}"
-            f"QToolButton#plotToolBtn {{ background: transparent; color: {pal.text_secondary}; "
-            f"border: 1px solid transparent; border-radius: 6px; padding: 0px 8px; font-size: 11.5px; font-weight: 500; }}"
-            f"QToolButton#plotToolBtn:hover {{ background: {pal.hover}; color: {pal.text_primary}; }}"
-            f"QToolButton#plotToolBtn:pressed {{ background: {pal.row_selected}; }}"
-            f"QToolButton#plotToolBtn:checked {{ background: {pal.accent_soft_bg}; color: {pal.accent_soft_text}; "
-            f"border-color: {pal.accent_soft_border}; }}"
-            f"QToolButton#plotToolBtn[hasRefLines=\"true\"] {{ background: {pal.accent_soft_bg}; "
-            f"color: {pal.accent_soft_text}; border-color: {pal.accent_soft_border}; }}"
-            f"QToolButton#plotToolBtn:disabled {{ color: {pal.icon_disabled}; }}"
-            f"QToolButton#plotToolBtn::menu-indicator {{ image: none; width: 0px; }}"
-            f"QToolButton#plotToolBtn::menu-button {{ border: none; background: transparent; "
-            f"width: 14px; border-top-right-radius: 6px; border-bottom-right-radius: 6px; }}"
-            f"QToolButton#plotToolBtn::menu-button:hover {{ background: {pal.hover}; }}"
-            f"QFrame#plotModeSegment {{ background: {seg_bg}; border: none; border-radius: 7px; }}"
-            f"QToolButton#plotModeBtn {{ background: transparent; color: {pal.text_secondary}; "
-            f"border: none; border-radius: 5px; padding: 0px 9px; font-size: 11.5px; font-weight: 500; }}"
-            f"QToolButton#plotModeBtn:hover {{ color: {pal.text_primary}; }}"
-            f"QToolButton#plotModeBtn:checked {{ background: {pal.surface}; color: {pal.text_primary}; "
-            f"border: 1px solid {pal.border}; font-weight: 600; }}"
-            f"QToolButton#plotToggleChip {{ background: transparent; color: {pal.text_secondary}; "
-            f"border: 1px solid transparent; border-radius: 6px; padding: 0px 9px; font-size: 11.5px; font-weight: 500; }}"
-            f"QToolButton#plotToggleChip:hover {{ background: {pal.hover}; color: {pal.text_primary}; }}"
-            f"QToolButton#plotToggleChip:checked {{ background: {on_bg}; "
-            f"color: {on_fg}; border-color: {on_bd}; font-weight: 600; }}"
-            f"QToolButton#hudViewBtn {{ background: transparent; color: {pal.text_secondary}; "
-            f"border: 1px solid transparent; border-radius: 6px; padding: 0px 9px; font-size: 11.5px; font-weight: 500; }}"
-            f"QToolButton#hudViewBtn:hover {{ background: {pal.hover}; color: {pal.text_primary}; }}"
-            f"QToolButton#hudViewBtn:checked {{ background: {view_chk_bg}; color: {view_chk_fg}; "
-            f"border-color: {view_chk_bg}; font-weight: 600; }}"
-            f"QFrame#plotStaleBar {{ background: {pal.accent_soft_bg}; "
-            f"border-bottom: 1px solid {pal.accent_soft_border}; }}"
-            f"QLabel#plotStaleText {{ color: {pal.accent_soft_text}; font-size: 12px; }}"
-            f"QPushButton#plotStaleRefreshBtn {{ background: {pal.surface}; color: {pal.accent}; "
-            f"border: 1px solid {pal.accent_soft_border}; border-radius: 4px; padding: 0px 10px; "
-            f"font-size: 11px; font-weight: 600; }}"
-            f"QPushButton#plotStaleRefreshBtn:hover {{ background: {pal.hover}; }}"
-            f"QLabel#plotInlineNotice {{ background: {pal.surface_header}; color: {pal.warning}; "
-            f"border-bottom: 1px solid {pal.border}; font-size: 11px; }}"
-            f"QWidget#plotEmptyState {{ background: {pal.plot_bg}; }}"
-            f"QLabel#plotEmptyText {{ color: {pal.text_muted}; font-size: 13px; }}"
-            f"QFrame#previewRightPane {{ background: {pal.surface}; border-left: 1px solid {pal.border}; }}"
+        # PreviewWorkspace 区域样式已合入 theme_loader 缓存并随顶层主窗一次性应用；
+        # 仅在独立无主窗（例如单测直接创建 PreviewWorkspace）时回落到局部 setStyleSheet，避免切主题双次整子树 repolish。
+        top_win = self.window()
+        managed_by_theme = (
+            top_win is not None
+            and top_win is not self
+            and (
+                bool(top_win.property("_fblf_theme_qss_owned"))
+                or top_win.inherits("QMainWindow")
+            )
         )
+        if managed_by_theme:
+            if self.styleSheet():
+                self.setStyleSheet("")
+        else:
+            self.setStyleSheet(theme_loader.preview_workspace_qss(pal.mode))
 
         self.tab_strip.apply_theme()
         self.minimap.apply_theme()
@@ -10949,7 +10934,7 @@ class PreviewWorkspace(QWidget):
                 except RuntimeError:
                     pass
             QTimer.singleShot(40, self, _apply_curve_popover_theme)
-        if hasattr(self.drawer, "apply_theme"):
+        if hasattr(self.drawer, "apply_theme") and self.drawer.isVisible():
             self.drawer.apply_theme()
         self.canvas._backing_pixmap = None  # noqa: SLF001
         self.canvas.update()

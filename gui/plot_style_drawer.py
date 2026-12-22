@@ -641,17 +641,26 @@ class ChartStyleDrawer(QWidget):
         self.palette_changed.emit(self._palette_id, True)
 
     def _rebuild_swatches(self) -> None:
+        colors = color_palettes.palette_colors(self._palette_id, theme_tokens.get_mode())
+        self._lbl_pal_count.setText(f"（{len(colors)} 色）")
+        has_target = bool(self._selected_key and self._selected_key in self._series_by_key)
+        if len(colors) == len(self._swatch_buttons):
+            for idx, hex_col in enumerate(colors):
+                btn, _old = self._swatch_buttons[idx]
+                btn.setEnabled(has_target)
+                btn.setToolTip(hex_col)
+                self._swatch_buttons[idx] = (btn, hex_col)
+            return
         while self._swatch_grid.count() > 0:
             it = self._swatch_grid.takeAt(0)
             w = it.widget() if it is not None else None
             if w is not None:
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
         self._swatch_buttons.clear()
-        colors = color_palettes.palette_colors(self._palette_id, theme_tokens.get_mode())
-        self._lbl_pal_count.setText(f"（{len(colors)} 色）")
         cols = 8 if len(colors) > 12 else 6
         sw = 20 if cols == 8 else 22
-        has_target = bool(self._selected_key and self._selected_key in self._series_by_key)
         for idx, hex_col in enumerate(colors):
             btn = QToolButton(self._swatch_wrap)
             btn.setObjectName("styleColorSwatch")
@@ -682,6 +691,8 @@ class ChartStyleDrawer(QWidget):
             it = self._recent_row.takeAt(0)
             w = it.widget() if it is not None else None
             if w is not None:
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
         self._recent_buttons.clear()
         if not self._recent_colors:
