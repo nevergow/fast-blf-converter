@@ -204,4 +204,7 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 - **N8 公式编辑器界面改版**（接续 commit `c52a739`）：
   - 新增 `gui/formula_formatter.py`、`gui/formula_catalog.py`、`gui/formula_templates.py`、`gui/formula_editor_widget.py`、`gui/formula_resource_panel.py`、`gui/formula_dialog_v2.py` 并全部登记至 `packaging/FastBLFConverter.spec`，`gui/computed_expr.py` 中的 `ComputedSignalDialog` 瘦身并继承 `ComputedSignalDialogV2` 保持 100% 向后兼容。
   - 完整审阅 `docs/assets/formula-editor-redesign/01..10*.png` 并进行真实离屏 GUI 截图对照（浅色函数/信号/模板/变量 + 深色函数），修复胶囊文字截断、模板页滚动裁切及 `python gui/main.py` 脚本模式 `cli` 导入后二次截图验收通过。
-  - 测试：`tests/test_n8_formula_editor.py` + `test_export_formula.py` + `test_plot_formula_actions.py` + `test_v011_features.py`（18/18）、`--selftest` & `--selftest-plot` 全通过；下一步进入 **N9（极简 Toolbox 插件骨架）**。
+  - 测试：`tests/test_n8_formula_editor.py` + `test_export_formula.py` + `test_plot_formula_actions.py` + `test_v011_features.py`（18/18）、`--selftest` & `--selftest-plot` 全通过。
+- **N9 极简 Toolbox 插件骨架**（接续 commit `67b8fd7`）：
+  - 新增 `cli/toolbox_mapping.py`（`mapping.json` v1.0 完整校验、DBC SHA-256 指纹比对、单位/方向与 `review_required` 门禁、独立目录原子持久化与草稿生成）与 `cli/toolbox_service.py`（静态可信注册表、只读 `ToolboxDataContext`、通用算子 `analysis.role_range` 与 `analysis.current_summary`），接入 `cli/main.py`（`toolbox list` / `toolbox run`）。
+  - 测试：`tests/test_n9_toolbox.py`（2/2，全部通过 `toolbox_v1.schema.json` Draft 2020-12 校验及 CLI 一致性）；下一步进入 **N10（v2 SKILL、MCP 及 Toolbox 统一适配）**。

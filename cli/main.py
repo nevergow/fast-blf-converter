@@ -19,6 +19,7 @@ from cli.schema import (
     CliError,
     dumps_compact,
 )
+from cli.toolbox_service import invoke_toolbox, list_toolbox_plugins
 from cli.v2_expr_parse import parse_v2_expr_text
 from cli.v2_schema import SCHEMA_VERSION_V2, V2_COMMANDS, v2_error_payload
 from cli.v2_service import execute_v2_request, load_v2_request_json
@@ -414,6 +415,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="[v2.0] Execute a multi-step JSON DSL pipeline in a single shared PlotSession.",
     )
     _add_v2_envelope_args(p_run, default_version="2.0")
+
+    p_tb = sub.add_parser(
+        "toolbox",
+        help="[Toolbox v1.0] List or invoke trusted standardized Toolbox calculation plugins.",
+    )
+    tb_sub = p_tb.add_subparsers(dest="toolbox_action", required=True)
+    p_tb_list = tb_sub.add_parser("list", help="List registered Toolbox plugins and parameter schemas.")
+    p_tb_list.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
+    p_tb_run = tb_sub.add_parser("run", help="Run a registered Toolbox plugin from a JSON Input request.")
+    p_tb_run.add_argument("--request", required=True, help="Path to Toolbox v1.0 Input JSON file (or '-' for stdin).")
+    p_tb_run.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
 
     sub.add_parser(
         "mcp",
@@ -998,6 +1010,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 resample_hz=args.resample_hz,
                 split_by_message=not bool(args.merge_messages),
             )
+        elif cmd == "toolbox":
+            action = getattr(args, "toolbox_action", "")
+            if action == "list":
+                payload = {"schema_version": "1.0", "plugins": list_toolbox_plugins()}
+            elif action == "run":
+                req = load_v2_request_json(args.request)
+                payload = invoke_toolbox(req)
+            else:
+                raise CliError(ERR_BAD_ARGS, f"Unknown toolbox action: {action!r}")
         else:
             raise CliError(ERR_BAD_ARGS, f"Unknown command: {cmd}")
         sys.stdout.write(dumps_compact(payload, pretty=pretty) + "\n")
