@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-v2-dark-en.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-v2-en.png">
-    <img alt="Fast BLF Converter" src="docs/assets/banner-v2-en.png">
+    <img alt="Fast BLF Converter — Desktop vehicle log analyzer for Windows and macOS" src="docs/assets/banner-v2-en.png">
   </picture>
 </p>
 
@@ -11,183 +11,221 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/nevergow/fast-blf-converter/releases/latest"><strong>Download desktop app</strong></a> ·
-  <a href="#performance-benchmarks">Performance</a> ·
-  <a href="#desktop-quick-start">Quick start</a> ·
-  <a href="#build-from-source">Build from source</a> ·
-  <a href="#ai-integration">AI integration</a> ·
-  <a href="#mcp-setup">MCP setup</a> ·
-  <a href="#development-and-testing">Development and testing</a>
+  <a href="https://github.com/nevergow/fast-blf-converter/releases/latest"><img src="https://img.shields.io/github/v/release/nevergow/fast-blf-converter?style=flat-square" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-brightgreen.svg?style=flat-square" alt="MIT Licensed"></a>
+  <a href="https://github.com/nevergow/fast-blf-converter/actions/workflows/ci.yml"><img src="https://github.com/nevergow/fast-blf-converter/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+</p>
+
+<p align="center">
+  <a href="#download-and-install"><strong>Download</strong></a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#export-formats-and-limits">Export formats</a> ·
+  <a href="#cli-and-ai-integration-mcp">CLI &amp; MCP</a> ·
+  <a href="#known-limitations">Limitations</a> ·
+  <a href="#development">Development</a>
 </p>
 
 # Fast BLF Converter
 
-Fast BLF Converter is an open-source tool for analyzing vehicle test logs. It is designed for road testing, bench testing, calibration, and CAN bus troubleshooting.
+Fast BLF Converter is an offline desktop tool for Windows and macOS that opens Vector BLF (CAN / CAN FD) and INCA DAT / MDF 3.x vehicle test recordings, plots min/max-preserving waveforms, and exports decoded data to CSV, Parquet, Excel, or interactive HTML reports. No Python installation or administrator privileges are required for the desktop builds.
 
-You can open Vector BLF (CAN / CAN FD) and INCA DAT / MDF 3.x recordings, inspect signal waveforms, and export data to CSV, Parquet, or Excel. Through the command-line interface (CLI) and MCP, you can also ask AI assistants to analyze logs, find anomalies, and generate reports.
+## Download and install
 
-## Why this project exists
+Download the package for your platform from [GitHub Releases](https://github.com/nevergow/fast-blf-converter/releases/latest). The desktop app includes English and Simplified Chinese interfaces and runs offline.
 
-Fast BLF Converter started as a solution to batch conversion of vehicle test logs. A road test can produce dozens of rolling BLF files of around 100 MB each, with hundreds of signals across multiple CAN channels to analyze.
+| Platform | Release asset | How to launch | Notes |
+| --- | --- | --- | --- |
+| Windows x64 | `FastBLFConverter-portable.zip` | Extract the entire archive to a folder, then run `FastBLFConverter.exe`. | Portable `onedir` build; no installer, admin rights, or registry writes. Do not run directly from inside the ZIP preview. |
+| macOS (Apple Silicon `arm64`) | `FastBLFConverter-macos-arm64.dmg` | Open the DMG and drag `FastBLFConverter.app` to `Applications`. | Open-source build without Apple notarization (see first-launch command below). Built with `MACOSX_DEPLOYMENT_TARGET=12.0` (not verified on every older macOS release). |
 
-- **Slow conversion.** Decoding and exporting many recordings one at a time takes time. The Rust core processes logs on multiple CPU cores and merges selected files chronologically.
-- **Unwieldy exports.** Combining signals recorded at 10 ms, 100 ms, and other intervals leaves gaps in the data and may exceed Excel's row limit. The app supports separate tables per message, resampling, and Parquet for larger datasets.
-- **Easy-to-miss faults.** Picking samples at regular intervals can skip a voltage dip or current spike that lasts just one frame. The waveform view retains the actual minimum and maximum values within each displayed time interval.
-- **Repetitive analysis.** Finding the same signals, calculating statistics, and searching for anomalies takes time on every new recording. Save reusable presets or automate the analysis with scripts and AI tools.
+> [!NOTE]
+> **macOS first launch:** Because the open-source DMG is not Apple-notarized, macOS Gatekeeper may report that the developer cannot be verified or the app is damaged. Run the following once in Terminal after copying the app to `/Applications`:
+> ```bash
+> xattr -cr /Applications/FastBLFConverter.app
+> ```
 
-## Features
+**Release notes:** See [V2.0.0 release notes](docs/releases/v2.0.0.md) for full changes, upgrade notes, and limitations.
 
-- **Waveform analysis** — Combine recordings in chronological order, decode multiple CAN channels with DBC files, zoom into signals, measure with A/B cursors, create calculated signals, and plot X-Y relationships.
-- **Large log files** — Stream large multi-file datasets. v1.0.2 was tested with 77 BLF files totaling over 14 GiB. When you zoom out, the plot retains the minimum and maximum values within each displayed interval, so short spikes remain visible.
-- **Flexible export** — Export selected signals, messages, or time ranges. Resample signals with different sampling rates onto a common time axis when needed.
-- **Offline reports** — Share interactive HTML reports that colleagues can open in a browser to explore waveforms and statistics.
-- **AI and automation** — Use the CLI, Agent Skill, or MCP. Even with millions of samples in a log, an AI assistant can query the peak value, when an event occurred, and how long it lasted. Calculations run locally, saving tokens by keeping raw log data out of the model's context.
+## Quick start
 
-**v1.0.3** introduces a commercial-grade 8-menu desktop architecture with Signal Statistics and About dialogs, 10 waveform & sidebar UX upgrades (macOS trackpad pinch zoom, inline Y-axis range editor, pop-out/re-dock floating panels, universal computed-signal editing, and unified collapsible signal chips), plus refined bilingual typography. [Full release notes](docs/releases/v1.0.3.md)
+Follow this path to open your first recording, inspect waveforms, and export results. If you want sample data to try first, the repository ships synthetic files in [`fixtures/`](fixtures/README.md) (`fixtures/multi_channel.blf` and `fixtures/demo.dbc`).
 
-## Performance benchmarks
+### 1. Open Vector BLF (CAN / CAN FD) with DBC files
 
-### 1. Can it handle over 14 GiB of logs?
+1. **Add logs.** Drag `.blf` files (or a folder of rolling logs) into the window, or use **File → Add Files** (`Ctrl+O`). Multiple files are merged chronologically.
+2. **Match DBC files to CAN channels.** In the left **Sources** drawer, right-click a channel (`Ch1`, `Ch2`, …; up to 64 channels via **Add Channel…**) and choose **Add DBC…**, or drag a `.dbc` file onto a channel. Parse errors appear inline on the channel row without blocking other channels.
+3. **Select signals and load the plot.** Search by signal, message, unit, or CAN ID (`Ctrl+F`), check the signals you need, and click **Load Plot**.
 
-The project has supported streaming previews of large multi-file BLF datasets since v0.9.0. We retested this capability with v1.0.2 using 77 BLF segments with sequential recording times, representing about 42.8 hours of CAN data.
+### 2. Open INCA DAT / MDF 3.x recordings (no DBC required)
 
-**The input totals 15.10 GB (14.06 GiB) and 314 million frames.**
+INCA `.dat` and ASAM MDF 3.x (`.mdf`) files carry their own channel groups, signal names, units, and conversion formulas.
 
-| Operation | v1.0.2 benchmark |
-| --- | --- |
-| Scan all 77 BLF files | **3.08 s**, with the total frame count verified |
-| Return the first waveform preview data | **84 ms**, with one selected signal |
-| Build the disk cache for the selected signal | **4.20 s**, with around 250 MiB of cached data |
-| Query a cached full-recording waveform | **6.20 ms**, requesting extrema across 1,000 time intervals |
-| Export the selected signal to Parquet | **4.29 s**, with 15.4 million rows |
+1. Drag `.dat` or `.mdf` files directly into the window (or add them via **File → Add Files**).
+2. Skip DBC binding — signals appear automatically under the dedicated MDF channel group in **Sources**.
+3. Search, check the signals you want, and click **Load Plot** or switch straight to **Batch Export**.
 
-Large recordings can be streamed from disk and analyzed by selecting the signals you need. The benchmark simulates rolling logs with repeated synthetic frame payloads and consecutive recording timestamps. APFS file clones were used to prepare the input files on macOS. The benchmark calls the Rust core directly to scan, preview, and export in sequence, selecting one signal for preview and export and verifying its 15.4 million samples and waveform extrema. Peak process memory usage across the test was about 2.92 GiB. Preparation time was excluded from the measured operations.
+### 3. Inspect waveforms and measure faults
 
-[v1.0.2 large log benchmark](docs/performance/large-v1.0.2.json) · [v0.9.0 release notes for 14 GB+ streaming previews](docs/releases/v0.9.0.md)
-
-### 2. How much can be exported in one operation?
-
-We tested v1.0.2 on an Apple Silicon Mac (10 logical CPUs) with a synthetic **187 MiB BLF containing 4.082 million frames**. The test selected all 160 signals on CAN channel 1 (20 messages with 8 signals each), preserving the original samples and exporting one table per message.
-
-| Format | Signals | Exported rows | Signal values | Time | Export rate |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| CSV | 160 | 4 million | 32 million | **1.15 s** | About 3.49 million rows/s |
-| Parquet | 160 | 4 million | 32 million | **1.11 s** | About 3.61 million rows/s |
-
-Times are medians of three runs per format. Each run produced all 20 tables, with row counts and signal columns checked against the exported files. This dataset produced 115.2 MB of CSV or 4.34 MB of Parquet files.
-
-The benchmark uses the same background worker as the desktop app. In the offscreen test, a Qt timer scheduled every 20 ms recorded a maximum gap of 23.8 ms while exporting, indicating that the main event loop remained responsive.
-
-[Raw CSV benchmark](docs/performance/export-csv-v1.0.2.json) · [Raw Parquet benchmark](docs/performance/export-parquet-v1.0.2.json)
-
-### 3. How much faster is decoding and exporting?
-
-When the earlier serial BLF reader was upgraded to parallel decompression, decoding, and streaming writes, the v0.10.1 compressed BLF benchmark (8.3:1 compression ratio) measured the following improvements.
-
-| Operation | Before | After | Speedup |
-| --- | ---: | ---: | ---: |
-| BLF scan | 295 MB/s | 882 MB/s | **3.0×** |
-| Build waveform preview cache | 283 MB/s | 770 MB/s | **2.7×** |
-| Batch conversion to CSV | 64 MB/s | 539 MB/s | **8.4×** |
-
-These are measurements of the project's own engine before and after optimization. Throughput is measured in input log megabytes processed per second. [v0.10.1 performance release notes](docs/releases/v0.10.1.md)
-
-### 4. How responsive is the waveform view with large logs?
-
-The waveform benchmark uses a synthetic recording of **2.4 million frames and 24 signals** (9.6 million original signal values), representing about 67 minutes of CAN data. With the same data and window settings, median interaction latency improved as follows.
-
-| Interaction | Before | After | Speedup |
-| --- | ---: | ---: | ---: |
-| Zoom timeline | 1,677 ms | 300 ms | **5.6×** |
-| Pan timeline | 1,419 ms | 303 ms | **4.7×** |
-| Move mouse to inspect signal values | 1,300 ms | 33 ms | **39.6×** |
-| Move cursor A | 1,355 ms | 28 ms | **48.1×** |
-| Move cursor B | 1,351 ms | 29 ms | **45.9×** |
-
-A fresh v1.0.2 run with the new readout panel and all 24 signals loaded measured around 0.30 s for zooming and panning, and 18–24 ms for hover and A/B cursor interactions, with a peak process memory usage of about 366 MiB. The cache stability check passed after another 144 interactions.
-
-[Baseline benchmark](docs/performance/baseline.json) · [Optimized benchmark](docs/performance/final.json) · [v1.0.2 benchmark](docs/performance/waveform-v1.0.2.json)
-
-### 5. Does zooming out hide short spikes?
-
-A voltage drop or current overshoot can last for a single sample. The overview preserves the actual minimum and maximum values in each displayed interval, which keeps extrema visible even when zoomed out across the entire recording.
-
-We injected 24 single-sample voltage and current spikes into the 2.4-million-frame recording. Both the full overview and zoomed-in windows passed verification. **24/24 test spikes were preserved (100% peak retention)**, and the check still passed after repeated interactions.
-
-These results were measured using synthetic recordings on macOS arm64, Python 3.12, and Qt offscreen mode. Actual performance depends on the hardware, log compression, DBC definitions, selected signals, and export format. The figures above describe tested workloads.
-
-<details>
-<summary>Reproduce the benchmarks</summary>
-
-After [building from source](#build-from-source), run these commands with Python 3.12 on macOS / Linux. Skip fixture generation if you already have the corresponding large test files. The independent Parquet verification uses PyArrow.
-
-```bash
-python -m pip install pyarrow
-FBLF_BENCH_OUT=bench_huge.blf FBLF_BENCH_DURATION=2000 FBLF_BENCH_COMPRESSION=0 python tests/make_bench_blf.py
-python tests/bench_large_logs.py --output tmp/large-logs.json
-python tests/bench_export_capacity.py --format csv --output tmp/export-csv.json
-python tests/bench_export_capacity.py --format parquet --output tmp/export-parquet.json
-python tests/make_plot_perf_fixture.py --out-dir tmp/waveform-fixture
-python tests/bench_plot_perf.py --fixture-dir tmp/waveform-fixture --output tmp/waveform.json --repeat 20 --stability-cycles 4
-```
-
-</details>
+- **Navigate:** Scroll to zoom, left-drag to pan, right-drag (or `Shift` + left-drag) to box-zoom, double-click or press `R` / `F` to fit all. On macOS, trackpad pinch zoom and two-finger pan/scroll are supported.
+- **Keep short spikes visible:** Zoomed-out views retain the true minimum and maximum within every displayed bucket, so single-frame voltage dips or current spikes are not averaged away.
+- **Measure & compute:** Enable **A/B Cursors** to measure Δt, 1/Δt, and per-signal Δy. Use **Analysis → Computed Signal** to define formula signals, or switch to X-Y plots.
+- **Share visuals:** Export a self-contained offline HTML report from **Export → Export HTML Report…**, or press `Ctrl+Shift+C` to copy a high-resolution plot image to the clipboard.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshot-plot-dark-en.png">
-  <img src="docs/assets/screenshot-plot-light-en.png" alt="Waveform analysis workspace" width="100%">
+  <img src="docs/assets/screenshot-plot-light-en.png" alt="Fast BLF Converter waveform analysis workspace" width="100%">
 </picture>
 
-## Desktop quick start
+### 4. Export decoded data
 
-Download the package for your operating system from [GitHub Releases](https://github.com/nevergow/fast-blf-converter/releases/latest). The desktop app supports English and Simplified Chinese, works offline, and requires no Python installation.
-
-| Platform | Download | How to start |
-| --- | --- | --- |
-| Windows x64 | `FastBLFConverter-portable.zip` | Extract the entire archive and run `FastBLFConverter.exe`. |
-| macOS (Apple Silicon) | `FastBLFConverter-macos-arm64.dmg` | Open the disk image and drag the app to Applications. |
-
-1. **Open a log.** Drop BLF, DAT, or MDF files (or a folder of recordings) into the window. For BLF files, add the corresponding DBC file to each CAN channel in **Sources**. For INCA DAT / MDF files, select the signals already defined in the recording.
-2. **Inspect waveforms.** Search for the signals you need, select them, and click **Load Plot**. Zoom in, move along the timeline, and use the A/B cursors to measure how long a fault lasts or how much a signal changes.
-3. **Export data.** Switch to **Batch Export**, choose a file format and time range, and click **Start Export**. If you have already found an anomaly in the plot, click **From Plot View** or **From A/B Cursors** to use that range directly.
-4. **Share your findings.** Export an HTML report from the waveform workspace, or press `Ctrl+Shift+C` to copy a high-resolution screenshot to the clipboard.
+1. Switch to **Batch Export** in the top bar.
+2. Choose the time range — or click **From Plot View** / **From A/B Cursors** to reuse the exact anomaly window you just inspected.
+3. Pick **Split by message** (preserves native per-message sample rates with no empty cells) or merge into a single resampled wide table (`1`–`500 Hz`, with zero-order hold, linear interpolation, or no fill, plus optional max hold time).
+4. Choose CSV, Parquet, or Excel (`.xlsx`), then click **Start Export**.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshot-convert-dark-en.png">
-  <img src="docs/assets/screenshot-convert-light-en.png" alt="Batch export workspace" width="100%">
+  <img src="docs/assets/screenshot-convert-light-en.png" alt="Fast BLF Converter batch export workspace" width="100%">
 </picture>
 
-<details>
-<summary>How do I export signals with different sampling rates?</summary>
+## Export formats and limits
 
-Suppose vehicle speed updates every 10 ms and temperature every 100 ms. Combining the original samples into one table leaves many empty cells in the temperature column.
+| Format | Best for | Output structure | Verified limits and behavior |
+| --- | --- | --- | --- |
+| **CSV** | Universal inspection, scripts, tools without Parquet support | Split by message (`Merged_Ch{ch}_{MsgName}.csv`) or single wide table | No 1M-row spreadsheet ceiling; larger on disk than Parquet. |
+| **Parquet** | Large road tests, Python / Polars / PyArrow analysis | Split by message (`Merged_Ch{ch}_{MsgName}.parquet`) or single wide table | Compact columnar output; recommended for multi-million-row exports. |
+| **Excel (`.xlsx`)** | Sharing medium-sized summaries with spreadsheet users | Multi-sheet `Merged_Report.xlsx` (one sheet per channel/message) when split, or single-sheet `Merged_All_Signals.xlsx` in wide mode | Hard Excel limits: **1,048,575 data rows** and **16,384 columns** per sheet. If any table exceeds the configured row limit or column cap, export automatically downgrades to CSV without truncation or crash. |
+| **Offline HTML** | Sharing interactive waveforms and statistics in a browser | Single self-contained `.html` file with embedded ECharts | Works completely offline; uses min/max bucketed series (default 1,200 buckets via CLI) rather than raw multi-million-row tables. |
 
-- To keep the original samples, split the export by message. Each message gets its own table.
-- To align signals for use in Excel or Python, choose a fixed resampling rate, such as 100 Hz (one row every 10 ms). Use zero-order hold for gear and switch states, or linear interpolation for continuously varying signals such as temperature.
-- Set a maximum hold time to stop carrying forward old values when a signal goes missing for an extended period.
+Wide-table resampling enforces a `20,000,000` grid-point cap and a configurable memory budget (default `1536 MB`) to avoid out-of-memory crashes on long high-frequency logs.
 
-If you regularly analyze similar logs, save your DBC mappings, signals, formulas, and plot layout as a reusable preset.
+## What is new in V2.0.0
 
-</details>
+Key additions in **V2.0.0** ([full release notes](docs/releases/v2.0.0.md)):
 
-## Build from source
+- **External bench data & reusable device recipes:** Import multi-sheet `.xlsx` and messy `.csv` / `.tsv` bench recordings (UTF-8 / GB18030, comments, backticks, 10 timestamp formats plus split `Date` + `Time`) via the **External Data** section in **Sources** or drag-and-drop. Preview up to 50 raw rows, align timelines manually (Δt) or with slope-edge suggestions, and save declarative device recipes under `<config_dir>/external_recipes/`.
+- **Redesigned formula editor:** Inline signal pills, categorized function catalog, templates, and named computed variables with dependency tracking.
+- **Bundled `fast-blf-cli` & v2.0 AI/MCP engine:** Desktop packaging (`packaging/FastBLFConverter.spec`) bundles a headless `fast-blf-cli` console binary alongside the GUI (plus `skills/fast-blf-analysis/`, `docs/schemas/`, and `docs/AI_MCP_GUIDE.md`), adding composable v2.0 primitives (`inspect --schema-version 2.0`, `filter`, `derive`, `aggregate`, `detect`, zero-Qt PNG `render`, `export`, single-session `run` pipelines) and Toolbox v1.0 (`toolbox list` / `toolbox run`).
+- **Lightweight `.fbc` project sessions:** Versioned JSON project manifest (`schema_version: "1.0"`) storing relative paths and SHA-256/size fingerprints without embedding raw waveform arrays; open `.fbc` files via drag-and-drop or **File → Add Files** (see [Known limitations](#known-limitations) regarding save entry points).
+- **Windows UI & popup polish:** Windows fractional HiDPI (`PassThrough`), DirectWrite font stack, light/dark DWM titlebar integration, resizable pop-out live readouts and floating windows, and resizable legend/readout columns.
 
-If you plan to use AI, the CLI, MCP, or modify the code, start by setting up the development environment.
+## How data flows
 
-### 1. Get the source code
+BLF recordings require per-channel DBC bindings, while INCA DAT / MDF 3.x files decode directly from their embedded channel metadata; in V2.0.0, external Excel/CSV bench files also enter the same Rust session for timeline alignment and visualization.
 
-Install Git, Python 3.10 or later (3.12 is recommended), and the stable Rust toolchain. On Windows, you also need the MSVC C++ build tools.
+```mermaid
+flowchart LR
+    BLF["Vector BLF (.blf)"] --> DEC["CAN/FD & DBC Decoder"]
+    DBC["DBC Files (.dbc)"] --> DEC
+    MDF["INCA DAT / MDF 3.x (.dat, .mdf)"] --> MDFP["MDF 3.x Parser (no DBC)"]
+    EXT["Bench Excel / CSV (V2.0.0)"] --> EXTP["External Table Parser"]
+
+    DEC --> CORE["Rust Core (fast_blf_core)"]
+    MDFP --> CORE
+    EXTP --> CORE
+
+    CORE --> GUI["Desktop Waveform UI"]
+    CORE --> EXP["CSV / Parquet / Excel (.xlsx)"]
+    CORE --> HTML["Offline HTML Report"]
+    CORE --> CLI["Headless CLI & stdio MCP"]
+```
+
+## CLI and AI integration (MCP)
+
+Fast BLF Converter includes a headless CLI and a pure-stdlib stdio MCP server (`cli/mcp_server.py`) that execute decoding, statistics, formula evaluation, event detection, and PNG rendering locally in Rust (`fast_blf_core`) without loading raw sample arrays into an LLM context.
+
+### Verified entry points
+
+- **From a source checkout** (no PySide6 required — see [Development](#development)):
+  ```bash
+  python -m cli --help
+  python -m cli mcp
+  ```
+- **From a V2.0.0 desktop package** (no separate CLI-only Release archive is published; `fast-blf-cli` is packaged inside the desktop builds):
+  - Windows (`FastBLFConverter-portable.zip`, after extracting): `fast-blf-cli.exe --help` / `fast-blf-cli.exe mcp`
+  - macOS (`FastBLFConverter.app` inside `FastBLFConverter-macos-arm64.dmg`): `/Applications/FastBLFConverter.app/Contents/MacOS/fast-blf-cli --help`
+
+### Minimal verified CLI example
+
+Using the repository's sample fixture (`fixtures/multi_channel.blf` and `fixtures/demo.dbc`):
+
+```bash
+python -m cli inspect --blf fixtures/multi_channel.blf --dbc 1:fixtures/demo.dbc --only-active --keyword Spd
+python -m cli find-events --blf fixtures/multi_channel.blf --dbc 1:fixtures/demo.dbc --condition "Spd >= 3" --min-duration 1
+```
+
+On the bundled fixture, `find-events` returns JSON (`schema_version: "1.0"`, `total_matched: 1`) identifying one interval from `3.00 s` to `4.99 s` (duration `1.99 s`, peak `4.99 km/h`).
+
+### MCP tools and further reading
+
+The stdio MCP server exposes **5 v1.0 compatibility tools** (`blf_inspect`, `blf_stats_eval`, `blf_find_events`, `blf_slice`, `blf_export_report`), **8 v2.0 composable tools** (`inspect`, `filter`, `derive`, `aggregate`, `detect`, `render`, `export`, `run`), and **2 Toolbox v1.0 tools** (`toolbox_list`, `toolbox_run`).
+
+- Full CLI & MCP setup (Codex TOML / JSON `mcpServers` config): [docs/AI_MCP_GUIDE.md](docs/AI_MCP_GUIDE.md)
+- Agent workflow skill: [skills/fast-blf-analysis/SKILL.md](skills/fast-blf-analysis/SKILL.md)
+- v2.0 JSON contract & Toolbox developer guide: [docs/AI_INTERFACE_SPEC.md](docs/AI_INTERFACE_SPEC.md) · [docs/TOOLBOX_DEV.md](docs/TOOLBOX_DEV.md)
+
+## Benchmarks
+
+The measurements below are historical synthetic benchmarks recorded on **macOS Apple Silicon (`arm64`, 10 logical CPUs), Python 3.12, Qt offscreen mode**. They document verified runs rather than guaranteed performance on every machine or real-world log.
+
+| Workload | Version tested | Input & baseline | Measured result | Raw record |
+| --- | --- | --- | --- | --- |
+| Multi-file large BLF streaming | `v1.0.2` | 77 synthetic BLF files, 14.06 GiB (314M frames), 1 selected signal | Scan `3.08 s`, first preview `84 ms`, disk cache `4.20 s`, cached query `6.20 ms`, Parquet export (15.4M rows) `4.29 s`, peak RSS `~2.92 GiB` | [large-v1.0.2.json](docs/performance/large-v1.0.2.json) |
+| Batch export throughput | `v1.0.2` | 187 MiB synthetic BLF (4.082M frames), 160 signals across 20 messages (split by message, median of 3 runs) | CSV `1.15 s` (`~3.49M rows/s`, 115.2 MB); Parquet `1.11 s` (`~3.61M rows/s`, 4.34 MB) | [export-csv-v1.0.2.json](docs/performance/export-csv-v1.0.2.json) · [export-parquet-v1.0.2.json](docs/performance/export-parquet-v1.0.2.json) |
+| Parallel BLF engine speedup | `v0.10.1` | Compressed BLF (8.3:1 ratio), serial engine vs parallel engine | Scan `295 → 882 MB/s` (3.0×), preview cache `283 → 770 MB/s` (2.7×), CSV export `64 → 539 MB/s` (8.4×) | [v0.10.1 release notes](docs/releases/v0.10.1.md) |
+| Waveform UI & spike retention | `v1.0.2` | 2.4M frames, 24 signals (9.6M values), 24 injected single-sample spikes | Zoom/pan `~0.30 s`, hover & A/B cursor `18–24 ms`, peak RSS `~366 MiB`, **24/24 spikes retained** | [waveform-v1.0.2.json](docs/performance/waveform-v1.0.2.json) |
+
+## Known limitations
+
+- **Desktop release platforms:** Official GitHub Releases ship Windows x64 (`FastBLFConverter-portable.zip`) and macOS Apple Silicon `arm64` (`FastBLFConverter-macos-arm64.dmg`). Intel macOS (`x86_64`) and Linux desktop bundles are not provided (Linux CI runs automated headless tests only).
+- **Code signing & notarization:** Release binaries are not commercially signed or Apple-notarized. macOS users must run `xattr -cr /Applications/FastBLFConverter.app` on first launch; Windows SmartScreen may prompt on first run.
+- **MDF version support:** INCA `.dat` / `.mdf` support covers ASAM **MDF 3.x (3.00–3.30)** only. MDF 4.x (`.mf4`) is not supported by the Rust `mdf3` parser.
+- **Excel sheet caps:** `.xlsx` export enforces Excel's 1,048,575 data-row and 16,384 column per-sheet limits and automatically falls back to CSV when exceeded.
+- **No separate CLI-only Release archive:** `fast-blf-cli` is bundled inside the V2.0.0 desktop packages rather than published as a standalone download.
+- **CLI v1.0 DBC requirement:** In v1.0 CLI commands, subcommands other than `inspect` require DBC bindings; v2.0 session helpers also support MDF inputs.
+- **`.fbc` project save UI:** Opening `.fbc` sessions works via drag-and-drop and **File → Add Files**, while `save_fbc_project()` is implemented in `gui/main.py` and verified by automated tests without a dedicated top-menu Save Project item yet (legacy `.json` presets remain accessible in the **Presets** menu).
+
+## Troubleshooting
+
+### Desktop users
+
+- **macOS says "cannot verify developer" or "app is damaged":** Run `xattr -cr /Applications/FastBLFConverter.app` once in Terminal after dragging the app into `/Applications`.
+- **Windows fails to start or misses DLLs:** Extract the entire `FastBLFConverter-portable.zip` archive to a normal folder before launching `FastBLFConverter.exe`; do not run the executable inside the Windows ZIP preview.
+- **A DBC file fails to parse:** Hover over the red channel or DBC row in **Sources** to see the file/line error details. Other CAN channels remain usable.
+- **Collecting diagnostic logs:** Open the log folder from the app's **Tools** / **Logs** menu and inspect the tail of `gui.log` (rotating at 10 MB) or `crash.log`.
+
+### Developers
+
+- **macOS `cargo test` fails with `Library not loaded: @rpath/libpython…dylib`:** The repository's [`.cargo/config.toml`](.cargo/config.toml) points to an Anaconda path from the original development machine. Override `PYO3_PYTHON` with your active `.venv` Python and export `DYLD_FALLBACK_LIBRARY_PATH`:
+  ```bash
+  python_lib="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+  export DYLD_FALLBACK_LIBRARY_PATH="$python_lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+  cargo test -p fast_blf_core -- --test-threads=1
+  ```
+- **Rust changes do not show up in Python on macOS:** Run `./scripts/dev_install.sh release` (or `python -m maturin build --release` followed by `pip install --force-reinstall --no-deps`) so the wheel installs into `.venv` rather than another Python environment.
+- **MCP client fails to connect:** Run `python -m cli.mcp_server` manually inside the repository root with `.venv` active. `No module named cli` means `cwd` is not the repository root; an `ImportError` on `fast_blf_core` means the configured `command` Python does not have the compiled Rust extension installed.
+
+## Development
+
+The core decoding, signal math, waveform caching, and export engine is written in **Rust** (`PyO3`, `can-dbc`, `Polars`, `blf_asc`, `rust_xlsxwriter`) and exposed as the `fast_blf_core` Python extension. The desktop UI is built with **PySide6**; the CLI and MCP server share the same Rust core without PySide6.
+
+### Requirements
+
+- Git
+- Python `>= 3.10` (3.12 recommended; used in CI)
+- Stable Rust toolchain (`rustup` / `cargo`)
+- Windows only: Microsoft C++ Build Tools (MSVC)
+
+### Run from source
+
+Clone the repository and run all commands from the repository root:
 
 ```bash
 git clone https://github.com/nevergow/fast-blf-converter.git
 cd fast-blf-converter
 ```
 
-Run the remaining commands from the project directory.
-
-### 2. Create a Python virtual environment
-
-macOS / Linux
+**macOS / Linux (`bash` / `zsh`):**
 
 ```bash
 python3 -m venv .venv
@@ -195,7 +233,7 @@ source .venv/bin/activate
 export PYO3_PYTHON="$(python -c 'import sys; print(sys.executable)')"
 ```
 
-Windows PowerShell
+**Windows (PowerShell):**
 
 ```powershell
 py -3.12 -m venv .venv
@@ -203,238 +241,57 @@ py -3.12 -m venv .venv
 $env:PYO3_PYTHON = (Get-Command python).Source
 ```
 
-`PYO3_PYTHON` tells Rust which Python interpreter to use when building the extension. Activate the virtual environment again when opening a new terminal, and set this variable before building.
-
-### 3. Install and run
-
-**For CLI or MCP use**
+**CLI / MCP only (no PySide6):**
 
 ```bash
 python -m pip install --no-deps .
 python -m cli --help
 ```
 
-This builds and installs the Rust extension without PySide6. You can now run the CLI or set up the MCP server from the project directory.
-
-**For desktop development or the full test suite**
+**Desktop app and full test environment:**
 
 ```bash
 python -m pip install "maturin>=1.15,<2" "PySide6>=6.6" pytest python-can
 python -m maturin develop --release
 python -c "import fast_blf_core as c; print(c.version(), c.__file__)"
-python -m cli --help
-```
-
-Check the core version and make sure the installed module is inside the current `.venv`. Then start the desktop app.
-
-```bash
 python gui/main.py
 ```
 
-## AI integration
+On macOS, [`scripts/dev_install.sh`](scripts/dev_install.sh) is also available to build a release wheel, force-install it into `.venv`, and verify that `fast_blf_core` does not link `libpython`.
 
-You can ask an AI assistant to find when motor temperature exceeds 80°C, calculate battery power, or prepare a report of the seconds around a fault.
+### Testing
 
-There are two ways to connect your assistant.
-
-- **CLI + Skill** — For assistants that can run local terminal commands. The included [fast-blf-analysis Skill](skills/fast-blf-analysis/SKILL.md) explains how to read logs, find signals, analyze anomalies, and export reports.
-- **MCP** — For AI clients with MCP support. Once connected, the assistant can call the five analysis tools directly. See [MCP setup](#mcp-setup) below.
-
-For Codex, copy the `skills/fast-blf-analysis/` directory into the project's `.agents/skills/` directory. Other assistants that can read local files may use the project's `SKILL.md` directly. [Codex skills guide](https://developers.openai.com/codex/skills/)
-
-Once you have set up the environment, try asking your assistant the following.
-
-> Analyze `fixtures/multi_channel.blf` using `fixtures/demo.dbc` for CAN channel 1. Use this project's analysis tools to find intervals where vehicle speed (Spd) stays at or above 3 km/h for at least one second. Tell me the start time, end time, duration, and maximum speed, then save an annotated HTML report to `out/speed.html`.
-
-Log decoding and calculations run locally. If you use a cloud-based model, the tool results sent to the model may include log paths, signal names, and measured values.
-
-### CLI examples
-
-The repository already includes [sample logs and DBC files](fixtures/README.md), so you can try the commands right away.
-
-**Step 1. Find the vehicle speed signal**
-
-```bash
-python -m cli inspect --blf fixtures/multi_channel.blf --dbc 1:fixtures/demo.dbc --only-active --keyword Spd
-```
-
-**Step 2. Calculate statistics, including minimum, maximum, and mean speed**
-
-```bash
-python -m cli stats --blf fixtures/multi_channel.blf --dbc 1:fixtures/demo.dbc --signal ch1/VehSpd/Spd
-```
-
-**Step 3. Search for intervals where speed stays at or above 3 km/h for at least one second**
-
-```bash
-python -m cli find-events --blf fixtures/multi_channel.blf --dbc 1:fixtures/demo.dbc --condition "Spd >= 3" --min-duration 1
-```
-
-The sample recording contains 500 speed samples with a mean of 2.495 km/h. The search finds one matching interval, from 3.00 s to 4.99 s. It lasts 1.99 s and reaches a maximum speed of 4.99 km/h.
-
-<details>
-<summary>More CLI examples</summary>
-
-Convert speed from km/h to m/s.
-
-```bash
-python -m cli eval --blf fixtures/multi_channel.blf --dbc 1:fixtures/demo.dbc --expr "V / 3.6" --var V=Spd --unit m/s
-```
-
-Inspect the waveform between 2.9 and 3.1 seconds, with at most eight groups of values.
-
-```bash
-python -m cli slice --blf fixtures/multi_channel.blf --dbc 1:fixtures/demo.dbc --signal Spd --start 2.9 --end 3.1 --max-points 8
-```
-
-Generate an HTML report with an event annotation.
-
-```bash
-python -m cli export-report --blf fixtures/multi_channel.blf --dbc 1:fixtures/demo.dbc --signal Spd --format html --output out/speed.html --annotation "3:4.99:Spd >= 3 km/h"
-```
-
-Open the resulting `out/speed.html` in a browser. You can also save the event search results as a UTF-8 JSON file and add the annotations with `--annotations-json events.json`.
-
-For CSV or Parquet exports, set `--format` to `csv` or `parquet` and set `--output` to an output directory. Providing a title, conclusion, or annotations also produces `report_summary.json`.
-
-</details>
-
-To use your own logs, replace the file paths in the commands above. Repeat `--blf` for multiple log files and `--dbc CHANNEL:PATH` to assign a DBC file to each CAN channel. In the current version, analysis commands other than `inspect` require a DBC file. If several signals have the same name, use the full signal `key` returned by `inspect`.
-
-Time arguments default to seconds from the start of the recording. The CLI returns JSON (`schema_version: "1.0"`) for scripts and AI assistants to read. Add `--pretty` for more readable output. Run `python -m cli <command> --help` to see available options.
-
-## MCP setup
-
-MCP lets your AI client use Fast BLF Converter's log analysis functions as tools. The included MCP server runs locally and communicates over standard input and output (stdio). No additional MCP SDK is required.
-
-### 1. Configure the server
-
-Complete the [source installation](#build-from-source) first, then use the configuration appropriate for your AI client.
-
-**Codex**
-
-Add the following to `~/.codex/config.toml`.
-
-```toml
-[mcp_servers.fast-blf-converter]
-command = "/path/to/fast-blf-converter/.venv/bin/python"
-args = ["-m", "cli.mcp_server"]
-cwd = "/path/to/fast-blf-converter"
-```
-
-**Clients with a JSON configuration file** (supporting `mcpServers` and `cwd`)
-
-```json
-{
-  "mcpServers": {
-    "fast-blf-converter": {
-      "command": "/path/to/fast-blf-converter/.venv/bin/python",
-      "args": ["-m", "cli.mcp_server"],
-      "cwd": "/path/to/fast-blf-converter"
-    }
-  }
-}
-```
-
-Replace both paths in the example with the actual absolute paths on your computer.
-
-- `command` is the Python executable inside your virtual environment. On Windows, for example, use `C:/work/fast-blf-converter/.venv/Scripts/python.exe`.
-- `cwd` is the project directory, such as `C:/work/fast-blf-converter` on Windows.
-- `args` starts the built-in MCP server. Keep the value shown in the example.
-
-### 2. Check available tools
-
-Reload your client after saving the configuration. In the Codex terminal UI, use `/mcp` to check the connection. Once connected, the assistant can use these five tools.
-
-| Tool | What it does |
-| --- | --- |
-| `blf_inspect` | List log duration, channels, messages, and available signals. |
-| `blf_stats_eval` | Calculate signal statistics such as min, max, and mean, or evaluate formulas. |
-| `blf_find_events` | Find matching intervals, such as sustained temperature violations or changes of state. |
-| `blf_slice` | Inspect a selected time range, returning the min, max, and mean for up to 200 intervals per signal. |
-| `blf_export_report` | Create annotated HTML reports, or export CSV / Parquet files. |
-
-### 3. Ask your AI assistant to analyze a log
-
-Try the example prompt in [AI integration](#ai-integration). The assistant will choose the relevant tools.
-
-If you are developing an MCP client, you can test the `blf_find_events` tool directly with these arguments.
-
-```json
-{
-  "blf_paths": ["fixtures/multi_channel.blf"],
-  "dbc": ["1:fixtures/demo.dbc"],
-  "condition": "Spd >= 3",
-  "min_duration": 1
-}
-```
-
-The response should contain one matching event (`total_matched = 1`). Relative file paths in this example are resolved from the configured `cwd`.
-
-<details>
-<summary>What if the MCP server fails to connect?</summary>
-
-Activate the virtual environment in the project directory and try running `python -m cli.mcp_server`. The running server waits for messages from a client.
-
-- If you see `No module named cli`, check whether `cwd` points to the Fast BLF Converter source directory.
-- If you see an error importing `fast_blf_core`, check that the Python executable in `command` has the compiled Rust extension installed.
-
-</details>
-
-See the [AI and MCP guide](docs/AI_MCP_GUIDE.md) for more tool parameters and usage examples, and the [Codex MCP guide](https://developers.openai.com/codex/mcp/) for client configuration details.
-
-## Development and testing
-
-Rust handles decoding, calculations, and data export, with Python bindings provided by PyO3. The desktop interface is built with PySide6. The CLI and MCP server use the same Rust core.
-
-| Directory | Contents |
-| --- | --- |
-| [crates/fast_blf_core/](crates/fast_blf_core/) | Rust core for log parsing, DBC decoding, signal calculations, waveform caching, and export. |
-| [gui/](gui/) | Desktop interface. The main window is in `main.py` and the waveform view is in `plot_view.py`. |
-| [cli/](cli/) | CLI and MCP server. Their entry points are `main.py` and `mcp_server.py`. |
-| [tests/](tests/) | Automated tests and acceptance checks. |
-| [fixtures/](fixtures/) | Sample BLF and DBC files used in tests. |
-
-After changing Python code, restart the application to see your changes. After changing Rust code, run `python -m maturin develop --release` again inside the virtual environment to rebuild the extension.
-
-### Run tests
-
-Activate the virtual environment and set `QT_QPA_PLATFORM=offscreen` to allow GUI tests to run in the background. Use `export QT_QPA_PLATFORM=offscreen` on macOS / Linux or `$env:QT_QPA_PLATFORM = "offscreen"` in Windows PowerShell.
+Activate `.venv` and set `QT_QPA_PLATFORM=offscreen` (`export QT_QPA_PLATFORM=offscreen` on macOS/Linux, `$env:QT_QPA_PLATFORM = "offscreen"` in PowerShell) before running GUI tests:
 
 ```bash
 cargo test -p fast_blf_core -- --test-threads=1
 python -m pytest -q tests/
 python tests/acceptance.py
+python gui/main.py --selftest
+python gui/main.py --selftest-config
 python gui/main.py --selftest-plot
 ```
 
-The Rust suite includes performance tests. Running tests serially helps prevent other tests from affecting timing measurements. If GUI tests become slow when run together, run the test files separately. For MCP changes, `python -m pytest -q tests/test_ai_mcp_server.py` verifies the tool calls.
-
-<details>
-<summary>macOS build and test troubleshooting</summary>
-
-The repository's [.cargo/config.toml](.cargo/config.toml) contains Anaconda paths from the development machine. Setting `PYO3_PYTHON` during setup overrides the default interpreter path.
-
-If Rust tests cannot find the Python dynamic library (`Library not loaded: @rpath/libpython…dylib`), add the active Python interpreter's library directory to the search path and try again.
-
-```bash
-python_lib="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
-export DYLD_FALLBACK_LIBRARY_PATH="$python_lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
-cargo test -p fast_blf_core -- --test-threads=1
-```
-
-</details>
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs each `tests/test_*.py` file in its own pytest process, `cargo deny check licenses`, `tests/acceptance.py`, and all 5 offscreen selftests (`--selftest`, `--selftest-deep`, `--selftest-config`, `--selftest-fill`, `--selftest-plot`).
 
 ### Packaging
 
-- Build the Windows portable package with [build_windows_portable.bat](build_windows_portable.bat).
-- See the [release workflow](.github/workflows/build-windows.yml) to build the macOS app and DMG.
-- See the [CI workflow](.github/workflows/ci.yml) for Linux Qt dependencies and the automated test sequence.
+- **Windows portable ZIP:** Run [`build_windows_portable.bat`](build_windows_portable.bat) from the repository root (produces `dist\FastBLFConverter\` and `dist\FastBLFConverter-portable.zip` via `packaging/FastBLFConverter.spec`).
+- **macOS arm64 `.app` & `.dmg` + Release automation:** Defined in [`.github/workflows/build-windows.yml`](.github/workflows/build-windows.yml), triggered manually (`workflow_dispatch`) or on `v*` tag pushes.
 
-## Third-Party Components & Licenses
+### Repository layout
 
-Fast BLF Converter is released under the [MIT License](LICENSE). The desktop distribution and source build rely on third-party open-source components, including PySide6 / shiboken6 / Qt 6.12 (`LGPL-3.0-only`, dynamically linked so users can replace the bundled Qt libraries), Apache ECharts 5.5.1 (`Apache-2.0`), CPython 3.12 (`PSF-2.0`), bundled system libraries (`OpenSSL 3`, `zlib`, `bzip2`, `xz`), and permissive Rust crates.
+| Path | Role |
+| --- | --- |
+| [`crates/fast_blf_core/`](crates/fast_blf_core/) | Rust core: BLF/MDF3/external-table decoding, DBC parsing, expressions, waveform cache, and CSV/Parquet/XLSX export. |
+| [`gui/`](gui/) | PySide6 desktop app (`main.py`, `plot_view.py`, formula editor, external bench data UI, `.fbc` sessions, updater). |
+| [`cli/`](cli/) | Headless CLI (`main.py`, `entrypoint.py`), v1/v2 services, Toolbox v1.0, and stdio MCP server (`mcp_server.py`). |
+| [`packaging/`](packaging/) | PyInstaller `FastBLFConverter.spec` (`onedir` GUI + `fast-blf-cli`) and app icons. |
+| [`skills/fast-blf-analysis/`](skills/fast-blf-analysis/) | Agent skill definition (`SKILL.md`). |
+| [`tests/`](tests/) & [`fixtures/`](fixtures/) | Rust/Python test suites, acceptance checks, and synthetic sample BLF/DBC fixtures. |
 
-See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the [`LICENSES/`](LICENSES/) directory for complete attribution, source links, and license texts.
+## License and third-party notices
 
-[Rust / Python API reference](docs/INTERFACE.md) · [MIT License](LICENSE) · [Third-Party Notices](THIRD_PARTY_NOTICES.md)
+Fast BLF Converter is licensed under the [MIT License](LICENSE). Desktop distributions and source builds bundle third-party open-source components including PySide6 / shiboken6 / Qt (`LGPL-3.0-only`, dynamically linked; GPLv3-only `QtVirtualKeyboard` excluded), Apache ECharts (`Apache-2.0`), CPython (`PSF-2.0`), and permissive Rust crates. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [`LICENSES/`](LICENSES/) for full license texts and attribution.
+
+[Rust / Python API Reference](docs/INTERFACE.md) · [AI & MCP Guide](docs/AI_MCP_GUIDE.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md)

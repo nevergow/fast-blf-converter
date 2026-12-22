@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-v2-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-v2.png">
-    <img alt="Fast BLF Converter" src="docs/assets/banner-v2.png">
+    <img alt="Fast BLF Converter — 面向 Windows 与 macOS 的车载日志分析桌面工具" src="docs/assets/banner-v2.png">
   </picture>
 </p>
 
@@ -11,183 +11,221 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/nevergow/fast-blf-converter/releases/latest"><strong>下载桌面版</strong></a> ·
-  <a href="#性能实测">性能实测</a> ·
-  <a href="#桌面快速上手">快速上手</a> ·
-  <a href="#从源码安装">源码安装</a> ·
-  <a href="#ai-接入">AI 接入</a> ·
-  <a href="#mcp-配置与调用">MCP 配置</a> ·
-  <a href="#开发与测试">开发与测试</a>
+  <a href="https://github.com/nevergow/fast-blf-converter/releases/latest"><img src="https://img.shields.io/github/v/release/nevergow/fast-blf-converter?style=flat-square" alt="最新版本"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-brightgreen.svg?style=flat-square" alt="MIT 许可证"></a>
+  <a href="https://github.com/nevergow/fast-blf-converter/actions/workflows/ci.yml"><img src="https://github.com/nevergow/fast-blf-converter/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+</p>
+
+<p align="center">
+  <a href="#下载与安装"><strong>下载桌面版</strong></a> ·
+  <a href="#快速上手">快速上手</a> ·
+  <a href="#导出格式与限制">导出格式</a> ·
+  <a href="#命令行与-ai-接入mcp">CLI 与 MCP</a> ·
+  <a href="#已知限制">已知限制</a> ·
+  <a href="#开发者指南">开发者指南</a>
 </p>
 
 # Fast BLF Converter
 
-Fast BLF Converter 是一款开源的车辆测试数据分析工具，适合道路试验、台架测试、标定和 CAN 总线故障排查。
+Fast BLF Converter 是一款面向 Windows 和 macOS 的离线桌面日志分析工具，可直接读取 Vector BLF（CAN / CAN FD）与 INCA DAT / MDF 3.x 车辆测试数据，在保留瞬时极值的前提下查看信号波形，并将结果导出为 CSV、Parquet、多 Sheet Excel 或离线交互式 HTML 报告。桌面发行包无需安装 Python，也不需要管理员权限。
 
-可以直接读取 Vector BLF（CAN / CAN FD）和 INCA DAT / MDF 3.x 文件，查看信号波形，将需要的数据导出为 CSV、Parquet 或 Excel。也可以通过命令行（CLI）和 MCP，让 AI 帮你分析日志、查找异常并生成报告。
+## 下载与安装
 
-## 为什么开发这个项目
+前往 [GitHub Releases](https://github.com/nevergow/fast-blf-converter/releases/latest) 下载对应系统的桌面包。软件内置简体中文与英文界面，可完全离线使用。
 
-项目最初是为了解决路试 BLF 日志的批量转换问题。一轮测试可能产生几十个 100 MB 左右的滚动录制文件，分析时需要同时处理多个 CAN 通道和数百个信号。
+| 平台 | Release 资产 | 启动方式 | 说明 |
+| --- | --- | --- | --- |
+| Windows x64 | `FastBLFConverter-portable.zip` | 完整解压到任意目录，运行 `FastBLFConverter.exe`。 | `onedir` 绿色便携版，免安装、不写注册表、无需管理员权限；请勿在压缩包预览窗口中直接双击运行。 |
+| macOS（Apple Silicon `arm64`） | `FastBLFConverter-macos-arm64.dmg` | 打开 DMG 镜像，将 `FastBLFConverter.app` 拖入「应用程序」。 | 开源构建未做 Apple 商业公证（首次打开见下方提示）。构建配置设置 `MACOSX_DEPLOYMENT_TARGET=12.0`（未在全部历史 macOS 版本逐一实测）。 |
 
-- **转换耗时长。** 大量日志需要逐个解码和导出。项目使用 Rust 多核并行处理，一次选择多个文件，自动按时间合并。
-- **导出的表格难用。** 10 ms、100 ms 等不同周期的信号放在一起容易出现大量空白单元格，还可能超过 Excel 的行数限制。支持按报文拆表、重采样以及适合大数据处理的 Parquet 格式。
-- **短暂故障容易漏掉。** 路试记录很长，普通的等间隔抽点可能跳过只存在一帧的电压跌落或电流尖峰。波形预览按时间段保留真实的最大值和最小值。
-- **重复分析太繁琐。** 同类问题需要反复找信号、统计、定位异常。可以保存预设，也可以让脚本或 AI 批量完成分析任务。
+> [!NOTE]
+> **macOS 首次打开提示**：由于开源构建未做 Apple 公证，拖入 `/Applications` 后首次打开若提示「无法验证开发者」或「已损坏」，在终端执行一次以下命令即可：
+> ```bash
+> xattr -cr /Applications/FastBLFConverter.app
+> ```
 
-## 主要功能
+**发布说明**：完整的版本更新、升级提示与已知限制见 [V2.0.0 发布说明](docs/releases/v2.0.0.md)。
 
-- **波形分析** — 支持多文件按采集时间拼接、多通道 DBC 解码、波形缩放、A/B 双游标测量、计算信号和 X-Y 图。
-- **大文件处理** — 支持十 GB 级多文件流式读取。v1.0.2 已实测处理 77 个 BLF 文件，总量超过 14 GiB。将长时间的波形缩小显示时，会保留各时间段的最大值和最小值，便于发现瞬时尖峰。
-- **灵活导出** — 可以按信号、报文或时间范围导出，也可以将不同采样周期的信号统一到同一时间轴。
-- **离线报告** — 导出的 HTML 报告可以直接用浏览器打开、缩放波形和查看统计数据，方便与同事分享。
-- **AI 与自动化** — 支持 CLI、Agent Skill 和 MCP。即使一份日志有几百万个采样点，AI 也可以直接查询最大值、异常发生的时间和持续时长，避免读取整份日志，减少 Token 消耗。
+## 快速上手
 
-**v1.0.3** 带来商业化 8 大桌面菜单架构、信号统计分析与关于弹窗，以及 10 项波形与侧栏交互升级（macOS 触摸板双指捏合缩放、坐标轴面板内联 Y 轴范围编辑、图例/坐标轴自由弹出与自动回坞、全场景计算信号公式右键编辑、统一可折叠信号标签条等），并全面优化浅色/深色主题与双语排版。[完整更新记录](docs/releases/v1.0.3.md)
+按以下步骤即可完成打开日志、查看波形与首次导出。如果手头没有真实日志，可直接使用仓库自带的合成样例 [`fixtures/`](fixtures/README.md)（`fixtures/multi_channel.blf` 与 `fixtures/demo.dbc`）。
 
-## 性能实测
+### 1. 打开 Vector BLF（CAN / CAN FD）并匹配 DBC
 
-### 1. 14 GiB 以上的日志也能处理吗？
+1. **导入日志**：将 `.blf` 文件或包含滚动日志的文件夹直接拖入窗口，或点击 **文件 → 添加文件**（`Ctrl+O`）。多文件会自动按录制时间顺序合并。
+2. **按通道绑定 DBC**：在左侧 **数据源** 栏中，右键对应 CAN 通道（`Ch1`、`Ch2`…，可通过 **添加通道…** 扩展至 1–64 通道）选择 **添加 DBC…**，或直接把 `.dbc` 文件拖到目标通道行。单个 DBC 解析失败只在该通道行红字提示，不弹窗、不影响其他通道。
+3. **选信号并加载波形**：通过搜索框（`Ctrl+F`）按信号名、报文名、单位或 CAN ID 筛选，勾选目标信号后点击 **开始预览**。
 
-从 v0.9.0 开始，项目就支持超大容量的多 BLF 文件流式预览。使用 v1.0.2 重新进行了大文件测试，将 77 个 BLF 分片按不同的录制时间排列，模拟约 42.8 小时的连续采集数据。
+### 2. 打开 INCA DAT / MDF 3.x 文件（无需 DBC）
 
-**输入日志总量 15.10 GB（14.06 GiB），共 3.14 亿帧。**
+INCA `.dat` 与 ASAM MDF 3.x（`.mdf`）文件自身包含通道组、信号名、单位及物理量换算公式，**不需要**绑定 DBC。
 
-| 操作 | v1.0.2 实测结果 |
-| --- | --- |
-| 扫描全部 77 个 BLF 文件 | **3.08 秒**，总帧数核对一致 |
-| 返回首批波形预览数据 | **84 ms**，选取 1 个信号 |
-| 完成所选信号的磁盘缓存 | **4.20 秒**，缓存大小约 250 MiB |
-| 缓存就绪后查询整段波形 | **6.20 ms**，按 1,000 个时间段查询峰谷值 |
-| 导出所选信号为 Parquet | **4.29 秒**，1,540 万行 |
+1. 直接将 `.dat` 或 `.mdf` 文件拖入窗口，或通过 **文件 → 添加文件** 打开。
+2. 跳过 DBC 绑定——解析出的信号会自动挂载到 **数据源** 中的 MDF 专属通道分组。
+3. 勾选所需信号后，即可点击 **开始预览** 看波形，或直接切到 **批量导出**。
 
-大型日志无需整份装入内存，可先选择关心的信号查看波形，再导出需要的时间段。这次测试采用相同的合成帧内容和不同的文件头录制时间来模拟滚动日志，macOS 上通过 APFS 文件克隆准备测试文件。测试直接调用 Rust 内核，依次完成扫描、预览和导出。预览与导出均选择 1 个信号，核对了其 1,540 万个原始采样点及波形极值，整个测试的进程峰值内存约为 2.92 GiB。输入文件准备时间未计入耗时。
+### 3. 查看波形与测量故障
 
-[v1.0.2 大文件实测数据](docs/performance/large-v1.0.2.json) · [v0.9.0 14 GB+ 流式预览发布记录](docs/releases/v0.9.0.md)
-
-### 2. 一次可以导出多少数据？
-
-使用 v1.0.2 在 Apple Silicon Mac（10 个逻辑 CPU）上测试了一份 **187 MiB、408.2 万帧**的合成 BLF 日志。一次选中 CAN 通道 1 的全部 160 个信号（20 条报文，每条 8 个信号），保留原始采样数据，按报文拆表导出。
-
-| 导出格式 | 信号数 | 输出数据行数 | 信号值总数 | 耗时 | 导出速度 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| CSV | 160 | 400 万 | 3,200 万 | **1.15 秒** | 约 349 万行/秒 |
-| Parquet | 160 | 400 万 | 3,200 万 | **1.11 秒** | 约 361 万行/秒 |
-
-两种格式各运行 3 次，表中为耗时中位数。每次都重新生成全部 20 张表，并检查实际文件中的行数及信号列。这组数据导出为 CSV 时占用 115.2 MB，导出为 Parquet 时占用 4.34 MB。
-
-后台导出使用桌面软件的同一个工作线程。在离屏测试中，设定每 20 ms 执行一次的 Qt 定时器，最慢的一次间隔为 23.8 ms，说明导出过程中主事件循环仍能及时处理消息。
-
-[CSV 实测数据](docs/performance/export-csv-v1.0.2.json) · [Parquet 实测数据](docs/performance/export-parquet-v1.0.2.json)
-
-### 3. 解码和导出快了多少？
-
-从早期的串行 BLF 读取方式升级为多核并行解压、解码和流式写盘后，v0.10.1 的压缩 BLF（压缩比 8.3:1）测试取得了以下提速。
-
-| 操作 | 优化前 | 优化后 | 吞吐提升 |
-| --- | ---: | ---: | ---: |
-| 扫描 BLF 文件 | 295 MB/s | 882 MB/s | **3.0 倍** |
-| 建立波形预览缓存 | 283 MB/s | 770 MB/s | **2.7 倍** |
-| 批量转换为 CSV | 64 MB/s | 539 MB/s | **8.4 倍** |
-
-以上是本项目引擎优化前后的实测对比，速度以每秒处理的输入日志大小计算。[v0.10.1 性能更新记录](docs/releases/v0.10.1.md)
-
-### 4. 大量波形还能流畅查看吗？
-
-波形性能测试选用了 **240 万帧、24 个信号**（960 万个原始信号值）的合成记录，模拟约 67 分钟的 CAN 采集数据。相同数据和窗口条件下，优化前后的交互耗时中位数如下。
-
-| 操作 | 优化前 | 优化后 | 响应速度提升 |
-| --- | ---: | ---: | ---: |
-| 缩放时间轴 | 1,677 ms | 300 ms | **5.6 倍** |
-| 拖动时间轴 | 1,419 ms | 303 ms | **4.7 倍** |
-| 移动鼠标查看读数 | 1,300 ms | 33 ms | **39.6 倍** |
-| 移动 A 游标 | 1,355 ms | 28 ms | **48.1 倍** |
-| 移动 B 游标 | 1,351 ms | 29 ms | **45.9 倍** |
-
-v1.0.2 增加新读数面板后再次实测，同样加载全部 24 个信号，缩放和拖动时间轴约 0.30 秒，鼠标读数和 A/B 游标响应约 18–24 ms，测试期间进程峰值内存约 366 MiB。连续重复 144 次交互后仍通过缓存稳定性测试。
-
-[优化前基准](docs/performance/baseline.json) · [优化后基准](docs/performance/final.json) · [v1.0.2 实测数据](docs/performance/waveform-v1.0.2.json)
-
-### 5. 缩小波形会不会丢掉尖峰？
-
-电压瞬间跌落、电流过冲等故障可能只出现一帧。在缩小查看整段波形时，软件保留每个显示区间内真实的最大值和最小值，避免等间隔抽点漏掉这些极值。
-
-在上述 240 万帧的数据中人工植入了 24 个只持续一个采样点的电压、电流尖峰。整段波形和逐个放大的局部波形均通过校验，**全部 24/24 个测试尖峰保留，峰值保留率 100%**。重复交互后再次校验，结果仍然一致。
-
-这些数字来自合成日志的本机实测（macOS arm64、Python 3.12、Qt 离屏模式）。实际性能与机器配置、日志压缩率、DBC、选择的信号和导出格式有关。上面展示的是已经验证的数据规模。
-
-<details>
-<summary>如何复现性能测试？</summary>
-
-完成下方的[源码安装](#从源码安装)后，使用 Python 3.12 在 macOS / Linux 终端运行。若已有对应的大文件测试夹具，可以跳过生成步骤。Parquet 文件的独立校验需要 PyArrow。
-
-```bash
-python -m pip install pyarrow
-FBLF_BENCH_OUT=bench_huge.blf FBLF_BENCH_DURATION=2000 FBLF_BENCH_COMPRESSION=0 python tests/make_bench_blf.py
-python tests/bench_large_logs.py --output tmp/large-logs.json
-python tests/bench_export_capacity.py --format csv --output tmp/export-csv.json
-python tests/bench_export_capacity.py --format parquet --output tmp/export-parquet.json
-python tests/make_plot_perf_fixture.py --out-dir tmp/waveform-fixture
-python tests/bench_plot_perf.py --fixture-dir tmp/waveform-fixture --output tmp/waveform.json --repeat 20 --stability-cycles 4
-```
-
-</details>
+- **示波器式交互**：滚轮缩放、左键拖动平移、右键拖框（或 `Shift` + 左键）局部放大，双击画布或按 `R` / `F` 复位全域视图；macOS 支持触摸板双指捏合缩放与双指平移/滚动。
+- **缩放不丢尖峰**：缩小查看长时序日志时，每个显示区间都会保留真实的最小值与最大值，单帧电压跌落或电流过冲不会被抽稀抹平。
+- **测量与计算**：开启 **A/B 游标** 实时测算时间差（Δt）、频率（1/Δt）与各信号变化量（Δy）；通过 **分析 → 计算信号** 编写公式信号，或切换 X-Y 图分析关联关系。
+- **分享结果**：在 **导出 → 导出报告** 生成零外链离线交互式 HTML 报告，或按 `Ctrl+Shift+C` 将高清波形图复制到剪贴板。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshot-plot-dark.png">
-  <img src="docs/assets/screenshot-plot-light.png" alt="波形分析界面" width="100%">
+  <img src="docs/assets/screenshot-plot-light.png" alt="Fast BLF Converter 波形分析工作区" width="100%">
 </picture>
 
-## 桌面快速上手
+### 4. 导出解码数据
 
-在 [GitHub Releases](https://github.com/nevergow/fast-blf-converter/releases/latest) 下载对应系统的版本。软件支持中文和英文界面，可以离线使用，无需安装 Python。
-
-| 系统 | 下载文件 | 使用方法 |
-| --- | --- | --- |
-| Windows x64 | `FastBLFConverter-portable.zip` | 完整解压后双击 `FastBLFConverter.exe`。 |
-| macOS（M 系列芯片） | `FastBLFConverter-macos-arm64.dmg` | 打开镜像，将应用拖到「应用程序」。 |
-
-1. **打开日志。** 将 BLF、DAT、MDF 文件或整个日志文件夹拖入窗口。对于 BLF 文件，在「数据源」中为 CAN 通道添加对应的 DBC 文件。对于 INCA DAT / MDF 文件，可以直接选择记录文件中已有的信号。
-2. **查看波形。** 搜索并勾选需要查看的信号，点击「开始预览」。可以缩放、拖动时间轴，也可以用 A/B 游标测量故障持续时间或信号变化量。
-3. **导出数据。** 切换到「批量导出」，选择文件格式和时间范围，点击「开始转换」。如果已经在波形图上找到了异常，点击「取波形视窗」或「取 A/B 游标」，即可直接使用对应的时间范围。
-4. **分享分析结果。** 在波形页面选择导出 HTML 报告，或者按 `Ctrl+Shift+C` 将高清波形截图复制到剪贴板。
+1. 在顶部切换至 **批量导出** 工作区。
+2. 设定导出时间范围；若已在波形图中定位异常区间，可直接点击 **取波形视窗** 或 **取 A/B 游标** 复用该范围。
+3. 选择 **按报文周期拆分**（保留原始采样点且无空单元格），或取消拆表合并为单张重采样宽表（支持 `1`–`500 Hz` 网格、阶梯保持 / 线性插值 / 不填充，以及最大保持时长）。
+4. 选择 CSV、Parquet 或 Excel（`.xlsx`），点击 **开始转换**。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshot-main-dark.png">
-  <img src="docs/assets/screenshot-main-light.png" alt="批量导出界面" width="100%">
+  <img src="docs/assets/screenshot-main-light.png" alt="Fast BLF Converter 批量导出工作区" width="100%">
 </picture>
 
-<details>
-<summary>不同采样周期的数据如何导出？</summary>
+## 导出格式与限制
 
-例如，车速每 10 ms 更新一次，温度每 100 ms 更新一次。直接合并为一张表时，温度列会有很多空白。
+| 格式 | 适用场景 | 输出形态 | 已核实的限制与保护机制 |
+| --- | --- | --- | --- |
+| **CSV** | 通用排查、脚本读取、无 Parquet 工具环境 | 按报文拆表（`Merged_Ch{ch}_{MsgName}.csv`）或单张宽表 | 无 Excel 百万行上限；文件体积大于 Parquet。 |
+| **Parquet** | 长时路试、大批量信号、Python / Polars / PyArrow 分析 | 按报文拆表（`Merged_Ch{ch}_{MsgName}.parquet`）或单张宽表 | 列式高压缩格式，推荐用于数百万行及以上的数据导出。 |
+| **Excel（`.xlsx`）** | 中等规模数据汇总、表格汇报 | 拆表时生成多 Sheet 的 `Merged_Report.xlsx`（每通道/报文一个 Sheet）；宽表时生成单 Sheet 的 `Merged_All_Signals.xlsx` | 受 Excel 硬上限约束：单 Sheet 最多 **1,048,575 数据行**、**16,384 列**。若任一表超出配置上限或列数上限，自动无损降级为 CSV，不崩溃、不截断。 |
+| **离线 HTML 报告** | 团队免装软件浏览波形与统计表 | 内嵌 ECharts 的单文件 `.html` | 断网可直接用浏览器打开；曲线采用保留峰谷值的分桶包络（CLI 默认 1,200 桶），并非完整原始逐帧表。 |
 
-- 如果想保留原始采样数据，选择「按报文周期拆分」，每个报文单独导出一张表。
-- 如果需要在 Excel 或 Python 中对齐多个信号，设置固定的重采样频率，例如 100 Hz（每 10 ms 一个数据点）。档位、开关状态适合阶梯保持，温度等连续变化的信号可以使用线性插值。
-- 如果信号长时间没有更新，可设置最大保持时长，避免将旧值一直填充下去。
+宽表重采样内置 `20,000,000` 网格点上限与可配置内存预算（默认 `1536 MB`），防止长时高频日志合并宽表时触发内存溢出。
 
-经常分析同一类日志时，可以将 DBC 配置、常用信号、计算公式和波形布局保存为预设，下次直接加载。
+## V2.0.0 核心特性
 
-</details>
+**V2.0.0** 的主要新增能力（[完整发布说明](docs/releases/v2.0.0.md)）：
 
-## 从源码安装
+- **外部台架数据与可复用设备配方**：通过 **数据源** 中的外部台架数据分组或直接拖入，原生读取多 Sheet `.xlsx` 与非规整 `.csv` / `.tsv`（支持 UTF-8 / GB18030、注释行、反引号、10 类时间戳及拆分 `Date` + `Time` 列）；提供 ≤50 行原始预览、手动 Δt 与斜率突变沿对齐建议，并将声明式设备配方保存在 `<config_dir>/external_recipes/`。
+- **公式编辑器界面改版**：支持内联信号胶囊、分类函数库、公式模板以及带依赖追踪的命名计算变量。
+- **桌面包内置 `fast-blf-cli` 与 v2.0 AI/MCP 引擎**：打包配置（`packaging/FastBLFConverter.spec`）在桌面 `onedir` 目录中同步内置无界面控制台入口 `fast-blf-cli`（并随包附带 `skills/fast-blf-analysis/`、`docs/schemas/` 与 `docs/AI_MCP_GUIDE.md`）；新增 v2.0 组合原语（`inspect --schema-version 2.0`、`filter`、`derive`、`aggregate`、`detect`、零 Qt 离屏 PNG `render`、`export`、单会话 `run` 流水线）及 Toolbox v1.0（`toolbox list` / `toolbox run`）。
+- **轻量 `.fbc` 工程会话**：版本化 JSON 清单（`schema_version: "1.0"`），仅记录相对路径与文件 SHA-256 / 大小指纹，不内嵌原始波形数组；可通过拖入窗口或 **文件 → 添加文件** 打开（保存入口现状见 [已知限制](#已知限制)）。
+- **Windows 界面与弹窗打磨**：Windows 分数 HiDPI（`PassThrough`）、DirectWrite 字体栈、浅/深色 DWM 标题栏融合，支持实时读数弹出独立悬浮窗、所有弹窗可调大小以及图例/读数列宽拖动调节。
 
-如果需要使用 AI、命令行、MCP 或修改项目代码，请先按以下步骤搭建环境。
+## 数据流概览
 
-### 1. 下载源码
+Vector BLF 日志按 CAN 通道绑定 DBC 后解码，INCA DAT / MDF 3.x 文件无需 DBC 即可直接读取内嵌通道定义；在 V2.0.0 中，外部台架 Excel/CSV 数据也会进入同一 Rust 核心会话，与总线波形对齐联动。
 
-需要提前安装 Git、Python 3.10 或更高版本（推荐 3.12），以及稳定版 Rust 工具链。Windows 还需要 MSVC C++ 构建工具。
+```mermaid
+flowchart LR
+    BLF["Vector BLF (.blf)"] --> DEC["CAN/FD 与 DBC 解码"]
+    DBC["DBC 文件 (.dbc)"] --> DEC
+    MDF["INCA DAT / MDF 3.x (.dat, .mdf)"] --> MDFP["MDF 3.x 解析（无需 DBC）"]
+    EXT["外部台架 Excel / CSV（V2.0.0）"] --> EXTP["外部数据表解析"]
+
+    DEC --> CORE["Rust 内核 (fast_blf_core)"]
+    MDFP --> CORE
+    EXTP --> CORE
+
+    CORE --> GUI["桌面波形界面"]
+    CORE --> EXP["CSV / Parquet / Excel (.xlsx)"]
+    CORE --> HTML["离线 HTML 报告"]
+    CORE --> CLI["无界面 CLI 与 stdio MCP"]
+```
+
+## 命令行与 AI 接入（MCP）
+
+Fast BLF Converter 提供无界面命令行（CLI）与纯标准库 stdio MCP 服务（`cli/mcp_server.py`），解码、统计、公式求值、事件检索与 PNG 渲染均在本地 Rust 内核（`fast_blf_core`）执行，避免把百万行原始数据直接塞入大模型上下文。
+
+### 已核实的调用入口
+
+- **源码环境**（无需安装 PySide6，环境搭建见 [开发者指南](#开发者指南)）：
+  ```bash
+  python -m cli --help
+  python -m cli mcp
+  ```
+- **V2.0.0 桌面包内置入口**（当前发布流程不单独提供 CLI-only 独立压缩包，`fast-blf-cli` 随双平台桌面包交付）：
+  - Windows（解压 `FastBLFConverter-portable.zip` 后）：`fast-blf-cli.exe --help` / `fast-blf-cli.exe mcp`
+  - macOS（`FastBLFConverter-macos-arm64.dmg` 内的 `.app`）：`/Applications/FastBLFConverter.app/Contents/MacOS/fast-blf-cli --help`
+
+### 最小已核实 CLI 示例
+
+使用仓库自带样例（`fixtures/multi_channel.blf` 与 `fixtures/demo.dbc`）：
+
+```bash
+python -m cli inspect --blf fixtures/multi_channel.blf --dbc 1:fixtures/demo.dbc --only-active --keyword Spd
+python -m cli find-events --blf fixtures/multi_channel.blf --dbc 1:fixtures/demo.dbc --condition "Spd >= 3" --min-duration 1
+```
+
+在内置样例上，`find-events` 返回 JSON（`schema_version: "1.0"`，`total_matched: 1`），定位到 1 段匹配区间：`3.00 s` 至 `4.99 s`（持续 `1.99 s`，峰值 `4.99 km/h`）。
+
+### MCP 工具与延伸文档
+
+stdio MCP 服务共暴露 **5 个 v1.0 兼容工具**（`blf_inspect`、`blf_stats_eval`、`blf_find_events`、`blf_slice`、`blf_export_report`）、**8 个 v2.0 组合原语**（`inspect`、`filter`、`derive`、`aggregate`、`detect`、`render`、`export`、`run`）以及 **2 个 Toolbox v1.0 工具**（`toolbox_list`、`toolbox_run`）。
+
+- 完整 CLI 与 MCP 配置（含 Codex TOML / JSON `mcpServers`）：[docs/AI_MCP_GUIDE.md](docs/AI_MCP_GUIDE.md)
+- Agent 技能说明：[skills/fast-blf-analysis/SKILL.md](skills/fast-blf-analysis/SKILL.md)
+- v2.0 接口契约与 Toolbox 开发文档：[docs/AI_INTERFACE_SPEC.md](docs/AI_INTERFACE_SPEC.md) · [docs/TOOLBOX_DEV.md](docs/TOOLBOX_DEV.md)
+
+## 性能基准
+
+下表汇总的是历史版本在 **macOS Apple Silicon（`arm64`，10 逻辑核心）、Python 3.12、Qt 离屏模式** 下使用合成日志测得的基准数据，用于说明已验证的吞吐与响应规模，不代表所有机器和真实工况下的性能承诺。
+
+| 测试场景 | 实测版本 | 输入规模与对比基线 | 实测结果 | 原始记录 |
+| --- | --- | --- | --- | --- |
+| 超大多文件 BLF 流式处理 | `v1.0.2` | 77 个合成 BLF 文件，14.06 GiB（3.14 亿帧），单选 1 个信号 | 扫描 `3.08 s`、首屏预览 `84 ms`、建盘缓存 `4.20 s`、缓存全段查询 `6.20 ms`、Parquet 导出（1,540 万行）`4.29 s`、峰值 RSS 约 `2.92 GiB` | [large-v1.0.2.json](docs/performance/large-v1.0.2.json) |
+| 批量导出吞吐 | `v1.0.2` | 187 MiB 合成 BLF（408.2 万帧），160 信号 / 20 报文（按报文拆表，3 次中位数） | CSV `1.15 s`（约 `349 万行/秒`，115.2 MB）；Parquet `1.11 s`（约 `361 万行/秒`，4.34 MB） | [export-csv-v1.0.2.json](docs/performance/export-csv-v1.0.2.json) · [export-parquet-v1.0.2.json](docs/performance/export-parquet-v1.0.2.json) |
+| 多核并行 BLF 引擎提速 | `v0.10.1` | 压缩 BLF（压缩比 8.3:1），本项目串行引擎对比并行引擎 | 扫描 `295 → 882 MB/s`（3.0×）、建预览缓存 `283 → 770 MB/s`（2.7×）、批量 CSV `64 → 539 MB/s`（8.4×） | [v0.10.1 更新记录](docs/releases/v0.10.1.md) |
+| 波形交互与尖峰保留 | `v1.0.2` | 240 万帧、24 信号（960 万值），人工植入 24 个单采样点尖峰 | 缩放/拖动约 `0.30 s`、悬停与 A/B 游标 `18–24 ms`、峰值 RSS 约 `366 MiB`、**24/24 尖峰全部保留** | [waveform-v1.0.2.json](docs/performance/waveform-v1.0.2.json) |
+
+## 已知限制
+
+- **桌面发行平台范围**：官方 GitHub Releases 仅提供 Windows x64（`FastBLFConverter-portable.zip`）与 macOS Apple Silicon `arm64`（`FastBLFConverter-macos-arm64.dmg`）。不提供 Intel macOS（`x86_64`）或 Linux 桌面安装包（Linux CI 仅运行自动化无头测试）。
+- **代码签名与公证**：开源发行包未做商业代码签名与 Apple 公证。macOS 首次启动需执行 `xattr -cr /Applications/FastBLFConverter.app`；Windows 首次运行可能触发 SmartScreen 提示。
+- **MDF 版本范围**：INCA `.dat` / `.mdf` 解析器仅支持 ASAM **MDF 3.x（3.00–3.30）**，不支持 MDF 4.x（`.mf4`）。
+- **Excel 单表上限**：`.xlsx` 导出受限于单 Sheet 1,048,575 数据行与 16,384 列；超限时自动切换为 CSV，不会静默截断。
+- **无独立 CLI-only 发行包**：`fast-blf-cli` 随 V2.0.0 桌面发行包一并交付，不单独发布 CLI 压缩包。
+- **CLI v1.0 的 DBC 限制**：v1.0 CLI 中除 `inspect` 外其余子命令均要求提供 DBC；v2.0 会话支持 BLF+DBC 与 MDF 输入。
+- **`.fbc` 工程保存入口**：已支持通过拖入窗口或 **文件 → 添加文件** 打开 `.fbc` 工程，`save_fbc_project()` 已在 `gui/main.py` 实现并通过自动化测试，但顶栏菜单暂未挂接独立的「保存工程」按钮（原有 `.json` 配置预设仍在 **配置** 菜单中正常保存与加载）。
+
+## 常见问题与排查
+
+### 桌面用户
+
+- **macOS 提示「无法验证开发者」或「已损坏」**：将应用拖入 `/Applications` 后，在终端执行一次 `xattr -cr /Applications/FastBLFConverter.app`。
+- **Windows 无法启动或提示缺少 DLL**：必须先将 `FastBLFConverter-portable.zip` 完整解压到普通目录再运行 `FastBLFConverter.exe`，不要在压缩包预览窗口里直接双击执行。
+- **单个 DBC 解析报错**：将鼠标悬停在 **数据源** 中标红的通道或 DBC 行即可查看具体行列原因，其他通道的解码与导出不受影响。
+- **定位异常日志**：通过界面菜单打开日志目录，优先查看 `gui.log`（10 MB 滚动轮转）或 `crash.log` 末尾记录。
+
+### 开发者
+
+- **macOS 运行 `cargo test` 报 `Library not loaded: @rpath/libpython…dylib`**：仓库的 [`.cargo/config.toml`](.cargo/config.toml) 包含原开发机的 Anaconda 路径。请先设置 `PYO3_PYTHON` 指向当前 `.venv`，再补齐 `DYLD_FALLBACK_LIBRARY_PATH`：
+  ```bash
+  python_lib="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+  export DYLD_FALLBACK_LIBRARY_PATH="$python_lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+  cargo test -p fast_blf_core -- --test-threads=1
+  ```
+- **macOS 修改 Rust 后 Python 仍读到旧内核**：使用 `./scripts/dev_install.sh release`（或 `maturin build --release` 后执行 `pip install --force-reinstall --no-deps`），确保新编译的扩展明确安装到当前 `.venv`。
+- **MCP 客户端无法连接**：在仓库根目录激活 `.venv` 后手动运行 `python -m cli.mcp_server`。若报 `No module named cli`，请检查配置中的 `cwd` 是否指向仓库根目录；若无法导入 `fast_blf_core`，请确认 `command` 对应的 Python 已安装编译后的 Rust 扩展。
+
+## 开发者指南
+
+核心解码、信号运算、波形缓存与数据导出由 **Rust**（`PyO3`、`can-dbc`、`Polars`、`blf_asc`、`rust_xlsxwriter`）实现并编译为 `fast_blf_core` Python 扩展；桌面界面基于 **PySide6**；CLI 与 MCP 复用同一套 Rust 内核且不依赖 PySide6。
+
+### 环境要求
+
+- Git
+- Python `>= 3.10`（推荐 3.12，与 CI 一致）
+- 稳定版 Rust 工具链（`rustup` / `cargo`）
+- Windows 另需 Microsoft C++ Build Tools（MSVC）
+
+### 源码运行
+
+克隆仓库后，以下命令均在仓库根目录执行：
 
 ```bash
 git clone https://github.com/nevergow/fast-blf-converter.git
 cd fast-blf-converter
 ```
 
-以下命令均在项目根目录执行。
-
-### 2. 创建 Python 虚拟环境
-
-macOS / Linux
+**macOS / Linux（`bash` / `zsh`）：**
 
 ```bash
 python3 -m venv .venv
@@ -195,7 +233,7 @@ source .venv/bin/activate
 export PYO3_PYTHON="$(python -c 'import sys; print(sys.executable)')"
 ```
 
-Windows PowerShell
+**Windows（PowerShell）：**
 
 ```powershell
 py -3.12 -m venv .venv
@@ -203,238 +241,57 @@ py -3.12 -m venv .venv
 $env:PYO3_PYTHON = (Get-Command python).Source
 ```
 
-`PYO3_PYTHON` 用来指定编译 Rust 扩展时使用的 Python，避免误用其他环境中的 Python。打开新终端时，需要重新激活虚拟环境，编译前再次设置该变量。
-
-### 3. 安装与运行
-
-**只使用命令行或 MCP 服务**
+**仅运行 CLI / MCP（无需 PySide6）：**
 
 ```bash
 python -m pip install --no-deps .
 python -m cli --help
 ```
 
-这会编译并安装 Rust 内核，无需安装 PySide6。之后就可以在项目目录下运行 CLI 或配置 MCP 服务。
-
-**需要开发桌面软件或运行完整测试**
+**桌面开发与完整测试环境：**
 
 ```bash
 python -m pip install "maturin>=1.15,<2" "PySide6>=6.6" pytest python-can
 python -m maturin develop --release
 python -c "import fast_blf_core as c; print(c.version(), c.__file__)"
-python -m cli --help
-```
-
-确认输出的内核版本正确，并且模块路径位于当前的 `.venv` 环境中。然后启动桌面软件。
-
-```bash
 python gui/main.py
 ```
 
-## AI 接入
-
-例如，你可以让 AI 找出电机温度超过 80 ℃ 的时间段、计算电池的最大放电功率，或者将故障前后几秒的波形整理成报告。
-
-项目提供两种接入方式。
-
-- **CLI + Skill** — 适合能够运行本地终端命令的 AI 助手。使用项目自带的 [fast-blf-analysis Skill](skills/fast-blf-analysis/SKILL.md)，让 AI 知道如何读取日志、查询信号、分析异常和导出报告。
-- **MCP** — 适合支持 MCP 的 AI 客户端。配置后，AI 可以直接调用项目提供的 5 个分析工具。具体步骤见 [MCP 配置](#mcp-配置与调用)。
-
-如果使用 Codex，可以将 `skills/fast-blf-analysis/` 整个目录复制到项目的 `.agents/skills/` 目录下。其他能够读取本地文件的 AI 助手也可以直接使用项目中的 `SKILL.md`。[Codex Skill 配置说明](https://developers.openai.com/codex/skills/)
-
-完成环境搭建后，可以试着发送以下问题。
-
-> 帮我分析 `fixtures/multi_channel.blf`，CAN 通道 1 的 DBC 使用 `fixtures/demo.dbc`。使用本项目的分析工具，找出车速 Spd 大于等于 3 km/h 且持续至少 1 秒的时间段，告诉我开始时间、结束时间、持续时间和最高车速，最后生成一份带事件标注的报告，保存到 `out/speed.html`。
-
-日志解码和计算都在本机运行。使用云端 AI 时，发送给 AI 的工具结果中可能包含日志路径、信号名称和分析数值。
-
-### 命令行使用示例
-
-源码中已经提供了 [测试日志和 DBC](fixtures/README.md)，可以直接用来练习。
-
-**第一步，查找车速信号**
-
-```bash
-python -m cli inspect --blf fixtures/multi_channel.blf --dbc 1:fixtures/demo.dbc --only-active --keyword Spd
-```
-
-**第二步，查看车速的最大值、最小值、平均值等统计数据**
-
-```bash
-python -m cli stats --blf fixtures/multi_channel.blf --dbc 1:fixtures/demo.dbc --signal ch1/VehSpd/Spd
-```
-
-**第三步，找出车速达到 3 km/h 并持续至少 1 秒的时段**
-
-```bash
-python -m cli find-events --blf fixtures/multi_channel.blf --dbc 1:fixtures/demo.dbc --condition "Spd >= 3" --min-duration 1
-```
-
-这份测试日志包含 500 个车速样本，平均车速为 2.495 km/h。上面的命令会找到一段符合条件的记录，开始于 3.00 s，结束于 4.99 s，持续 1.99 s，最高车速为 4.99 km/h。
-
-<details>
-<summary>更多命令示例</summary>
-
-将车速从 km/h 换算成 m/s。
-
-```bash
-python -m cli eval --blf fixtures/multi_channel.blf --dbc 1:fixtures/demo.dbc --expr "V / 3.6" --var V=Spd --unit m/s
-```
-
-查看 2.9 至 3.1 秒之间的波形，最多返回 8 组数据。
-
-```bash
-python -m cli slice --blf fixtures/multi_channel.blf --dbc 1:fixtures/demo.dbc --signal Spd --start 2.9 --end 3.1 --max-points 8
-```
-
-生成带事件标注的 HTML 报告。
-
-```bash
-python -m cli export-report --blf fixtures/multi_channel.blf --dbc 1:fixtures/demo.dbc --signal Spd --format html --output out/speed.html --annotation "3:4.99:Spd >= 3 km/h"
-```
-
-在浏览器中打开生成的 `out/speed.html` 即可查看报告。也可以把事件查询结果保存为 UTF-8 编码的 JSON 文件，再使用 `--annotations-json events.json` 批量添加标注。
-
-如果要导出 CSV 或 Parquet 文件，将 `--format` 改为 `csv` 或 `parquet`，并将 `--output` 改为输出目录。提供标题、结论或标注时，还会生成 `report_summary.json`。
-
-</details>
-
-使用自己的日志时，将上面命令中的文件路径换成实际路径即可。可以重复使用 `--blf` 添加多个日志文件，使用 `--dbc 通道号:文件路径` 为不同 CAN 通道指定 DBC。当前版本除 `inspect` 外，其他分析命令都要求提供 DBC。存在同名信号时，可以使用 `inspect` 返回的完整信号 `key`。
-
-时间参数默认使用相对于日志起点的秒数。CLI 返回 JSON（`schema_version: "1.0"`），方便脚本和 AI 读取。添加 `--pretty` 可以让输出更容易阅读。运行 `python -m cli <命令> --help` 查看具体参数。
-
-## MCP 配置与调用
-
-MCP 可以让 AI 客户端像使用其他工具一样，直接使用 Fast BLF Converter 的分析功能。项目自带 MCP 服务，通过本地进程的标准输入/输出（stdio）与 AI 客户端通信，无需另装 MCP SDK。
-
-### 1. 配置 MCP 服务
-
-先完成[从源码安装](#从源码安装)中的步骤，然后按照所用客户端选择一种配置方式。
-
-**Codex**
-
-将以下内容添加到 `~/.codex/config.toml` 中。
-
-```toml
-[mcp_servers.fast-blf-converter]
-command = "/path/to/fast-blf-converter/.venv/bin/python"
-args = ["-m", "cli.mcp_server"]
-cwd = "/path/to/fast-blf-converter"
-```
-
-**使用 JSON 配置文件的客户端**（支持 `mcpServers` 和 `cwd`）
-
-```json
-{
-  "mcpServers": {
-    "fast-blf-converter": {
-      "command": "/path/to/fast-blf-converter/.venv/bin/python",
-      "args": ["-m", "cli.mcp_server"],
-      "cwd": "/path/to/fast-blf-converter"
-    }
-  }
-}
-```
-
-将示例中的两处路径改为你实际存放项目的绝对路径。
-
-- `command` 是虚拟环境中的 Python 可执行文件。Windows 示例为 `C:/work/fast-blf-converter/.venv/Scripts/python.exe`。
-- `cwd` 是项目根目录。Windows 示例为 `C:/work/fast-blf-converter`。
-- `args` 用来启动项目中的 MCP 服务，保持示例写法即可。
-
-### 2. 查看工具列表
-
-保存配置后重新加载客户端。Codex 可以通过终端界面的 `/mcp` 查看连接状态。配置成功后，AI 就可以使用这 5 个工具。
-
-| 工具名称 | 功能 |
-| --- | --- |
-| `blf_inspect` | 查看日志时长、通道、报文和信号列表。 |
-| `blf_stats_eval` | 查询最大值、最小值、平均值等统计量，也可以进行公式计算。 |
-| `blf_find_events` | 查找符合条件的时间段，例如温度持续超限、状态变化。 |
-| `blf_slice` | 查看指定时间段的波形，将每个信号分成最多 200 个时间段，返回各段的最小值、最大值和平均值。 |
-| `blf_export_report` | 生成带事件标注的 HTML 报告，或导出 CSV / Parquet 文件。 |
-
-### 3. 试着让 AI 分析一份日志
-
-直接在 AI 对话框中发送上面 [AI 接入](#ai-接入) 的示例问题即可。AI 会根据问题选择合适的工具。
-
-如果正在开发 MCP 客户端，也可以用以下参数直接测试 `blf_find_events` 工具。
-
-```json
-{
-  "blf_paths": ["fixtures/multi_channel.blf"],
-  "dbc": ["1:fixtures/demo.dbc"],
-  "condition": "Spd >= 3",
-  "min_duration": 1
-}
-```
-
-正常情况下会返回一段符合条件的记录（`total_matched = 1`）。示例中的相对路径都是以 MCP 配置中的 `cwd` 为起点。
-
-<details>
-<summary>MCP 无法连接怎么办？</summary>
-
-可以先在项目根目录激活虚拟环境，再运行 `python -m cli.mcp_server`。服务启动后会等待客户端发送消息。
-
-- 如果提示 `No module named cli`，检查 MCP 配置中的 `cwd` 是否为 Fast BLF Converter 的源码目录。
-- 如果提示找不到 `fast_blf_core`，检查 `command` 使用的 Python 是否已经安装项目的 Rust 扩展。
-
-</details>
-
-完整的参数和调用方法见 [AI 与 MCP 使用指南](docs/AI_MCP_GUIDE.md)。Codex 的配置还可以参考 [官方 MCP 文档](https://developers.openai.com/codex/mcp/)。
-
-## 开发与测试
-
-项目使用 Rust 实现解码、计算和数据导出，通过 PyO3 提供 Python 接口。桌面界面基于 PySide6，CLI 和 MCP 也调用这套 Rust 内核。
-
-| 目录 | 主要内容 |
-| --- | --- |
-| [crates/fast_blf_core/](crates/fast_blf_core/) | Rust 内核，负责日志解析、DBC 解码、信号计算、波形缓存和导出。 |
-| [gui/](gui/) | 桌面界面，主窗口在 `main.py`，波形界面在 `plot_view.py`。 |
-| [cli/](cli/) | 命令行和 MCP 服务，入口分别为 `main.py` 和 `mcp_server.py`。 |
-| [tests/](tests/) | 自动化测试和验收脚本。 |
-| [fixtures/](fixtures/) | 用于测试的 BLF、DBC 等示例文件。 |
-
-修改 Python 代码后，重新启动程序即可查看效果。修改 Rust 内核后，需要在虚拟环境中再次执行 `python -m maturin develop --release`，让 Python 加载新编译的内核。
+在 macOS 本机开发中，也可使用 [`scripts/dev_install.sh`](scripts/dev_install.sh) 构建 release wheel、强制安装进 `.venv` 并校验扩展未链接 `libpython`。
 
 ### 运行测试
 
-先激活虚拟环境，并设置 `QT_QPA_PLATFORM=offscreen`，让界面测试可以在后台运行。macOS / Linux 使用 `export QT_QPA_PLATFORM=offscreen`，Windows PowerShell 使用 `$env:QT_QPA_PLATFORM = "offscreen"`。
+先激活 `.venv` 并设置离屏变量 `QT_QPA_PLATFORM=offscreen`（macOS / Linux 使用 `export QT_QPA_PLATFORM=offscreen`，Windows PowerShell 使用 `$env:QT_QPA_PLATFORM = "offscreen"`）：
 
 ```bash
 cargo test -p fast_blf_core -- --test-threads=1
 python -m pytest -q tests/
 python tests/acceptance.py
+python gui/main.py --selftest
+python gui/main.py --selftest-config
 python gui/main.py --selftest-plot
 ```
 
-Rust 测试中包含性能测试，串行运行可以减少多个用例同时执行对耗时的影响。GUI 测试集中运行较慢时，也可以按测试文件分别执行。只修改 AI 或 MCP 功能时，可以用 `python -m pytest -q tests/test_ai_mcp_server.py` 验证 MCP 调用。
+CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）按测试文件逐个运行 `pytest`，同时执行 `cargo deny check licenses`、`tests/acceptance.py` 与全部 5 项离屏自检（`--selftest`、`--selftest-deep`、`--selftest-config`、`--selftest-fill`、`--selftest-plot`）。
 
-<details>
-<summary>macOS 编译与测试常见问题</summary>
+### 构建与打包
 
-项目的 [.cargo/config.toml](.cargo/config.toml) 中包含开发机的 Anaconda 路径，按前面的步骤设置 `PYO3_PYTHON` 可以覆盖默认的 Python 路径。
+- **Windows 绿色便携包**：在项目根目录运行 [`build_windows_portable.bat`](build_windows_portable.bat)，通过 `packaging/FastBLFConverter.spec` 产出 `dist\FastBLFConverter\` 与 `dist\FastBLFConverter-portable.zip`。
+- **macOS `arm64` `.app` / `.dmg` 与双平台发布**：定义在 [`.github/workflows/build-windows.yml`](.github/workflows/build-windows.yml)，支持手动触发（`workflow_dispatch`）或推送 `v*` tag 自动构建发布。
 
-如果运行 Rust 测试时找不到 Python 动态库（`Library not loaded: @rpath/libpython…dylib`），将当前 Python 的动态库目录加入搜索路径后再试一次。
+### 目录说明
 
-```bash
-python_lib="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
-export DYLD_FALLBACK_LIBRARY_PATH="$python_lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
-cargo test -p fast_blf_core -- --test-threads=1
-```
+| 路径 | 职责 |
+| --- | --- |
+| [`crates/fast_blf_core/`](crates/fast_blf_core/) | Rust 内核：BLF / MDF3 / 外部台架表解析、DBC 解码、表达式引擎、波形缓存与 CSV/Parquet/XLSX 导出。 |
+| [`gui/`](gui/) | PySide6 桌面界面（`main.py`、`plot_view.py`、公式编辑器、外部台架数据面板、`.fbc` 会话与更新器）。 |
+| [`cli/`](cli/) | 无界面 CLI（`main.py`、`entrypoint.py`）、v1/v2 服务、Toolbox v1.0 与 stdio MCP 服务（`mcp_server.py`）。 |
+| [`packaging/`](packaging/) | PyInstaller 打包配置 `FastBLFConverter.spec`（`onedir` GUI + `fast-blf-cli`）与应用图标。 |
+| [`skills/fast-blf-analysis/`](skills/fast-blf-analysis/) | AI Agent 技能说明（`SKILL.md`）。 |
+| [`tests/`](tests/) 与 [`fixtures/`](fixtures/) | Rust / Python 自动化测试、端到端验收脚本与合成 BLF / DBC 样例。 |
 
-</details>
+## 许可证与第三方声明
 
-### 打包发布
+Fast BLF Converter 采用 [MIT 许可证](LICENSE)。桌面发行包与源码构建包含第三方开源组件，包括 PySide6 / shiboken6 / Qt（`LGPL-3.0-only`，动态链接，已排除仅 GPLv3 授权的 `QtVirtualKeyboard`）、Apache ECharts（`Apache-2.0`）、CPython（`PSF-2.0`）及宽松许可的 Rust crates。完整清单与许可文本请查阅 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [`LICENSES/`](LICENSES/) 目录。
 
-- Windows 绿色版使用 [build_windows_portable.bat](build_windows_portable.bat) 打包。
-- macOS 应用及 DMG 的构建方式见 [发布工作流](.github/workflows/build-windows.yml)。
-- Linux 的 Qt 系统依赖和自动测试流程见 [CI 工作流](.github/workflows/ci.yml)。
-
-## 第三方组件与许可
-
-Fast BLF Converter 本身采用 [MIT 许可证](LICENSE)。桌面发行包与源码构建依赖多个第三方开源组件，包括 PySide6 / shiboken6 / Qt 6.12（`LGPL-3.0-only`，动态链接，支持用户自行替换发行目录中的 Qt 动态库）、Apache ECharts 5.5.1（`Apache-2.0`）、CPython 3.12（`PSF-2.0`）、随包分发的系统库（`OpenSSL 3`、`zlib`、`bzip2`、`xz`）以及宽松许可的 Rust crates。
-
-完整的第三方组件清单、源码获取说明与许可全文请参阅 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [`LICENSES/`](LICENSES/) 目录。
-
-[Rust / Python 接口文档](docs/INTERFACE.md) · [MIT 许可证](LICENSE) · [第三方许可声明](THIRD_PARTY_NOTICES.md)
+[Rust / Python 接口文档](docs/INTERFACE.md) · [AI 与 MCP 使用指南](docs/AI_MCP_GUIDE.md) · [第三方许可声明](THIRD_PARTY_NOTICES.md)

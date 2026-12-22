@@ -7,7 +7,9 @@ Fast BLF Converter 提供一套完全无 GUI（无需 PySide6/显示器）的低
 
 ---
 
-## 1. 环境准备
+## 1. 环境准备与调用入口
+
+### 源码环境（macOS / Linux / Windows）
 
 确保项目虚拟环境（如 `.venv/bin/python`）已安装编译好的 `fast_blf_core` 扩展：
 
@@ -15,6 +17,13 @@ Fast BLF Converter 提供一套完全无 GUI（无需 PySide6/显示器）的低
 ./scripts/dev_install.sh release
 .venv/bin/python -m cli --help
 ```
+
+### V2.0.0 桌面发行包内置入口（免安装 Python）
+
+V2.0.0 桌面打包配置（`packaging/FastBLFConverter.spec`）在同一 `onedir` 目录中内置了无界面控制台入口 `fast-blf-cli`（与 GUI 共享 `fast_blf_core`，不单独发布 CLI-only 压缩包）：
+
+- Windows（解压 `FastBLFConverter-portable.zip` 后）：`fast-blf-cli.exe --help` / `fast-blf-cli.exe mcp`
+- macOS（`FastBLFConverter-macos-arm64.dmg` 内的 `.app`）：`/Applications/FastBLFConverter.app/Contents/MacOS/fast-blf-cli --help` / `... mcp`
 
 ---
 
@@ -34,17 +43,15 @@ Fast BLF Converter 提供一套完全无 GUI（无需 PySide6/显示器）的低
 
 ## 3. MCP Server 最小接入配置（stdio）
 
-`cli/mcp_server.py` 仅使用 Python 标准库实现标准 MCP JSON-RPC 2.0（newline-delimited stdio），零额外第三方依赖，直接复用上述 5 个服务函数并暴露同等 5 个工具：
+`cli/mcp_server.py` 仅使用 Python 标准库实现标准 MCP JSON-RPC 2.0（newline-delimited stdio），零额外第三方依赖，直接复用共享 CLI 服务并暴露 **15 个工具**：
 
-- `blf_inspect`
-- `blf_stats_eval`
-- `blf_find_events`
-- `blf_slice`
-- `blf_export_report`
+- **v1.0 兼容工具（5 个）**：`blf_inspect`、`blf_stats_eval`、`blf_find_events`、`blf_slice`、`blf_export_report`
+- **v2.0 组合原语（8 个）**：`inspect`、`filter`、`derive`、`aggregate`、`detect`、`render`（≤2 MiB 时附带 `image/png` 内容块）、`export`、`run`
+- **Toolbox v1.0（2 个）**：`toolbox_list`、`toolbox_run`
 
 ### 桌面端 MCP 客户端配置示例（Claude Desktop / Cursor / Codex 等）
 
-在客户端的 MCP 配置文件中添加：
+在客户端的 JSON 配置文件中添加（Codex 可在 `~/.codex/config.toml` 中使用 `[mcp_servers.fast-blf-converter]`）：
 
 ```json
 {
@@ -58,7 +65,7 @@ Fast BLF Converter 提供一套完全无 GUI（无需 PySide6/显示器）的低
 }
 ```
 
-> 也可使用 `"args": ["-m", "cli", "mcp"]` 启动同一 stdio 服务。Windows 环境下将 `command` 替换为 `.venv\\Scripts\\python.exe`。
+> 也可使用 `"args": ["-m", "cli", "mcp"]` 启动同一 stdio 服务；使用 V2.0.0 桌面包内置二进制时，可将 `command` 设为 `fast-blf-cli.exe`（Windows）或 `/Applications/FastBLFConverter.app/Contents/MacOS/fast-blf-cli`（macOS），`args` 设为 `["mcp"]`。Windows 源码环境将 `command` 替换为 `.venv\\Scripts\\python.exe`。
 
 ---
 
