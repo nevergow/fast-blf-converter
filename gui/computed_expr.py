@@ -566,10 +566,13 @@ def build_rust_spec_json(
 
 
 # --------------------------------------------------------------- 公式编辑器 --
-try:
-    from formula_dialog_v2 import ComputedSignalDialogV2 as _ComputedSignalDialogBase
-except ImportError:
-    from gui.formula_dialog_v2 import ComputedSignalDialogV2 as _ComputedSignalDialogBase
+if _HAS_QT:
+    try:
+        from formula_dialog_v2 import ComputedSignalDialogV2 as _ComputedSignalDialogBase
+    except ImportError:
+        from gui.formula_dialog_v2 import ComputedSignalDialogV2 as _ComputedSignalDialogBase
+else:
+    _ComputedSignalDialogBase = QDialog  # type: ignore[assignment,misc]
 
 
 class ComputedSignalDialog(_ComputedSignalDialogBase):

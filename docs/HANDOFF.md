@@ -210,4 +210,7 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
   - 测试：`tests/test_n9_toolbox.py`（2/2，全部通过 `toolbox_v1.schema.json` Draft 2020-12 校验及 CLI 一致性）。
 - **N10 v2 SKILL、MCP 及 Toolbox 统一适配**（接续 commit `4cd05f8`）：
   - 扩展 `cli/mcp_server.py` 保留 5 个 v1 兼容工具并新增 8 个 v2 工具 + `toolbox_list`/`toolbox_run`，直接调用共享服务并返回 `structuredContent`；`render` 在 ≤2 MiB 时附带 MCP `image/png` 块；更新 `skills/fast-blf-analysis/SKILL.md` 与 `docs/AI_MCP_GUIDE.md`。
-  - 测试：`tests/test_n10_v2_mcp_skill.py` + `test_ai_mcp_server.py` + `test_ai_skill_doc.py` + `test_n9_toolbox.py`（9/9）；下一步进入 **B1（打包完善）与 N11（阶段 B 完整交付门槛）**。
+  - 测试：`tests/test_n10_v2_mcp_skill.py` + `test_ai_mcp_server.py` + `test_ai_skill_doc.py` + `test_n9_toolbox.py`（9/9）。
+- **B1 打包完善与 N11 阶段 B 交付门槛**（接续 commit `0d2af30`）：
+  - 新增 `cli/entrypoint.py`，更新 `packaging/FastBLFConverter.spec` 在同一绿色 `onedir` `COLLECT` 中提供 `FastBLFConverter`（GUI）与 `fast-blf-cli`（console CLI / stdio MCP，排除 `PySide6`），随包携带 `skills/`、`docs/schemas/` 与 `docs/AI_MCP_GUIDE.md`，登记 macOS `.fbc` 文档类型；修复 `gui/computed_expr.py` 无 `PySide6` 环境下的导入守卫。
+  - 新增统一黄金门禁 `tests/test_n11_golden_gate.py`（2/2）；阶段 B 全量回归通过：Rust 208/208、Pytest 198/198、Acceptance 56/56、`--selftest` & `--selftest-plot`、`THIRD_PARTY_NOTICES.md --check` 全通过。**阶段 B 全部验收完成**，下一步进入 **阶段 C（C1–C5 多源台架数据导入与 `.fbc` 工程会话）**。

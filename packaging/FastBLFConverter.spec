@@ -43,6 +43,9 @@ a = Analysis(
         (str(ROOT / "gui" / "theme.qss"), "gui"),
         (str(ROOT / "gui" / "theme_light.qss"), "gui"),
         (str(ROOT / "gui" / "assets"), "gui/assets"),
+        (str(ROOT / "skills" / "fast-blf-analysis"), "skills/fast-blf-analysis"),
+        (str(ROOT / "docs" / "schemas"), "docs/schemas"),
+        (str(ROOT / "docs" / "AI_MCP_GUIDE.md"), "docs"),
         (str(ROOT / "LICENSE"), "."),
         (str(ROOT / "THIRD_PARTY_NOTICES.md"), "."),
         (str(ROOT / "LICENSES"), "LICENSES"),
@@ -104,6 +107,32 @@ a = Analysis(
         "plot_selected_list",
         "plot_selected_panel",
         "plot_style_drawer",
+        "cli",
+        "cli.main",
+        "cli.mcp_server",
+        "cli.schema",
+        "cli.session_core",
+        "cli.cmd_inspect",
+        "cli.cmd_stats",
+        "cli.cmd_events",
+        "cli.cmd_slice",
+        "cli.cmd_export",
+        "cli.v2_schema",
+        "cli.v2_context",
+        "cli.v2_session",
+        "cli.v2_expr_parse",
+        "cli.v2_inspect",
+        "cli.v2_filter",
+        "cli.v2_derive",
+        "cli.v2_variables",
+        "cli.v2_aggregate",
+        "cli.v2_detect",
+        "cli.v2_render",
+        "cli.v2_export",
+        "cli.v2_pipeline",
+        "cli.v2_service",
+        "cli.toolbox_mapping",
+        "cli.toolbox_service",
     ],
     hookspath=[],
     hooksconfig={},
@@ -204,6 +233,65 @@ a.datas = [entry for entry in a.datas if not _is_excluded_qt_entry(entry)]
 
 pyz = PYZ(a.pure)
 
+# ------------------------------------------------------ 无界面 CLI / MCP 控制台入口 (B1) --
+# 与 GUI 共享同一 onedir 目录与原生 fast_blf_core，独立 console=True 可执行体，
+# 便于在未安装 Python 的 Windows / macOS 环境直接调用 `fast-blf-cli --help` 或 `fast-blf-cli mcp`。
+cli_a = Analysis(
+    [str(ROOT / "cli" / "entrypoint.py")],
+    pathex=[str(ROOT)],
+    binaries=[],
+    datas=[],
+    hiddenimports=[
+        "fast_blf_core",
+        "cli",
+        "cli.main",
+        "cli.mcp_server",
+        "cli.schema",
+        "cli.session_core",
+        "cli.cmd_inspect",
+        "cli.cmd_stats",
+        "cli.cmd_events",
+        "cli.cmd_slice",
+        "cli.cmd_export",
+        "cli.v2_schema",
+        "cli.v2_context",
+        "cli.v2_session",
+        "cli.v2_expr_parse",
+        "cli.v2_inspect",
+        "cli.v2_filter",
+        "cli.v2_derive",
+        "cli.v2_variables",
+        "cli.v2_aggregate",
+        "cli.v2_detect",
+        "cli.v2_render",
+        "cli.v2_export",
+        "cli.v2_pipeline",
+        "cli.v2_service",
+        "cli.toolbox_mapping",
+        "cli.toolbox_service",
+        "gui.report_html",
+        "gui.signal_search",
+        "gui.computed_expr",
+        "gui.presets",
+    ],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[
+        "PySide6",
+        "tkinter",
+        "matplotlib",
+        "numpy",
+        "pandas",
+        "IPython",
+        "pytest",
+    ],
+    noarchive=False,
+)
+cli_a.binaries = [entry for entry in cli_a.binaries if not _is_excluded_qt_entry(entry)]
+cli_a.datas = [entry for entry in cli_a.datas if not _is_excluded_qt_entry(entry)]
+cli_pyz = PYZ(cli_a.pure)
+
 
 # ------------------------------------------------------------------ 图标与版本 --
 # Windows exe 用 icon.ico，macOS .app 用 icon.icns（均由 scripts/make_icons.py 随仓库提交）。
@@ -248,13 +336,37 @@ exe = EXE(
     icon=_EXE_ICON,  # Windows exe 图标；其他平台为 None（详见上面「图标」一节）
 )
 
+cli_exe = EXE(
+    cli_pyz,
+    cli_a.scripts,
+    [],
+    exclude_binaries=True,
+    name="fast-blf-cli",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=True,  # 控制台 CLI & stdio MCP 入口
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+    icon=_EXE_ICON,
+)
+
 
 # -------------------------------------------------------------------- 目录集 --
 # 只生成目录（COLLECT），不生成单文件；这正是 SPEC.md 要求的绿色 onedir 形态。
 coll = COLLECT(
     exe,
+    cli_exe,
     a.binaries,
+    cli_a.binaries,
+    a.zipfiles,
+    cli_a.zipfiles,
     a.datas,
+    cli_a.datas,
     strip=False,
     upx=False,
     upx_exclude=[],
@@ -275,6 +387,14 @@ if sys.platform == "darwin":
             "CFBundleVersion": _APP_VERSION,
             "NSHighResolutionCapable": True,
             "LSMinimumSystemVersion": "12.0",
+            "CFBundleDocumentTypes": [
+                {
+                    "CFBundleTypeName": "Fast BLF Converter Project",
+                    "CFBundleTypeExtensions": ["fbc"],
+                    "CFBundleTypeRole": "Editor",
+                    "CFBundleTypeIconFile": "icon.icns",
+                }
+            ],
         },
     )
 
@@ -293,6 +413,17 @@ def _copy_compliance_notices(target_dir: Path) -> None:
     src_licenses = ROOT / "LICENSES"
     if src_licenses.is_dir():
         shutil.copytree(src_licenses, target_dir / "LICENSES", dirs_exist_ok=True)
+    # 同步放置技能说明、Schema 与最小接入文档，免解压/免安装 Python 即可供 AI Agent 查阅
+    src_skills = ROOT / "skills"
+    if src_skills.is_dir():
+        shutil.copytree(src_skills, target_dir / "skills", dirs_exist_ok=True)
+    src_schemas = ROOT / "docs" / "schemas"
+    if src_schemas.is_dir():
+        shutil.copytree(src_schemas, target_dir / "docs" / "schemas", dirs_exist_ok=True)
+    src_guide = ROOT / "docs" / "AI_MCP_GUIDE.md"
+    if src_guide.is_file():
+        (target_dir / "docs").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_guide, target_dir / "docs" / "AI_MCP_GUIDE.md")
 
 
 _DIST_ROOT = Path(DISTPATH).resolve()  # noqa: F821 - PyInstaller 注入的全局变量
