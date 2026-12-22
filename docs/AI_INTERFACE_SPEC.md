@@ -285,3 +285,9 @@ MCP 只为七个原语和 `run` 声明同版本工具 schema，名称采用 `ins
 按依赖先完成安全基线、共享 v2 服务/schema 校验及桥接，再实现 inspect、filter/derive/aggregate/detect、render/export、run，最后接 MCP、SKILL 与 Toolbox。自 `65ec141` 起，Roadmap 中 4.1–4.7 已全部验收，v1 CLI、SKILL 和 stdio MCP 均已交付。阶段 A 实施 N1–N7 的 v2 共享底座，阶段 B 优先完成公式编辑器改版，随后接入 Toolbox、v2 SKILL/MCP 并完成独立发布。阶段 C 将进一步加入 Excel/CSV 外部数据源与 `.fbc` 工程会话，实施前需更新源身份、时间对齐与上下文交接的版本化 Schema。阶段 D 完成专业 Toolbox 插件。
 
 开发验收须基于同一合成日志与 DBC 黄金数据（含尖峰、同名信号、多个报文、枚举、零观测/缺失、非均匀采样及分离时间片段）。同一个 v2 请求经 CLI、MCP 与 Toolbox 的共享业务接口返回相同数据和错误，不同渲染/传输入口只差展示/内容块。逐原语验证入出参 Schema、函数和时间语义、截断/分页、源身份及过期引用、边界/失败/循环、管线依赖、跨入口一致性与无 GUI 运行。render 图内时间、图例、单位和尖峰必须可读；Parquet/CSV 的实际样本数、字段和时间窗进行原生验证，不依赖人工目测。保留 v1 CLI 与现有 GUI/内核的全量回归、离屏自检及目标平台打包门禁，依 [ROADMAP](ROADMAP.md) 按可验收切片提交。
+
+## 13. 阶段 C 扩展契约 · 外部台架数据与 `.fbc` 工程（v1.0）
+
+- **外部数据源规范键**：通过 Excel（`.xlsx`）或 CSV 导入的台架通道在共享会话中注册为 `ext/<source_id>/<col_slug>`，与 DBC 信号共享同一时间原点、公式引擎、统计/事件原语及极值金字塔，不依赖 DBC。
+- **时间偏移语义**：每个外部源持有独立标量偏移 `time_offset_s`（单位秒，正值表示外部时间戳向后平移：`t_aligned = t_raw + time_offset_s`），修改偏移仅重算该源时间映射及下游公式缓存，不修改原始数据文件，也不重解未变更的 BLF/外部文件。
+- **版本化 Schema**：声明式设备导入配方遵循 [`docs/schemas/external_recipe_v1.schema.json`](schemas/external_recipe_v1.schema.json)；`.fbc` 轻量化工程会话遵循 [`docs/schemas/fbc_project_v1.schema.json`](schemas/fbc_project_v1.schema.json)（不内嵌原始波形大数组）。

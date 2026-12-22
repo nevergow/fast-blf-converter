@@ -36,6 +36,7 @@ mod analysis;
 mod v2_ops;
 mod v2_analysis;
 mod v2_export;
+pub(crate) mod v2_external;
 mod perf_timing;
 use perf_timing::PerfTiming;
 mod viewport;
@@ -160,6 +161,8 @@ struct SessionState {
     signal_filters: HashMap<String, OutlierFilter>,
     /// v0.11：用户在会话内定义的计算信号（`calc/... -> ComputedSignalData`）。
     computed: HashMap<String, Arc<ComputedSignalData>>,
+    /// Stage C：外部台架 Excel/CSV 数据源（保留未偏移原始时间戳以便 O(N) 调整 Δt）。
+    external_sources: HashMap<String, v2_external::ExternalSourceState>,
     closed: bool,
 }
 
@@ -1892,6 +1895,7 @@ pub fn open_session_cancellable(
         view_error_first: None,
         signal_filters: HashMap::new(),
         computed: HashMap::new(),
+        external_sources: HashMap::new(),
         closed: false,
     };
 
@@ -2698,6 +2702,69 @@ impl PlotSession {
             catch_session_panic("v2_export_table", || inner.v2_export_table_impl(&json_owned))
         })?;
         out.to_pydict(py)
+    }
+
+    /// Stage C (C1/C2): Load an external Excel/CSV bench source directly into PlotSession in Rust.
+    pub fn load_external_source<'py>(
+        &self,
+        py: Python<'py>,
+        spec_json: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let json_owned = spec_json.to_string();
+        let inner = Arc::clone(&self.inner);
+        let val = py.detach(move || {
+            catch_session_panic("load_external_source", || inner.load_external_source_impl(&json_owned))
+        })?;
+        v2_external::json_value_to_py(py, &val)
+    }
+
+    /// Stage C (C3): Shift an external source's Δt in seconds without re-decoding disk or BLF cache.
+    pub fn set_external_offset<'py>(
+        &self,
+        py: Python<'py>,
+        source_id: &str,
+        new_offset_s: f64,
+    ) -> PyResult<Py<PyAny>> {
+        let sid = source_id.to_string();
+        let inner = Arc::clone(&self.inner);
+        let val = py.detach(move || {
+            catch_session_panic("set_external_offset", || {
+                inner.set_external_offset_impl(&sid, new_offset_s)
+            })
+        })?;
+        v2_external::json_value_to_py(py, &val)
+    }
+
+    /// Stage C (C1): Remove a previously loaded external source from this session.
+    pub fn remove_external_source(&self, py: Python<'_>, source_id: &str) -> PyResult<bool> {
+        let sid = source_id.to_string();
+        let inner = Arc::clone(&self.inner);
+        Ok(py.detach(move || {
+            catch_session_panic("remove_external_source", || {
+                inner.remove_external_source_impl(&sid)
+            })
+        })?)
+    }
+
+    /// Stage C (C3): Suggest candidate Δt offsets by matching slope edges between ref & external signals.
+    #[pyo3(signature = (ref_key, ext_key, slope_threshold=10.0, max_candidates=5))]
+    pub fn suggest_external_offset<'py>(
+        &self,
+        py: Python<'py>,
+        ref_key: &str,
+        ext_key: &str,
+        slope_threshold: f64,
+        max_candidates: usize,
+    ) -> PyResult<Py<PyAny>> {
+        let rk = ref_key.to_string();
+        let ek = ext_key.to_string();
+        let inner = Arc::clone(&self.inner);
+        let val = py.detach(move || {
+            catch_session_panic("suggest_external_offset", || {
+                inner.suggest_external_offset_impl(&rk, &ek, slope_threshold, max_candidates)
+            })
+        })?;
+        v2_external::json_value_to_py(py, &val)
     }
 
     pub fn close(&self) {
@@ -3537,6 +3604,7 @@ mod tests {
             view_error_first: None,
             signal_filters: HashMap::new(),
             computed: HashMap::new(),
+            external_sources: HashMap::new(),
             closed: false,
         };
         Arc::new(SessionInner {

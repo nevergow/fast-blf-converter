@@ -23,6 +23,7 @@ mod dbc_norm;
 mod decoder;
 mod error;
 mod exporter;
+pub mod external_table;
 mod fast_blf;
 pub mod frame_cache;
 pub mod mdf3;
@@ -2076,6 +2077,33 @@ pub fn regex_match_indices(pattern: &str, candidates: Vec<String>) -> PyResult<V
     Ok(matched)
 }
 
+/// Stage C (C1/C2): Inspect an external Excel (.xlsx) or CSV file in Rust (preview capped <= 50 rows).
+#[pyfunction]
+#[pyo3(signature = (path, sheet_name=None, max_preview_rows=50))]
+fn inspect_external_table<'py>(
+    py: Python<'py>,
+    path: &str,
+    sheet_name: Option<&str>,
+    max_preview_rows: usize,
+) -> PyResult<Py<PyAny>> {
+    let p = PathBuf::from(path);
+    let sh = sheet_name.map(|s| s.to_string());
+    let res = py.detach(move || {
+        external_table::inspect_external_table_impl(&p, sh.as_deref(), max_preview_rows)
+    }).map_err(PyErr::from)?;
+    let val = serde_json::to_value(&res)
+        .map_err(|e| PyErr::from(CoreError::export_internal(format!("序列化外部表预览失败：{e}"))))?;
+    plot_session::v2_external::json_value_to_py(py, &val)
+}
+
+/// Stage C (C1): Open an empty PlotSession (zero BLF files) for standalone external Excel/CSV analysis.
+#[pyfunction]
+fn open_empty_plot_session(py: Python<'_>, cache_dir: &str) -> PyResult<plot_session::PlotSession> {
+    let dir = PathBuf::from(cache_dir);
+    py.detach(move || plot_session::v2_external::open_empty_plot_session_impl(dir))
+        .map_err(PyErr::from)
+}
+
 #[pymodule]
 fn fast_blf_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // A6：模块初始化即安装 panic hook；log_path 未配置时只保留原 stderr 行为。
@@ -2086,6 +2114,8 @@ fn fast_blf_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(convert, m)?)?;
     m.add_function(wrap_pyfunction!(series_for_plot, m)?)?;
     m.add_function(wrap_pyfunction!(open_plot_session, m)?)?;
+    m.add_function(wrap_pyfunction!(open_empty_plot_session, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect_external_table, m)?)?;
     m.add_function(wrap_pyfunction!(compute_source_identity, m)?)?;
     m.add_function(wrap_pyfunction!(regex_match_indices, m)?)?;
     m.add_class::<decoder::cancel::CancelToken>()?;

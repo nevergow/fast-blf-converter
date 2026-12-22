@@ -170,3 +170,7 @@ Toolbox 可以先独立作为 headless 接口实施、测试后再接 GUI 面板
 | 三入口一致性 | 同一映射、上下文和参数的算子调用得到相同的业务结果及错误，用户当前 GUI 编排与已发布功能通过回归 |
 
 先实现标准角色、mapping 校验及共用算子协议，使用合成数据与一个通用测试算子完成端到端验证。具体电池业务 UI 与业务算法随后在独立需求中定义。
+
+## 7. 阶段 C 外部数据源兼容说明
+
+当通过台架 Excel/CSV 导入外部信号（规范 key 形如 `ext/<source_id>/<col_slug>`）时，Toolbox `mapping.json` 可直接将标准角色绑定到对应外部信号 key（无需 DBC），继续遵循 `standard_value = sign * (decoded_physical_value * factor + offset)`、`charge_positive` 方向约定与人工复核门禁；其时间轴由共享会话按 `origin_unix_s` 与 `time_offset_s` 统一对齐后进入纯计算算子。

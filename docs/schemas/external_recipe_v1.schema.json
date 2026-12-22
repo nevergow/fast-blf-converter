@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "External Bench Table Import Recipe v1.0",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "id",
+    "name",
+    "file_kind",
+    "header_row",
+    "header_fingerprint",
+    "cleaning",
+    "time_config",
+    "columns"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9._-]+$" },
+    "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "description": { "type": "string", "maxLength": 512 },
+    "file_kind": { "enum": ["xlsx", "csv"] },
+    "sheet_name": { "type": ["string", "null"], "maxLength": 128 },
+    "encoding": { "type": "string", "enum": ["auto", "utf-8", "utf-8-sig", "gb18030"], "default": "auto" },
+    "delimiter": { "type": "string", "enum": ["auto", ",", "\t", ";"], "default": "auto" },
+    "header_row": { "type": "integer", "minimum": 0, "maximum": 1000 },
+    "data_start_row": { "type": "integer", "minimum": 0, "maximum": 1000 },
+    "header_fingerprint": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "header_columns": {
+      "type": "array",
+      "items": { "type": "string", "maxLength": 256 },
+      "maxItems": 512
+    },
+    "cleaning": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "strip_backticks": { "type": "boolean", "default": true },
+        "strip_quotes": { "type": "boolean", "default": true },
+        "strip_whitespace": { "type": "boolean", "default": true },
+        "skip_empty_rows": { "type": "boolean", "default": true },
+        "comment_prefixes": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 16 },
+          "maxItems": 16
+        }
+      }
+    },
+    "time_config": {
+      "type": "object",
+      "required": ["col_index", "format"],
+      "additionalProperties": false,
+      "properties": {
+        "col_index": { "type": "integer", "minimum": 0, "maximum": 512 },
+        "date_col_index": { "type": ["integer", "null"], "minimum": 0, "maximum": 512 },
+        "format": {
+          "enum": [
+            "auto",
+            "iso",
+            "slash_ymd",
+            "compact_ymd",
+            "excel_serial_1900",
+            "excel_serial_1904",
+            "unix_s",
+            "unix_ms",
+            "unix_us",
+            "relative_s",
+            "relative_ms"
+          ]
+        },
+        "timezone_offset_s": { "type": "integer", "minimum": -50400, "maximum": 50400, "default": 0 },
+        "default_offset_strategy": { "enum": ["manual", "absolute_origin", "edge_suggest"], "default": "absolute_origin" }
+      }
+    },
+    "columns": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "required": ["index", "name", "unit"],
+        "additionalProperties": false,
+        "properties": {
+          "index": { "type": "integer", "minimum": 0, "maximum": 512 },
+          "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "unit": { "type": "string", "maxLength": 64 }
+        }
+      }
+    }
+  }
+}

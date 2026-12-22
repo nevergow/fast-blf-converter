@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Fast BLF Converter Project Session (.fbc) v1.0",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "created_at",
+    "updated_at",
+    "blf_sources",
+    "dbc_by_channel",
+    "external_sources",
+    "computed_signals",
+    "variables",
+    "reference_lines",
+    "view_state"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "app_version": { "type": "string", "maxLength": 32 },
+    "name": { "type": "string", "maxLength": 256 },
+    "created_at": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "updated_at": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "blf_sources": {
+      "type": "array",
+      "maxItems": 128,
+      "items": {
+        "type": "object",
+        "required": ["path"],
+        "additionalProperties": false,
+        "properties": {
+          "path": { "type": "string", "minLength": 1, "maxLength": 4096 },
+          "is_relative": { "type": "boolean" },
+          "sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+          "size_bytes": { "type": ["integer", "null"], "minimum": 0 }
+        }
+      }
+    },
+    "dbc_by_channel": {
+      "type": "object",
+      "maxProperties": 64,
+      "additionalProperties": {
+        "type": "object",
+        "required": ["path"],
+        "additionalProperties": false,
+        "properties": {
+          "path": { "type": "string", "minLength": 1, "maxLength": 4096 },
+          "is_relative": { "type": "boolean" },
+          "sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" }
+        }
+      }
+    },
+    "external_sources": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "required": ["source_id", "path", "recipe"],
+        "additionalProperties": false,
+        "properties": {
+          "source_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "path": { "type": "string", "minLength": 1, "maxLength": 4096 },
+          "is_relative": { "type": "boolean" },
+          "sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+          "size_bytes": { "type": ["integer", "null"], "minimum": 0 },
+          "sheet_name": { "type": ["string", "null"], "maxLength": 128 },
+          "origin_unix_s": { "type": ["number", "null"] },
+          "time_offset_s": { "type": "number", "default": 0 },
+          "recipe": { "type": "object" }
+        }
+      }
+    },
+    "mapping_snapshot": {
+      "type": ["object", "null"],
+      "properties": {
+        "source_path": { "type": ["string", "null"], "maxLength": 4096 },
+        "mapping": { "type": ["object", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "computed_signals": {
+      "type": "array",
+      "maxItems": 256,
+      "items": { "type": "object" }
+    },
+    "variables": {
+      "type": "array",
+      "maxItems": 256,
+      "items": { "type": "object" }
+    },
+    "reference_lines": {
+      "type": "array",
+      "maxItems": 256,
+      "items": { "type": "object" }
+    },
+    "view_state": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "selected_order": { "type": "array", "items": { "type": "string" } },
+        "hidden_keys": { "type": "array", "items": { "type": "string" } },
+        "view_mode": { "type": "string" },
+        "time_format": { "type": "string" },
+        "lane_heights": { "type": "object" },
+        "x_range": { "type": ["array", "null"] },
+        "cursors": { "type": "object" },
+        "tabs": { "type": "array" },
+        "active_tab": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}
