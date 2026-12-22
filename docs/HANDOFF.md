@@ -207,4 +207,7 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
   - 测试：`tests/test_n8_formula_editor.py` + `test_export_formula.py` + `test_plot_formula_actions.py` + `test_v011_features.py`（18/18）、`--selftest` & `--selftest-plot` 全通过。
 - **N9 极简 Toolbox 插件骨架**（接续 commit `67b8fd7`）：
   - 新增 `cli/toolbox_mapping.py`（`mapping.json` v1.0 完整校验、DBC SHA-256 指纹比对、单位/方向与 `review_required` 门禁、独立目录原子持久化与草稿生成）与 `cli/toolbox_service.py`（静态可信注册表、只读 `ToolboxDataContext`、通用算子 `analysis.role_range` 与 `analysis.current_summary`），接入 `cli/main.py`（`toolbox list` / `toolbox run`）。
-  - 测试：`tests/test_n9_toolbox.py`（2/2，全部通过 `toolbox_v1.schema.json` Draft 2020-12 校验及 CLI 一致性）；下一步进入 **N10（v2 SKILL、MCP 及 Toolbox 统一适配）**。
+  - 测试：`tests/test_n9_toolbox.py`（2/2，全部通过 `toolbox_v1.schema.json` Draft 2020-12 校验及 CLI 一致性）。
+- **N10 v2 SKILL、MCP 及 Toolbox 统一适配**（接续 commit `4cd05f8`）：
+  - 扩展 `cli/mcp_server.py` 保留 5 个 v1 兼容工具并新增 8 个 v2 工具 + `toolbox_list`/`toolbox_run`，直接调用共享服务并返回 `structuredContent`；`render` 在 ≤2 MiB 时附带 MCP `image/png` 块；更新 `skills/fast-blf-analysis/SKILL.md` 与 `docs/AI_MCP_GUIDE.md`。
+  - 测试：`tests/test_n10_v2_mcp_skill.py` + `test_ai_mcp_server.py` + `test_ai_skill_doc.py` + `test_n9_toolbox.py`（9/9）；下一步进入 **B1（打包完善）与 N11（阶段 B 完整交付门槛）**。

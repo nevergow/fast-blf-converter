@@ -8,8 +8,10 @@ Design principles:
 """
 from __future__ import annotations
 
+import base64
 import json
 import sys
+from pathlib import Path
 from typing import Any, TextIO
 
 import fast_blf_core as core
@@ -30,6 +32,10 @@ from cli.schema import (
     dumps_compact,
     loads_bounded,
 )
+from cli.toolbox_service import invoke_toolbox, list_toolbox_plugins
+from cli.v2_render import TARGET_PNG_BYTES
+from cli.v2_schema import SCHEMA_VERSION_V2, v2_error_payload
+from cli.v2_service import execute_v2_request
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "fast-blf-converter"
@@ -116,7 +122,7 @@ def _normalize_annotations(raw: Any) -> list[dict[str, Any]]:
     raise CliError(ERR_BAD_ARGS, "Parameter annotations must be an array or JSON string")
 
 
-TOOL_DEFINITIONS: list[dict[str, Any]] = [
+V1_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "blf_inspect",
         "description": (
@@ -286,6 +292,115 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
 ]
 
+_V2_CONTEXT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": "v2.0 Context: either {source: {blf_paths, dbc_by_channel}} or {ref: {id, path}}, with optional window.",
+}
+
+
+def _v2_tool_def(name: str, desc: str) -> dict[str, Any]:
+    return {
+        "name": name,
+        "description": desc,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "schema_version": {"type": "string", "enum": [SCHEMA_VERSION_V2], "default": SCHEMA_VERSION_V2},
+                "context": _V2_CONTEXT_SCHEMA,
+                "params": {"type": "object", "description": f"v2.0 {name} params object per ai_interface_v2.schema.json."},
+                "workspace": {"type": "string", "description": "Optional authorized workspace directory for context manifests & artifacts."},
+            },
+            "required": ["context", "params"],
+        },
+    }
+
+
+V2_TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    _v2_tool_def(
+        "inspect",
+        "[v2.0] Low-token overview, digit-folded directory, and filtered signal catalog (full DBC + observed, on-demand fields).",
+    ),
+    _v2_tool_def(
+        "filter",
+        "[v2.0] Filter exact time segments in Rust using declarative AST conditions & windows; persists full context_ref.",
+    ),
+    _v2_tool_def(
+        "derive",
+        "[v2.0] Derive named computed signals via Excel-like declarative v2 pure functions and persist context_ref.",
+    ),
+    _v2_tool_def(
+        "aggregate",
+        "[v2.0] Exact Rust scalar/grouped statistics (min/max/mean/std/quantile/trapz/duration_where/argmin/argmax, time_bucket/enum group_by).",
+    ),
+    _v2_tool_def(
+        "detect",
+        "[v2.0] Exact Rust event detection (threshold duration, state_change with DBC enum labels, and slope/edge detection).",
+    ),
+    {
+        "name": "render",
+        "description": (
+            "[v2.0] Headless zero-Qt PNG chart renderer reusing min/max pyramids to preserve single-frame spikes. "
+            "Returns JSON metadata plus PNG image content block when <= 2 MiB."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "schema_version": {"type": "string", "enum": [SCHEMA_VERSION_V2], "default": SCHEMA_VERSION_V2},
+                "context": _V2_CONTEXT_SCHEMA,
+                "params": {"type": "object", "description": "v2.0 RenderParams per ai_interface_v2.schema.json."},
+                "workspace": {"type": "string"},
+                "include_image": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Attach MCP image content block (image/png) alongside JSON metadata when PNG <= 2 MiB.",
+                },
+            },
+            "required": ["context", "params"],
+        },
+    },
+    _v2_tool_def(
+        "export",
+        "[v2.0] Multi-format delivery: compact summary, bounded min/max envelope, exact Parquet/CSV subset, or offline HTML report.",
+    ),
+    _v2_tool_def(
+        "run",
+        "[v2.0] Execute a 1..16 step JSON DSL pipeline in a single shared Rust/Polars PlotSession with typed dependency checks.",
+    ),
+]
+
+TOOLBOX_TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "name": "toolbox_list",
+        "description": "[Toolbox v1.0] List registered trusted Toolbox calculation plugins, required roles, and parameter schemas.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+        },
+    },
+    {
+        "name": "toolbox_run",
+        "description": "[Toolbox v1.0] Invoke a registered trusted Toolbox plugin on a validated mapping.json and v2 context_ref.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "schema_version": {"type": "string", "enum": ["1.0"], "default": "1.0"},
+                "plugin_id": {"type": "string", "description": "Registered plugin ID from toolbox_list."},
+                "context_ref": {"type": "object", "description": "Persisted v2 context_ref {id, path}."},
+                "mapping": {"type": "object", "description": "Validated Toolbox v1.0 mapping.json object."},
+                "parameters": {"type": "object", "description": "Plugin-specific typed parameters."},
+            },
+            "required": ["plugin_id", "context_ref", "mapping", "parameters"],
+        },
+    },
+]
+
+TOOL_DEFINITIONS: list[dict[str, Any]] = (
+    V1_TOOL_DEFINITIONS + V2_TOOL_DEFINITIONS + TOOLBOX_TOOL_DEFINITIONS
+)
+_V2_TOOL_NAMES = {t["name"] for t in V2_TOOL_DEFINITIONS}
+_TOOLBOX_TOOL_NAMES = {t["name"] for t in TOOLBOX_TOOL_DEFINITIONS}
+
 
 def dispatch_tool(name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
     """Thin adapter delegating each MCP tool directly to the shared CLI service functions."""
@@ -356,6 +471,27 @@ def dispatch_tool(name: str, arguments: dict[str, Any] | None = None) -> dict[st
             resample_hz=_as_opt_float(args.get("resample_hz"), "resample_hz"),
             split_by_message=bool(args.get("split_by_message", True)),
         )
+    if name in _V2_TOOL_NAMES:
+        req: dict[str, Any] = {
+            "schema_version": str(args.get("schema_version") or SCHEMA_VERSION_V2),
+            "command": name,
+            "context": args.get("context"),
+            "params": args.get("params") if args.get("params") is not None else {},
+        }
+        if args.get("workspace"):
+            req["workspace"] = str(args["workspace"])
+        return execute_v2_request(req)
+    if name == "toolbox_list":
+        return {"schema_version": "1.0", "plugins": list_toolbox_plugins()}
+    if name == "toolbox_run":
+        tb_req = {
+            "schema_version": str(args.get("schema_version") or "1.0"),
+            "plugin_id": args.get("plugin_id"),
+            "context_ref": args.get("context_ref"),
+            "mapping": args.get("mapping"),
+            "parameters": args.get("parameters") if args.get("parameters") is not None else {},
+        }
+        return invoke_toolbox(tb_req)
     raise CliError(ERR_BAD_ARGS, f"Unknown MCP tool: {name!r}")
 
 
@@ -403,19 +539,43 @@ def handle_jsonrpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
         tool_args = params.get("arguments")
         if tool_args is not None and not isinstance(tool_args, dict):
             return _rpc_err(req_id, -32602, "Tool arguments must be a JSON object")
+        is_v2_tool = tool_name in _V2_TOOL_NAMES
         try:
             payload = dispatch_tool(tool_name, tool_args or {})
-            is_error = not bool(payload.get("ok"))
+            is_error = payload.get("ok") is False
         except CliError as exc:
-            payload = exc.to_payload(command=tool_name)
+            payload = v2_error_payload(exc, command=tool_name) if is_v2_tool else exc.to_payload(command=tool_name)
             is_error = True
         except Exception as exc:  # noqa: BLE001
-            payload = CliError(ERR_INTERNAL, str(exc)).to_payload(command=tool_name)
+            err = CliError(ERR_INTERNAL, str(exc))
+            payload = v2_error_payload(err, command=tool_name) if is_v2_tool else err.to_payload(command=tool_name)
             is_error = True
+
+        content: list[dict[str, Any]] = [{"type": "text", "text": dumps_compact(payload)}]
+        # Per AI_INTERFACE_SPEC.md §11.2: append PNG image content block for successful `render` when <= 2 MiB
+        if (
+            not is_error
+            and tool_name == "render"
+            and bool((tool_args or {}).get("include_image", True))
+        ):
+            art = ((payload.get("data") or {}).get("artifact") or {})
+            png_path = Path(str(art.get("path") or ""))
+            if png_path.is_file():
+                raw_png = png_path.read_bytes()
+                if len(raw_png) <= TARGET_PNG_BYTES:
+                    content.append(
+                        {
+                            "type": "image",
+                            "data": base64.b64encode(raw_png).decode("ascii"),
+                            "mimeType": "image/png",
+                        }
+                    )
+
         return _rpc_ok(
             req_id,
             {
-                "content": [{"type": "text", "text": dumps_compact(payload)}],
+                "content": content,
+                "structuredContent": payload,
                 "isError": is_error,
             },
         )

@@ -3,7 +3,7 @@
 Fast BLF Converter 提供一套完全无 GUI（无需 PySide6/显示器）的低 Token CAN/BLF/INCA 分析接口，所有解码、统计、公式求值、事件扫描与极值包络抽稀均在原生 Rust 内核（`fast_blf_core`）中完成。
 
 - **外部 Agent 技能说明（推荐挂载）**：[skills/fast-blf-analysis/SKILL.md](../skills/fast-blf-analysis/SKILL.md)
-- **接口与下一版本规划**：本指南覆盖当前已验收的 **v1 兼容入口**（`schema_version: "1.0"`）；底层服务与 MCP 转发边界保持统一，供后续 v2 规范（[AI_INTERFACE_SPEC.md](AI_INTERFACE_SPEC.md)）平滑演进。
+- **接口版本**：同时支持 **v2.0 组合原语与 Toolbox v1.0**（[AI_INTERFACE_SPEC.md](AI_INTERFACE_SPEC.md) / [TOOLBOX_DEV.md](TOOLBOX_DEV.md)）以及已验收的 **v1.0 兼容入口**（`schema_version: "1.0"`）。底层服务、CLI 与 MCP 共用同一实现。
 
 ---
 

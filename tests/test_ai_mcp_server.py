@@ -13,7 +13,9 @@ from test_dbc_enum_session import PLAIN, STANDARD
 
 
 def test_mcp_tool_definitions_schema_and_names():
-    names = [t["name"] for t in TOOL_DEFINITIONS]
+    from cli.mcp_server import V1_TOOL_DEFINITIONS
+
+    names = [t["name"] for t in V1_TOOL_DEFINITIONS]
     assert names == [
         "blf_inspect",
         "blf_stats_eval",
@@ -21,7 +23,10 @@ def test_mcp_tool_definitions_schema_and_names():
         "blf_slice",
         "blf_export_report",
     ]
-    for tool in TOOL_DEFINITIONS:
+    all_names = [t["name"] for t in TOOL_DEFINITIONS]
+    for n in names:
+        assert n in all_names
+    for tool in V1_TOOL_DEFINITIONS:
         assert tool["description"].strip()
         schema = tool["inputSchema"]
         assert schema["type"] == "object"

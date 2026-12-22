@@ -153,3 +153,43 @@ When connected via the Fast BLF Converter MCP Server (`python -m cli.mcp_server`
 | Threshold & state-change events | `python -m cli find-events` | `blf_find_events` |
 | Bounded min/max envelope | `python -m cli slice` | `blf_slice` |
 | HTML / Parquet / CSV report | `python -m cli export-report` | `blf_export_report` |
+
+---
+
+## v2.0 Composable Primitives, Pipeline (`run`), and Toolbox Workflow
+
+For complex multi-step analysis, multi-segment filtering, Excel-like derived formulas, grouped exact aggregation, visual spike screening, and standardized Toolbox plugins, prefer the **v2.0 contract** (`schema_version: "2.0"`, authoritative schema: `docs/schemas/ai_interface_v2.schema.json` and `docs/schemas/toolbox_v1.schema.json`).
+
+### Fixed v2.0 Low-Token Workflow
+
+1. **`inspect` (`--schema-version 2.0`)** — Start with no filters to inspect the file overview and digit-folded directory (`CellV_{N}`), then filter with `--has-data`, `--query`, `--glob`, `--regex`, `--message`, and request `--fields` on demand (`limit` default 30, max 200).
+2. **`render` (only when visual screening helps)** — Generate a zero-Qt offscreen PNG (default 1200×600) using Rust min/max pyramids so single-frame spikes stay visible. Over MCP, `render` attaches an `image/png` content block alongside JSON metadata (when ≤ 2 MiB).
+3. **`filter` → `derive` → `aggregate` / `detect` (or single-session `run`)** —
+   - `filter`: narrow exact `[start, end)` time segments using declarative AST/conditions (supports DBC enum text labels) and persist `context_ref`.
+   - `derive`: build named computed variables (math, `if`/`ifs`/`fillna`, `shift`/`diff`/`rate`/`cumsum`/`cumtrapz`/`lowpass`/`delay`, `rolling_*`, `row_*` wildcards).
+   - `aggregate`: exact `min`/`max`/`mean`/`std`/`quantile`/`trapz`/`duration_where`/`argmin`/`argmax` with optional `group_by` (`time_bucket` or `enum`).
+   - `detect`: exact `threshold`, `state_change`, and `edge` (slope) events.
+   - **`run` / `pipeline`**: combine 1..16 steps in a single shared Rust `PlotSession` (`input_from`, `annotations_from`, `summary_from`) to avoid round trips.
+4. **`export`** — Deliver `summary`, `envelope` (default 80 buckets), exact `parquet`/`csv` subsets (preferred for downstream modeling), or self-contained `html` reports.
+5. **Toolbox (`toolbox list` / `toolbox run` / MCP `toolbox_list` / `toolbox_run`)** — Run trusted registered operators on validated `mapping.json` (DBC SHA-256 fingerprints, canonical units, `charge_positive` current sign flip, and mandatory manual review for uncertain bindings).
+
+### v2.0 & Toolbox CLI / MCP Mapping
+
+| Operation | CLI (`--schema-version 2.0` / `--request`) | MCP Tool Name |
+|---|---|---|
+| Directory & signal discovery | `python -m cli inspect --schema-version 2.0` | `inspect` |
+| Exact segment filtering | `python -m cli filter` | `filter` |
+| Declarative derived signals | `python -m cli derive` | `derive` |
+| Exact scalar & grouped stats | `python -m cli aggregate` | `aggregate` |
+| Threshold / state / edge events | `python -m cli detect` | `detect` |
+| Zero-Qt offscreen PNG screening | `python -m cli render` | `render` |
+| Summary / envelope / Parquet / CSV / HTML | `python -m cli export` | `export` |
+| Single-session multi-step pipeline | `python -m cli run --request pipe.json` | `run` |
+| List / run Toolbox operators | `python -m cli toolbox list` / `toolbox run` | `toolbox_list` / `toolbox_run` |
+
+### Error Recovery Rules
+
+- `STALE_CONTEXT` (exit 11): source files or DBC changed since `context_ref` was created — re-run `inspect` / `filter`.
+- `LIMIT_EXCEEDED` (exit 10): narrow time window, tighten filters, reduce `return_steps`, or raise `max_rows` explicitly.
+- `DEPENDENCY_ERROR` (exit 12): fix forward/unknown/mismatched `input_from`, `annotations_from`, or `summary_from` step references.
+- Never pass arbitrary Python scripts, shell expressions, or raw million-row arrays into tool arguments or chat context.
