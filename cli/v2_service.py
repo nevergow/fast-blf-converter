@@ -26,6 +26,7 @@ from cli.v2_detect import run_v2_detect
 from cli.v2_export import run_v2_export
 from cli.v2_filter import run_v2_filter
 from cli.v2_inspect import run_v2_inspect
+from cli.v2_pipeline import run_v2_pipeline
 from cli.v2_render import run_v2_render
 from cli.v2_schema import (
     SCHEMA_VERSION_V2,
@@ -93,6 +94,8 @@ def execute_v2_request(request: dict[str, Any]) -> dict[str, Any]:
         return run_v2_render(resolved, params, workspace=workspace)
     if cmd == "export":
         return run_v2_export(resolved, params)
+    if cmd == "run":
+        return run_v2_pipeline(resolved, params, workspace=workspace)
 
     raise CliError(
         ERR_UNSUPPORTED,

@@ -408,6 +408,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_v2exp.add_argument("--end", default=None)
     p_v2exp.add_argument("--time-format", default="relative_s", choices=["relative_s", "relative_ms", "unix_s", "absolute"])
 
+    p_run = sub.add_parser(
+        "run",
+        aliases=["pipeline"],
+        help="[v2.0] Execute a multi-step JSON DSL pipeline in a single shared PlotSession.",
+    )
+    _add_v2_envelope_args(p_run, default_version="2.0")
+
     sub.add_parser(
         "mcp",
         help="Start the stdlib JSON-RPC 2.0 MCP server over stdio.",
@@ -922,6 +929,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif cmd == "export":
             req = _build_v2_export_request(args)
             payload = execute_v2_request(req)
+        elif cmd in ("run", "pipeline"):
+            if not args.request:
+                raise CliError(ERR_BAD_ARGS, "run/pipeline requires --request <path-or-stdin>")
+            req = load_v2_request_json(args.request)
+            if req.get("command") not in ("run", "pipeline"):
+                raise CliError(
+                    ERR_BAD_ARGS,
+                    f"Request command mismatch: expected 'run', got {req.get('command')!r}",
+                )
+            if args.workspace and "workspace" not in req:
+                req["workspace"] = args.workspace
+            payload = execute_v2_request(req)
         elif cmd in ("stats", "eval"):
             payload = run_stats_or_eval(
                 command=cmd,
@@ -984,12 +1003,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write(dumps_compact(payload, pretty=pretty) + "\n")
         return 0
     except CliError as exc:
-        err_payload = v2_error_payload(exc, command=cmd) if use_v2 else exc.to_payload(command=cmd)
+        err_cmd = "run" if cmd == "pipeline" else cmd
+        err_payload = v2_error_payload(exc, command=err_cmd) if use_v2 else exc.to_payload(command=cmd)
         sys.stdout.write(dumps_compact(err_payload, pretty=pretty) + "\n")
         return exc.exit_code
     except Exception as exc:  # noqa: BLE001
         err = CliError(ERR_INTERNAL, str(exc))
-        err_payload = v2_error_payload(err, command=cmd) if use_v2 else err.to_payload(command=cmd)
+        err_cmd = "run" if cmd == "pipeline" else cmd
+        err_payload = v2_error_payload(err, command=err_cmd) if use_v2 else err.to_payload(command=cmd)
         sys.stdout.write(dumps_compact(err_payload, pretty=pretty) + "\n")
         return err.exit_code
 

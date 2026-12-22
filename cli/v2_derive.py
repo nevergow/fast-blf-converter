@@ -160,7 +160,8 @@ def run_v2_derive(
     *,
     workspace: str | None = None,
     session_tuple: tuple[Any, dict[str, Any], dict[str, Any]] | None = None,
-) -> dict[str, Any]:
+    return_combined_derived: bool = False,
+) -> Any:
     """Execute v2.0 `derive` in Rust, register computed signals, and persist ContextManifest."""
     defs = _validate_derive_params(params)
 
@@ -295,7 +296,10 @@ def run_v2_derive(
             returned=len(out_signals),
             truncated=False,
         )
-        return enforce_response_budget(payload, items_path=None)
+        enforced = enforce_response_budget(payload, items_path=None)
+        if return_combined_derived:
+            return enforced, combined_derived
+        return enforced
 
     if session_tuple is not None:
         return _exec(*session_tuple)

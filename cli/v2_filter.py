@@ -82,7 +82,8 @@ def run_v2_filter(
     *,
     workspace: str | None = None,
     session_tuple: tuple[Any, dict[str, Any], dict[str, Any]] | None = None,
-) -> dict[str, Any]:
+    return_full_segments: bool = False,
+) -> Any:
     """Execute v2.0 `filter` in Rust, persist full selection manifest, and return paged segments."""
     cfg = _validate_filter_params(params)
 
@@ -173,7 +174,10 @@ def run_v2_filter(
             returned=len(page),
             truncated=truncated,
         )
-        return enforce_response_budget(payload, items_path=("data", "segments"))
+        enforced = enforce_response_budget(payload, items_path=("data", "segments"))
+        if return_full_segments:
+            return enforced, all_segments
+        return enforced
 
     if session_tuple is not None:
         return _exec(*session_tuple)
