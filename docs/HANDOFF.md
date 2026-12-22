@@ -170,3 +170,6 @@ HOME=/Users/wuzeqin CFFIXED_USER_HOME=/Users/wuzeqin .venv/bin/python tmp/goal-v
 - **U3 弹出的框全部支持调整大小**（接续 commit `671ded0`）：
   - `gui/platform_polish.py` 新增 `FramelessResizeController` 与 `_CornerResizeGrip`（八方向边缘缩放 + 右下角拖拽手柄）；接入 `ViewRefFloatingWindow`、`CurveStylePopover`、`ViewStylePopover` 并记住用户缩放尺寸；解除 `AboutDialog`、`ExportProgressDialog` 固定宽度/最大宽度限制并为关键对话框开启 `setSizeGripEnabled(True)`。
   - 新增 `tests/test_u3_resizable_popups.py`；验证门禁 `sol-u3-resizable-popups/run-776kzzqf`（Pytest 168/168、Acceptance 56/56、selftest-plot、Git guard 全通过）。
+- **U4 信号标签折叠按钮图标修复**（接续 commit `ddf2a8a`）：
+  - `gui/icons.py` 补齐 `"chevron-up"`、`"more-v"`、`"check-all"`、`"clear"` 矢量图标绘制分支；`gui/plot_minimap.py` 完善 `SignalChipStrip.btn_collapse` 展开/折叠双态提示。
+  - 新增 `tests/test_u4_signal_chip_collapse_icon.py`；验证门禁 `sol-u4-chip-icon/run-411649l9`（Pytest 170/170、Acceptance 56/56、selftest-plot、Git guard 全通过）。

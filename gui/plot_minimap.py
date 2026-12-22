@@ -396,7 +396,7 @@ class SignalChipStrip(QFrame):
         self.btn_collapse.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.btn_collapse.setFixedSize(22, 22)
         self.btn_collapse.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_collapse.setToolTip(i18n.tr("折叠或展开信号标签栏"))
+        self.btn_collapse.setToolTip(i18n.tr("收起信号标签栏"))
         self.btn_collapse.clicked.connect(lambda: self.set_collapsed(not self._collapsed, emit=True))
         outer.addWidget(self.btn_collapse, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -461,6 +461,9 @@ class SignalChipStrip(QFrame):
         self._update_collapsed_summary()
         self.setFixedHeight(self.COLLAPSED_H if flag else self.EXPANDED_H)
         self.btn_collapse.setIcon(ui_icons.icon("chevron-down" if flag else "chevron-up", size=13))
+        self.btn_collapse.setToolTip(
+            i18n.tr("展开信号标签栏") if flag else i18n.tr("收起信号标签栏")
+        )
         if emit:
             self.collapsed_changed.emit(flag)
 
@@ -601,7 +604,7 @@ class SignalChipStrip(QFrame):
         self.btn_collapse.setIcon(
             ui_icons.icon("chevron-down" if self._collapsed else "chevron-up", size=13, color=pal.text_secondary)
         )
-        self.btn_collapse.setToolTip(i18n.tr("折叠或展开信号标签栏"))
+        self.btn_collapse.setToolTip(i18n.tr("收起信号标签栏"))
         i18n.set_text(self.btn_add_sig, "+ 信号")
         i18n.set_text(self.btn_add_calc, "ƒ 公式")
         self._lbl_collapsed_summary.setStyleSheet(

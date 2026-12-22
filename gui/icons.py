@@ -482,6 +482,17 @@ def _draw_glyph(painter: QPainter, name: str, color: QColor, size: float) -> Non
         p.lineTo(19.2, 8.2)
         painter.drawPath(p)
 
+    elif name == "chevron-up":
+        chev_pen = QPen(color, 2.0)
+        chev_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        chev_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(chev_pen)
+        p = QPainterPath()
+        p.moveTo(4.8, 15.8)
+        p.lineTo(12.0, 8.2)
+        p.lineTo(19.2, 15.8)
+        painter.drawPath(p)
+
     elif name == "chevron-right":
         chev_pen = QPen(color, 2.0)
         chev_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -500,12 +511,36 @@ def _draw_glyph(painter: QPainter, name: str, color: QColor, size: float) -> Non
         painter.drawEllipse(QPointF(12.0, 12), 1.65, 1.65)
         painter.drawEllipse(QPointF(18.5, 12), 1.65, 1.65)
 
+    elif name == "more-v":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        painter.drawEllipse(QPointF(12.0, 5.5), 1.65, 1.65)
+        painter.drawEllipse(QPointF(12.0, 12.0), 1.65, 1.65)
+        painter.drawEllipse(QPointF(12.0, 18.5), 1.65, 1.65)
+
     elif name == "check":
         p = QPainterPath()
         p.moveTo(5.2, 12.6)
         p.lineTo(9.8, 17.2)
         p.lineTo(19.0, 7.4)
         painter.drawPath(p)
+
+    elif name == "check-all":
+        p1 = QPainterPath()
+        p1.moveTo(2.8, 12.8)
+        p1.lineTo(7.0, 17.0)
+        p1.lineTo(15.2, 7.6)
+        painter.drawPath(p1)
+        p2 = QPainterPath()
+        p2.moveTo(9.8, 14.4)
+        p2.lineTo(12.4, 17.0)
+        p2.lineTo(20.8, 7.6)
+        painter.drawPath(p2)
+
+    elif name == "clear":
+        painter.drawEllipse(QRectF(4.0, 4.0, 16.0, 16.0))
+        painter.drawLine(QPointF(9.0, 9.0), QPointF(15.0, 15.0))
+        painter.drawLine(QPointF(15.0, 9.0), QPointF(9.0, 15.0))
 
     elif name == "file":
         p = QPainterPath()
