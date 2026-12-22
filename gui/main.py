@@ -83,6 +83,11 @@ try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path �
     import computed_expr
     import export_defaults
     import export_formula_panel
+    import external_align_dialog
+    import external_data_panel
+    import external_import_dialog
+    import external_recipes
+    import project_session
     import i18n
     import icons as ui_icons
     import palettes as color_palettes
@@ -214,6 +219,11 @@ except ImportError:  # 作为包导入（gui.main）时
     from gui import computed_expr
     from gui import export_defaults
     from gui import export_formula_panel
+    from gui import external_align_dialog
+    from gui import external_data_panel
+    from gui import external_import_dialog
+    from gui import external_recipes
+    from gui import project_session
     from gui import i18n
     from gui import icons as ui_icons
     from gui import palettes as color_palettes
@@ -1804,6 +1814,15 @@ class MainWindow(QMainWindow):
         self._blf_side_stack.addWidget(self.blf_side_list)
         self._blf_side_stack.setCurrentIndex(0)
         blf_v.addWidget(self._blf_side_stack, 1)
+        # Stage C (C1): 左侧栏可折叠「台架 / 外部数据」分组（Excel / CSV）
+        self.external_sources = external_data_panel.ExternalSourceManager()
+        self.current_fbc_path: str | None = None
+        self.external_data_panel = external_data_panel.ExternalDataPanel(self.blf_panel)
+        self.external_data_panel.add_external_requested.connect(self.add_external_data_dialog)
+        self.external_data_panel.edit_recipe_requested.connect(self.edit_external_recipe)
+        self.external_data_panel.adjust_offset_requested.connect(self.adjust_external_offset)
+        self.external_data_panel.remove_source_requested.connect(self.remove_external_source)
+        blf_v.addWidget(self.external_data_panel, 0)
         self.preview_sidebar_splitter.addWidget(self.blf_panel)
 
         # ---- 栏 2：DBC 信号树（与 BLF 文件栏平级，支持折叠、+DBC 快捷绑定、悬停通道拖入、双击/拖出信号） ----
@@ -4232,6 +4251,8 @@ class MainWindow(QMainWindow):
             self.preview_workspace.apply_language()
         if hasattr(self, "export_formula_panel"):
             self.export_formula_panel.apply_language()
+        if hasattr(self, "external_data_panel"):
+            self.external_data_panel.apply_language()
         self._sync_export_estimate()
         self._update_sidebar_compact_headers()
         if hasattr(self, "mode_switch"):
@@ -4534,13 +4555,13 @@ class MainWindow(QMainWindow):
         start_dir = self._pref_dir("last_blf_dir", "")
         paths, _filter = QFileDialog.getOpenFileNames(
             self,
-            "批量添加日志文件（BLF / INCA DAT）",
+            "添加日志文件 / 外部台架数据 / 工程文件",
             start_dir,
-            "日志文件 (*.blf *.dat *.mdf);;Vector BLF 日志 (*.blf);;INCA DAT / MDF (*.dat *.mdf);;所有文件 (*)",
+            "全部支持文件 (*.blf *.dat *.mdf *.xlsx *.csv *.tsv *.fbc);;Vector BLF / INCA (*.blf *.dat *.mdf);;台架 Excel / CSV (*.xlsx *.csv *.tsv);;工程会话 (*.fbc);;所有文件 (*)",
         )
         if paths:
             self._remember_dir("last_blf_dir", paths[0])
-            self.add_blf_paths(paths)
+            self._handle_external_files_drop(paths)
 
     def add_blf_paths(self, paths: list[str]) -> int:
         """把 ``.blf`` / ``.dat`` / ``.mdf``（或文件夹下的递归日志）加入左侧列表，返回新增数量；已存在的自动跳过。"""
@@ -7920,6 +7941,13 @@ class MainWindow(QMainWindow):
                         "signal": sig_name,
                         "unit": unit,
                     })
+        # Stage C (C1): 同步纳入已加载的外部台架 Excel / CSV 信号，支持跨源公式与试算
+        if hasattr(self, "external_sources"):
+            seen_keys = {it["key"] for it in items}
+            for es in self.external_sources.catalog_entries():
+                if es["key"] not in seen_keys:
+                    items.append(es)
+                    seen_keys.add(es["key"])
         return items
 
     def _open_computed_signal_dialog(self, existing_key: str | None = None) -> None:
@@ -9569,6 +9597,9 @@ class MainWindow(QMainWindow):
         active_tab_keys = self._active_tab_keys_for_open
         self._active_tab_keys_for_open = None
         try:
+            if hasattr(self, "external_sources") and self.external_sources.list_sources():
+                self.external_sources.sync_all_to_session(session)
+                self.external_data_panel.refresh(self.external_sources.list_sources())
             self.preview_workspace.set_session(
                 session, info=info, stats=result.get("stats") or [], config=config,
                 initial_keys=initial_keys,
@@ -9769,6 +9800,8 @@ class MainWindow(QMainWindow):
         blf_or_dirs: list[str] = []
         dbc_paths: list[str] = []
         json_paths: list[str] = []
+        ext_paths: list[str] = []
+        fbc_paths: list[str] = []
         for local in paths:
             if not local:
                 continue
@@ -9776,11 +9809,22 @@ class MainWindow(QMainWindow):
                 blf_or_dirs.append(local)
             elif local.lower().endswith(".dbc"):
                 dbc_paths.append(local)
+            elif os.path.isfile(local) and project_session.is_fbc_project_path(local):
+                fbc_paths.append(local)
+            elif os.path.isfile(local) and external_data_panel.is_external_data_path(local):
+                ext_paths.append(local)
             elif os.path.isfile(local) and local.lower().endswith(".json"):
                 json_paths.append(local)
         handled = False
+        if fbc_paths:
+            handled = True
+            self.open_fbc_project(fbc_paths[0])
+            return handled
         if blf_or_dirs:
             self.add_blf_paths(blf_or_dirs)
+            handled = True
+        if ext_paths:
+            self.import_external_data_paths(ext_paths)
             handled = True
         if dbc_paths:
             handled = True
@@ -9828,7 +9872,16 @@ class MainWindow(QMainWindow):
                 has_blf = True
             elif local.lower().endswith(".dbc"):
                 has_dbc = True
-            elif os.path.isfile(local) and local.lower().endswith(".json"):
+            elif os.path.isfile(local) and (
+                external_data_panel.is_external_data_path(local)
+                or project_session.is_fbc_project_path(local)
+            ):
+                has_blf = True
+            elif os.path.isfile(local) and (
+                local.lower().endswith(".json")
+                or external_data_panel.is_external_data_path(local)
+                or project_session.is_fbc_project_path(local)
+            ):
                 has_json = True
         if has_blf or has_dbc or has_json:
             if has_blf and self._workspace_mode == "preview" and self._sidebar_collapsed.get("blf"):
@@ -9857,6 +9910,11 @@ class MainWindow(QMainWindow):
                 has_blf = True
             elif local.lower().endswith(".dbc"):
                 has_dbc = True
+            elif os.path.isfile(local) and (
+                external_data_panel.is_external_data_path(local)
+                or project_session.is_fbc_project_path(local)
+            ):
+                has_blf = True
         if has_blf or has_dbc:
             self._set_blf_drop_active(has_blf)
             self._sync_dbc_drag_hover(event)
@@ -9888,6 +9946,200 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, lambda p=paths, c=hovered_ch: self._handle_external_files_drop(p, c))
         else:
             event.ignore()
+
+    # ---------------------------------------- Stage C (C1–C5): 外部台架数据与 .fbc 工程 ----
+    def add_external_data_dialog(self) -> None:
+        start_dir = self._pref_dir("last_blf_dir", "")
+        paths, _f = QFileDialog.getOpenFileNames(
+            self,
+            "添加台架 / 外部数据文件（Excel / CSV）",
+            start_dir,
+            "台架数据 (*.xlsx *.csv *.tsv);;Excel (*.xlsx);;CSV (*.csv *.tsv);;所有文件 (*)",
+        )
+        if paths:
+            self._remember_dir("last_blf_dir", paths[0])
+            self.import_external_data_paths(paths)
+
+    def _active_plot_session(self):
+        ws = getattr(self, "preview_workspace", None)
+        return getattr(ws, "_session", None) if ws is not None else None
+
+    def import_external_data_paths(
+        self,
+        paths: list[str],
+        *,
+        auto_recipe: bool = True,
+    ) -> list[str]:
+        """导入一个或多个外部 .xlsx/.csv 文件：唯一命中已保存配方时直接导入，否则打开 C2 预览。"""
+        imported_ids: list[str] = []
+        sess = self._active_plot_session()
+        for raw in paths:
+            p = str(Path(raw).expanduser().resolve())
+            try:
+                insp = core.inspect_external_table(p, None, external_import_dialog.MAX_PREVIEW_ROWS)
+            except Exception as exc:  # noqa: BLE001
+                self._notify(f"无法读取外部数据文件 {Path(p).name}：{exc}", level="error", toast=True)
+                continue
+            recipe = None
+            if auto_recipe:
+                status, matched, _reason = external_recipes.match_recipes_for_inspect(insp)
+                if status == "unique" and matched:
+                    recipe = matched[0]
+            if recipe is None:
+                if self.quiet_dialogs:
+                    recipe = external_recipes.make_default_recipe_from_inspect(insp)
+                else:
+                    dlg = external_import_dialog.ExternalImportDialog(file_path=p, parent=self)
+                    if dlg.exec() != QDialog.DialogCode.Accepted:
+                        continue
+                    try:
+                        recipe = dlg.build_recipe()
+                    except Exception as exc:  # noqa: BLE001
+                        self._notify(f"外部数据配置无效：{exc}", level="warning", toast=True)
+                        continue
+            sid = self.external_sources.new_source_id(p)
+            rec = external_data_panel.ExternalSourceRecord(
+                source_id=sid,
+                path=p,
+                recipe=recipe,
+                file_sha256=str(insp.get("file_sha256") or ""),
+                sheet_name=recipe.get("sheet_name"),
+            )
+            try:
+                self.external_sources.add_or_update(rec, session=sess)
+            except Exception as exc:  # noqa: BLE001
+                self._notify(f"加载外部数据 {Path(p).name} 失败：{exc}", level="error", toast=True)
+                continue
+            imported_ids.append(sid)
+        self.external_data_panel.refresh(self.external_sources.list_sources())
+        if imported_ids:
+            self._notify(f"已导入 {len(imported_ids)} 份外部台架数据", level="success", toast=True)
+        return imported_ids
+
+    def edit_external_recipe(self, source_id: str) -> bool:
+        rec = self.external_sources.get(source_id)
+        if rec is None:
+            return False
+        dlg = external_import_dialog.ExternalImportDialog(
+            file_path=rec.path,
+            initial_recipe=rec.recipe,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return False
+        rec.recipe = dlg.build_recipe()
+        rec.sheet_name = rec.recipe.get("sheet_name")
+        sess = self._active_plot_session()
+        if sess is not None:
+            self.external_sources.load_into_session(source_id, sess)
+        self.external_data_panel.refresh(self.external_sources.list_sources())
+        return True
+
+    def adjust_external_offset(self, source_id: str) -> bool:
+        rec = self.external_sources.get(source_id)
+        if rec is None:
+            return False
+        sess = self._active_plot_session()
+        ref_sigs = [s for s in self._available_signals_for_computed() if s.get("source_kind") != "external"]
+        ext_sigs = [s for s in self.external_sources.catalog_entries() if s.get("source_id") == source_id]
+        dlg = external_align_dialog.ExternalAlignDialog(
+            source_name=Path(rec.path).name,
+            current_offset_s=rec.time_offset_s,
+            ref_signals=ref_sigs,
+            ext_signals=ext_sigs,
+            session=sess,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return False
+        self.external_sources.set_offset(source_id, dlg.offset_seconds(), session=sess)
+        self.external_data_panel.refresh(self.external_sources.list_sources())
+        return True
+
+    def remove_external_source(self, source_id: str) -> bool:
+        ok = self.external_sources.remove(source_id, session=self._active_plot_session())
+        self.external_data_panel.refresh(self.external_sources.list_sources())
+        return ok
+
+    def save_fbc_project(self, path: str | None = None) -> Path | None:
+        target = path or self.current_fbc_path
+        if not target:
+            start_dir = self._pref_dir("last_blf_dir", "")
+            picked, _f = QFileDialog.getSaveFileName(
+                self, "保存工程文件 (.fbc)", start_dir, "Fast BLF 工程 (*.fbc)"
+            )
+            if not picked:
+                return None
+            target = picked if picked.lower().endswith(".fbc") else (picked + ".fbc")
+        ws = getattr(self, "preview_workspace", None)
+        computed_dicts = [s.to_dict() for s in ws.computed_specs()] if ws is not None else []
+        view_state = ws.plot_settings() if ws is not None else {}
+        view_state["selected_order"] = list(getattr(self, "_selected_order", []))
+        ext_list = [
+            {
+                "source_id": r.source_id,
+                "path": r.path,
+                "file_sha256": r.file_sha256,
+                "sheet_name": r.sheet_name,
+                "origin_unix_s": r.origin_unix_s,
+                "time_offset_s": r.time_offset_s,
+                "recipe": r.recipe,
+            }
+            for r in self.external_sources.list_sources()
+        ]
+        payload = project_session.build_fbc_project(
+            project_path=target,
+            blf_paths=[e.path for e in self.entries],
+            dbc_by_channel=dict(self.dbc_by_channel),
+            external_sources=ext_list,
+            computed_signals=computed_dicts,
+            variables=[],
+            reference_lines=list(view_state.get("ref_lines") or []),
+            view_state=view_state,
+            app_version=core.version(),
+        )
+        saved = project_session.save_fbc_project(target, payload)
+        self.current_fbc_path = str(saved)
+        self._notify(f"工程已保存：{saved.name}", level="success", toast=True)
+        return saved
+
+    def open_fbc_project(self, path: str) -> dict | None:
+        try:
+            loaded = project_session.load_fbc_project(path)
+        except Exception as exc:  # noqa: BLE001
+            self._notify(f"无法打开工程文件：{exc}", level="error", toast=True)
+            return None
+        self.current_fbc_path = loaded["project_path"]
+        valid_blfs = [b["resolved_path"] for b in loaded["resolved_blfs"] if b["exists"]]
+        if valid_blfs:
+            self.clear_files()
+            self.add_blf_paths(valid_blfs)
+        valid_dbcs = {ch: d["resolved_path"] for ch, d in loaded["resolved_dbcs"].items() if d["exists"]}
+        if valid_dbcs:
+            self.apply_dbc_map(valid_dbcs)
+        self.external_sources.clear(session=self._active_plot_session())
+        for ex in loaded["resolved_externals"]:
+            rec = external_data_panel.ExternalSourceRecord(
+                source_id=ex["source_id"],
+                path=ex["resolved_path"],
+                recipe=ex["recipe"],
+                file_sha256=str(ex.get("sha256") or ""),
+                sheet_name=ex.get("sheet_name"),
+                origin_unix_s=ex.get("origin_unix_s"),
+                time_offset_s=float(ex.get("time_offset_s", 0.0)),
+                status="ready" if ex["exists"] else "missing",
+            )
+            self.external_sources.add_or_update(rec, session=self._active_plot_session())
+        self.external_data_panel.refresh(self.external_sources.list_sources())
+        if loaded["missing"]:
+            self._notify(
+                f"工程已打开，但有 {len(loaded['missing'])} 个源文件缺失，请重新定位后保存",
+                level="warning",
+                toast=True,
+            )
+        else:
+            self._notify(f"已打开工程：{Path(path).name}", level="success", toast=True)
+        return loaded
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         if self._is_busy() and not self.quiet_dialogs:

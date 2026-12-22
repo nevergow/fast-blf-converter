@@ -18,6 +18,7 @@ __pycache__/
 # 运行期产物
 /out/
 /tmp/
+.fblf-ai/
 *.xlsx
 *.parquet
 *.csv
