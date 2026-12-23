@@ -16,8 +16,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QSize, Qt, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -31,10 +32,12 @@ from PySide6.QtWidgets import (
 try:
     from gui import i18n, theme_tokens
     from gui import icons as ui_icons
+    from gui import external_signal_tree
 except ImportError:
     import i18n
     import theme_tokens
     import icons as ui_icons
+    import external_signal_tree
 
 EXTERNAL_EXTENSIONS = {".xlsx", ".xls", ".csv", ".tsv"}
 
@@ -240,7 +243,13 @@ class ExternalDataPanel(QFrame):
 
     The group title, collapse chevron, count badge and add button live in
     ``MainWindow``'s sidebar header (same widgets as the BLF / DBC groups);
-    this panel only renders the source cards.
+    this panel only renders the source cards.  Each card is compact: only a
+    chevron, the file name, a lightweight status and the remove button are
+    permanently shown.  Recipe / offset / reload live in the context menu;
+    double-clicking the file row also opens the recipe dialog.  A ready file
+    can be expanded to expose per-signal check boxes (name + unit), so external
+    signals are selectable right inside this group as well as in the signal
+    tree below.
     """
 
     edit_recipe_requested = Signal(str)  # source_id
@@ -248,11 +257,19 @@ class ExternalDataPanel(QFrame):
     remove_source_requested = Signal(str)  # source_id
     add_external_requested = Signal()
     count_changed = Signal(int)
+    signal_toggled = Signal(str, bool)  # ext key, checked
+    source_action_requested = Signal(str)  # pending / error inline action tag
+    reload_requested = Signal(str)  # source_id
+    expansion_changed = Signal(bool)  # 所有文件子项是否全部展开
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("externalDataPanel")
         self._last_sources: list[ExternalSourceRecord] = []
+        self._signal_checks: dict[str, QCheckBox] = {}
+        self._expanded: set[str] = set()
+        self._known_ids: set[str] = set()
+        self._syncing_checks = False
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
@@ -265,6 +282,77 @@ class ExternalDataPanel(QFrame):
 
         self.refresh([])
 
+    # ------------------------------------------------------------ expansion
+    def _signal_ids(self) -> set[str]:
+        return {r.source_id for r in self._last_sources if (r.signals or [])}
+
+    def is_all_expanded(self) -> bool:
+        ids = self._signal_ids()
+        return bool(ids) and ids <= self._expanded
+
+    def any_expanded(self) -> bool:
+        return bool(self._signal_ids() & self._expanded)
+
+    def toggle_expanded(self, source_id: str) -> None:
+        if source_id in self._expanded:
+            self._expanded.discard(source_id)
+        else:
+            self._expanded.add(source_id)
+        self.refresh(self._last_sources)
+        self.expansion_changed.emit(self.is_all_expanded())
+
+    def expand_all(self) -> None:
+        ids = self._signal_ids()
+        if not ids:
+            return
+        self._expanded = set(ids)
+        self.refresh(self._last_sources)
+        self.expansion_changed.emit(self.is_all_expanded())
+
+    def collapse_all(self) -> None:
+        if not self.any_expanded():
+            return
+        self._expanded.clear()
+        self.refresh(self._last_sources)
+        self.expansion_changed.emit(self.is_all_expanded())
+
+    # ---------------------------------------------------------- check sync
+    def sync_checked_keys(self, keys: set[str] | None) -> None:
+        """外部勾选状态以信号树为准：静默更新卡片里的复选框，不反向发信号。"""
+        wanted = set(keys or ())
+        if not self._signal_checks:
+            return
+        self._syncing_checks = True
+        try:
+            for key, cb in self._signal_checks.items():
+                want = key in wanted
+                if cb.isChecked() != want:
+                    cb.blockSignals(True)
+                    cb.setChecked(want)
+                    cb.blockSignals(False)
+        finally:
+            self._syncing_checks = False
+
+    def _on_checkbox_toggled(self, key: str, checked: bool) -> None:
+        if self._syncing_checks:
+            return
+        self.signal_toggled.emit(str(key), bool(checked))
+
+    def checked_keys(self) -> set[str]:
+        return {k for k, cb in self._signal_checks.items() if cb.isChecked()}
+
+    # -------------------------------------------------------------- events
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Qt API
+        try:
+            if event.type() == QEvent.Type.MouseButtonDblClick and obj is not None:
+                sid = obj.property("extSid")
+                if sid:
+                    self.edit_recipe_requested.emit(str(sid))
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+        return super().eventFilter(obj, event)
+
     def apply_language(self) -> None:
         self.refresh(list(self._last_sources))
 
@@ -273,6 +361,7 @@ class ExternalDataPanel(QFrame):
         menu = QMenu(card)
         act_recipe = menu.addAction("Edit Recipe…" if en else "改配方…")
         act_offset = menu.addAction("Adjust Offset Δt…" if en else "调偏移 Δt…")
+        act_reload = menu.addAction("Reload" if en else "重新加载")
         menu.addSeparator()
         act_remove = menu.addAction("Remove" if en else "移除")
         chosen = menu.exec(card.mapToGlobal(pos))
@@ -280,12 +369,24 @@ class ExternalDataPanel(QFrame):
             self.edit_recipe_requested.emit(rec.source_id)
         elif chosen is act_offset:
             self.adjust_offset_requested.emit(rec.source_id)
+        elif chosen is act_reload:
+            self.reload_requested.emit(rec.source_id)
         elif chosen is act_remove:
             self.remove_source_requested.emit(rec.source_id)
 
     def refresh(self, sources: list[ExternalSourceRecord]) -> None:
         self._last_sources = list(sources)
         en = i18n.current_language() == "en"
+        previous_checks = self.checked_keys()
+        had_checks = bool(self._signal_checks)
+        for rec in self._last_sources:
+            if rec.source_id not in self._known_ids:
+                self._known_ids.add(rec.source_id)
+                self._expanded.add(rec.source_id)  # 新导入默认展开，信号立即可见可勾选
+        live = {r.source_id for r in self._last_sources}
+        self._expanded &= live
+        self._known_ids &= live
+        self._signal_checks = {}
         while self._body_lay.count():
             item = self._body_lay.takeAt(0)
             w = item.widget()
@@ -307,85 +408,147 @@ class ExternalDataPanel(QFrame):
             return
 
         for rec in sources:
-            card = QFrame(self._body)
-            card.setObjectName("externalSourceCard")
-            card.setStyleSheet(
-                f"QFrame#externalSourceCard {{ background: {pal.surface_header}; "
-                f"border: 1px solid {pal.border}; border-radius: 6px; }}"
-            )
-            card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            self._add_card(rec, en, pal, previous_checks if had_checks else None)
 
-            cv = QVBoxLayout(card)
-            cv.setContentsMargins(8, 6, 8, 6)
-            cv.setSpacing(3)
+    def _add_card(
+        self,
+        rec: ExternalSourceRecord,
+        en: bool,
+        pal,
+        previous_checks: set[str] | None,
+    ) -> None:
+        card = QFrame(self._body)
+        card.setObjectName("externalSourceCard")
+        card.setStyleSheet(
+            f"QFrame#externalSourceCard {{ background: {pal.surface_header}; "
+            f"border: 1px solid {pal.border}; border-radius: 6px; }}"
+        )
+        card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        card.customContextMenuRequested.connect(
+            lambda pos, c=card, r=rec: self._show_context_menu(c, r, pos)
+        )
+        card.setToolTip(rec.path + ("\n" + rec.error_message if rec.error_message else ""))
 
-            top = QHBoxLayout()
-            fname = Path(rec.path).name
-            lbl_name = QLabel(fname, card)
-            lbl_name.setStyleSheet(f"color: {pal.text_primary}; font-weight: 600; font-size: 12px;")
-            lbl_name.setToolTip(rec.path)
-            top.addWidget(lbl_name, 1)
+        cv = QVBoxLayout(card)
+        cv.setContentsMargins(4, 4, 6, 4)
+        cv.setSpacing(2)
 
-            status_map = {
-                "ready": ("Loaded" if en else "已加载", pal.success),
-                "pending": ("Pending" if en else "待配置", pal.warning),
-                "missing": ("Missing" if en else "文件缺失", pal.error),
-                "error": ("Error" if en else "错误", pal.error),
-            }
-            st_txt, st_col = status_map.get(rec.status, (rec.status, pal.text_muted))
-            lbl_st = QLabel(st_txt, card)
-            lbl_st.setStyleSheet(f"color: {st_col}; font-size: 11px; font-weight: 600;")
-            if rec.error_message:
-                lbl_st.setToolTip(rec.error_message)
-            top.addWidget(lbl_st, 0)
-            cv.addLayout(top)
+        top = QHBoxLayout()
+        top.setSpacing(3)
+        expanded = rec.source_id in self._expanded
+        signals = list(rec.signals or [])
+        fname = Path(rec.path).name
+        n_sig = len(signals)
+        if rec.status == "pending":
+            tag_txt = "Configure…" if en else "去配置…"
+        elif rec.status == "error":
+            tag_txt = "View error" if en else "查看报错"
+        else:
+            tag_txt = ""
 
-            info_parts = []
-            if rec.sheet_name:
-                info_parts.append(f"Sheet: {rec.sheet_name}")
-            sig_n = len(rec.signals) if rec.signals else len(rec.recipe.get("columns") or [])
-            info_parts.append(f"{sig_n} signals" if en else f"{sig_n} 路信号")
+        b_exp = QToolButton(card)
+        b_exp.setObjectName("externalExpandBtn")
+        b_exp.setAutoRaise(True)
+        b_exp.setIcon(ui_icons.icon("chevron-down" if expanded else "chevron-right", size=11))
+        b_exp.setIconSize(QSize(11, 11))
+        b_exp.setFixedSize(18, 18)
+        b_exp.setCursor(Qt.CursorShape.PointingHandCursor)
+        b_exp.setToolTip(("Collapse signals" if en else "折叠信号列表") if expanded
+                         else ("Expand signals" if en else "展开信号列表"))
+        b_exp.clicked.connect(lambda _c=False, sid=rec.source_id: self.toggle_expanded(sid))
+        if not signals and rec.status == "ready":
+            b_exp.setEnabled(False)
+        top.addWidget(b_exp)
+
+        lbl_name = QLabel(fname, card)
+        lbl_name.setStyleSheet(f"color: {pal.text_primary}; font-weight: 600; font-size: 12px;")
+        lbl_name.setToolTip(rec.path)
+        lbl_name.setProperty("extSid", rec.source_id)
+        lbl_name.installEventFilter(self)
+        top.addWidget(lbl_name, 1)
+
+        if rec.status == "ready":
+            info = f"{n_sig} signals" if en else f"{n_sig} 路信号"
             if abs(rec.time_offset_s) > 1e-9:
-                info_parts.append(f"Δt={rec.time_offset_s:+.3f}s")
-            lbl_info = QLabel(" · ".join(info_parts), card)
+                info += f" · Δt={rec.time_offset_s:+.3f}s"
+            lbl_info = QLabel(info, card)
             lbl_info.setStyleSheet(f"color: {pal.text_muted}; font-size: 11px;")
-            cv.addWidget(lbl_info)
-            if rec.status == "error" and rec.error_message:
-                lbl_err = QLabel(rec.error_message, card)
-                lbl_err.setWordWrap(True)
-                lbl_err.setStyleSheet(f"color: {pal.error}; font-size: 11px;")
-                lbl_err.setToolTip(rec.error_message)
-                cv.addWidget(lbl_err)
+            lbl_info.setToolTip(rec.path + (f"\nSheet: {rec.sheet_name}" if rec.sheet_name else ""))
+            lbl_info.setProperty("extSid", rec.source_id)
+            lbl_info.installEventFilter(self)
+            top.addWidget(lbl_info, 0)
+        elif tag_txt:
+            tag = QPushButton(tag_txt, card)
+            tag.setObjectName("externalStatusTag")
+            tag.setFlat(True)
+            tag.setCursor(Qt.CursorShape.PointingHandCursor)
+            tag.setFixedHeight(18)
+            col = pal.warning if rec.status == "pending" else pal.error
+            tag.setStyleSheet(
+                f"QPushButton#externalStatusTag {{ color: {col}; background: transparent; "
+                f"border: 1px solid {col}; border-radius: 3px; padding: 0 4px; font-size: 10px; }}"
+            )
+            tag.setToolTip(rec.error_message or ("Open the recipe dialog" if en else "点击打开配置弹窗"))
+            tag.clicked.connect(lambda _c=False, sid=rec.source_id: self.source_action_requested.emit(sid))
+            top.addWidget(tag, 0)
+        else:
+            lbl_missing = QLabel("Missing" if en else "文件缺失", card)
+            lbl_missing.setStyleSheet(f"color: {pal.error}; font-size: 11px; font-weight: 600;")
+            top.addWidget(lbl_missing, 0)
 
-            btns = QHBoxLayout()
-            btns.setSpacing(6)
-            b_rcp = QPushButton("Recipe" if en else "改配方", card)
-            b_rcp.setCursor(Qt.CursorShape.PointingHandCursor)
-            b_rcp.setFixedHeight(22)
-            b_rcp.clicked.connect(lambda _c=False, sid=rec.source_id: self.edit_recipe_requested.emit(sid))
-            b_off = QPushButton("Offset Δt" if en else "调偏移 Δt", card)
-            b_off.setCursor(Qt.CursorShape.PointingHandCursor)
-            b_off.setFixedHeight(22)
-            b_off.clicked.connect(lambda _c=False, sid=rec.source_id: self.adjust_offset_requested.emit(sid))
-            b_del = QToolButton(card)
-            b_del.setObjectName("externalMiniRemoveBtn")
-            b_del.setIcon(ui_icons.icon("x", size=11))
-            b_del.setIconSize(QSize(11, 11))
-            b_del.setToolTip("Remove this external file" if en else "移除此外部数据文件")
-            b_del.setFixedSize(20, 20)
-            b_del.setCursor(Qt.CursorShape.PointingHandCursor)
-            b_del.clicked.connect(
-                lambda _c=False, sid=rec.source_id: self.remove_source_requested.emit(sid)
-            )
-            btns.addWidget(b_rcp)
-            btns.addWidget(b_off)
-            btns.addStretch(1)
-            btns.addWidget(b_del)
-            cv.addLayout(btns)
-            card.customContextMenuRequested.connect(
-                lambda pos, c=card, r=rec: self._show_context_menu(c, r, pos)
-            )
-            self._body_lay.addWidget(card)
+        b_del = QToolButton(card)
+        b_del.setObjectName("externalMiniRemoveBtn")
+        b_del.setIcon(ui_icons.icon("x", size=11))
+        b_del.setIconSize(QSize(11, 11))
+        b_del.setToolTip("Remove this external file" if en else "移除此外部数据文件")
+        b_del.setFixedSize(20, 20)
+        b_del.setCursor(Qt.CursorShape.PointingHandCursor)
+        b_del.clicked.connect(
+            lambda _c=False, sid=rec.source_id: self.remove_source_requested.emit(sid)
+        )
+        top.addWidget(b_del)
+        cv.addLayout(top)
+
+        zero_hint = external_signal_tree.zero_columns_hint(rec, "en" if en else "zh")
+        if zero_hint:
+            hint = QLabel(zero_hint, card)
+            hint.setObjectName("externalZeroColumnsHint")
+            hint.setWordWrap(True)
+            hint.setStyleSheet(f"color: {pal.warning}; font-size: 11px; padding-left: 21px;")
+            cv.addWidget(hint)
+
+        if signals:
+            sig_box = QWidget(card)
+            sig_lay = QVBoxLayout(sig_box)
+            sig_lay.setContentsMargins(21, 0, 0, 0)
+            sig_lay.setSpacing(1)
+            for s in signals:
+                key = str(s.get("key") or "")
+                if not key:
+                    continue
+                name = str(s.get("name") or "")
+                unit = str(s.get("unit") or "")
+                text = f"{name}  [{unit}]" if unit else name
+                cb = QCheckBox(text, sig_box)
+                cb.setStyleSheet(
+                    f"QCheckBox {{ color: {pal.text_primary}; font-size: 11px; spacing: 4px; }}"
+                )
+                cb.setCursor(Qt.CursorShape.PointingHandCursor)
+                tip = name
+                if unit:
+                    tip += f"\n单位：{unit}" if not en else f"\nUnit: {unit}"
+                if s.get("count"):
+                    tip += (f"\n有效点数：{int(s['count'])}" if not en else f"\nValid points: {int(s['count'])}")
+                cb.setToolTip(tip)
+                default_checked = True if previous_checks is None else (key in previous_checks)
+                cb.setChecked(default_checked)
+                cb.toggled.connect(lambda checked, k=key: self._on_checkbox_toggled(k, checked))
+                sig_lay.addWidget(cb)
+                self._signal_checks[key] = cb
+            sig_box.setVisible(expanded)
+            cv.addWidget(sig_box)
+
+        self._body_lay.addWidget(card)
 
 
 __all__ = [

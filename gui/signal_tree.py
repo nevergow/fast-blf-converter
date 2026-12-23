@@ -37,6 +37,8 @@ MSG_ROLE = Qt.ItemDataRole.UserRole + 4         # 报文名 str
 SIG_ROLE = Qt.ItemDataRole.UserRole + 5         # 信号名 str
 DBC_PATH_ROLE = Qt.ItemDataRole.UserRole + 6    # DBC 绝对路径 str
 MSG_FRAMES_ROLE = Qt.ItemDataRole.UserRole + 7  # 报文观测帧数 int
+#: 外部台架数据信号的规范 key（`ext/<source_id>/<col>`）；非空时覆盖 ch/msg/sig 拼出的 key。
+KEY_ROLE = Qt.ItemDataRole.UserRole + 8
 
 #: 节点类型（存于 NODE_ROLE）。
 NODE_CHANNEL, NODE_DBC, NODE_MESSAGE, NODE_SIGNAL = "channel", "dbc", "message", "signal"

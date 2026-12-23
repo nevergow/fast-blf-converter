@@ -407,7 +407,13 @@ def _allowed_keys_from_selection(selection: dict | None, info: dict) -> list[str
     ordered = [key for key, item in zip(info_keys, items)
                if key in wanted or f"ch{item.get('channel')}/{item.get('message')}/{item.get('signal')}" in wanted]
     # 选择里的 key 可能不在 info（理论上不应发生）：保留 info 里全部 key，避免白屏。
-    return ordered or info_keys
+    if not ordered:
+        return info_keys
+    # 外部台架数据（ext/<source_id>/<slug>）不属于 BLF→DBC 的 selected，
+    # 但由 external_sources 独立载入同一会话，必须始终保留在 allowed 中。
+    picked = set(ordered)
+    ordered.extend(key for key in info_keys if key.startswith("ext/") and key not in picked)
+    return ordered
 
 
 def _settings_path() -> Path | None:

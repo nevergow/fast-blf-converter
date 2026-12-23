@@ -88,6 +88,7 @@ try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path �
     import external_drop_routing
     import external_import_dialog
     import external_source_preflight
+    import external_signal_tree
     import external_recipes
     import project_session
     import i18n
@@ -170,6 +171,7 @@ try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path �
         DBC_PATH_ROLE,
         MSG_FRAMES_ROLE,
         MSG_ROLE,
+        KEY_ROLE,
         NODE_CHANNEL,
         NODE_DBC,
         NODE_MESSAGE,
@@ -228,6 +230,7 @@ except ImportError:  # 作为包导入（gui.main）时
     from gui import external_align_dialog
     from gui import external_data_panel, external_source_preflight
     from gui import external_drop_routing
+    from gui import external_signal_tree
     from gui import external_import_dialog
     from gui import external_recipes
     from gui import project_session
@@ -311,6 +314,7 @@ except ImportError:  # 作为包导入（gui.main）时
         DBC_PATH_ROLE,
         MSG_FRAMES_ROLE,
         MSG_ROLE,
+        KEY_ROLE,
         NODE_CHANNEL,
         NODE_DBC,
         NODE_MESSAGE,
@@ -2298,6 +2302,9 @@ class MainWindow(QMainWindow):
         self.external_data_panel.edit_recipe_requested.connect(self.edit_external_recipe)
         self.external_data_panel.adjust_offset_requested.connect(self.adjust_external_offset)
         self.external_data_panel.remove_source_requested.connect(self.remove_external_source)
+        self.external_data_panel.signal_toggled.connect(self._on_external_panel_signal_toggled)
+        self.external_data_panel.source_action_requested.connect(self._on_external_source_action)
+        self.external_data_panel.reload_requested.connect(self.reload_external_source)
         self.external_data_panel.count_changed.connect(self._on_external_source_count_changed)
         ext_v.addWidget(self.external_scroll, 1)
         self.preview_sidebar_splitter.addWidget(self.external_side_panel)
@@ -5796,6 +5803,8 @@ class MainWindow(QMainWindow):
                 if ch_item is None:
                     continue
                 ch = int(ch_item.data(CH_ROLE) or 0)
+                if ch < 0:
+                    continue  # 外部数据顶层节点（其他数据）不是通道，不改名
                 ch_item.setText(f"通道 Ch{ch}")
                 ch_item.setData(None, Qt.ItemDataRole.ForegroundRole)
                 ch_item.setToolTip(f"Ch{ch}\n未绑定 DBC")
@@ -7330,6 +7339,9 @@ class MainWindow(QMainWindow):
     def _signal_item_key(item: QStandardItem | None) -> str | None:
         if item is None or item.data(NODE_ROLE) != NODE_SIGNAL:
             return None
+        stored = item.data(KEY_ROLE)
+        if stored:
+            return str(stored)  # 外部台架数据信号：ext/<source_id>/<slug>
         ch = item.data(CH_ROLE)
         msg = item.data(MSG_ROLE)
         sig = item.data(SIG_ROLE)
@@ -7371,6 +7383,8 @@ class MainWindow(QMainWindow):
         checked_messages: set = set()
         known_signals: set = set()
         known_messages: set = set()
+        checked_keys: set = set()
+        known_keys: set = set()
         for row in range(self.signal_model.rowCount()):
             channel_item = self.signal_model.item(row)
             channel = int(channel_item.data(CH_ROLE) or 0)
@@ -7388,8 +7402,14 @@ class MainWindow(QMainWindow):
                     known_signals.add(skey)
                     if sig_item.checkState() == Qt.CheckState.Checked:
                         checked_signals.add(skey)
+                    full_key = self._signal_item_key(sig_item)
+                    if full_key:
+                        known_keys.add(full_key)
+                        if sig_item.checkState() == Qt.CheckState.Checked:
+                            checked_keys.add(full_key)
         return {"checked_signals": checked_signals, "checked_messages": checked_messages,
-                "known_signals": known_signals, "known_messages": known_messages}
+                "known_signals": known_signals, "known_messages": known_messages,
+                "checked_keys": checked_keys, "known_keys": known_keys}
 
     def _build_message_item(self, channel: int, msg: dict, snapshot: dict) -> QStandardItem:
         """构造一个报文节点及其信号子节点（填充转换元数据列与预览色点角色）。"""
@@ -7592,6 +7612,14 @@ class MainWindow(QMainWindow):
                     if isinstance(msg, dict):
                         container.appendRow(self._build_message_item(channel, msg, snapshot))
                 self.signal_model.appendRow(ch_item)
+            ext_group = external_signal_tree.build_external_group(
+                self._make_node,
+                self.external_sources.list_sources() if hasattr(self, "external_sources") else [],
+                snapshot,
+                lang=i18n.current_language(),
+            )
+            if ext_group is not None:
+                self.signal_model.appendRow(ext_group)
             self._tree_plot_styled_keys.clear()
             for row in range(self.signal_model.rowCount()):
                 ch_item = self.signal_model.item(row)
@@ -8099,6 +8127,9 @@ class MainWindow(QMainWindow):
                     "group_color": grp[1] if grp else "",
                 })
         self.selected_panel.set_items(items, session_active=has_data)
+        panel = getattr(self, "external_data_panel", None)
+        if panel is not None and hasattr(panel, "sync_checked_keys"):
+            panel.sync_checked_keys(set(self._checked_keys_cache or ()))
         self._sync_preview_start_state()
 
     def _sync_preview_start_state(self) -> None:
@@ -8488,11 +8519,21 @@ class MainWindow(QMainWindow):
                     })
         # Stage C (C1): 同步纳入已加载的外部台架 Excel / CSV 信号，支持跨源公式与试算
         if hasattr(self, "external_sources"):
+            ext_catalog = {
+                str(es.get("key")): es for es in self.external_sources.catalog_entries()
+                if es.get("key")
+            }
+            for it in items:
+                es = ext_catalog.get(str(it.get("key")))
+                if es is not None:
+                    # 信号树来源的条目补上 source_kind / source_id / count，公式面板靠它分组
+                    for field, value in es.items():
+                        it.setdefault(field, value)
             seen_keys = {it["key"] for it in items}
-            for es in self.external_sources.catalog_entries():
-                if es["key"] not in seen_keys:
+            for key, es in ext_catalog.items():
+                if key not in seen_keys:
                     items.append(es)
-                    seen_keys.add(es["key"])
+                    seen_keys.add(key)
         return items
 
     def _open_computed_signal_dialog(self, existing_key: str | None = None) -> None:
@@ -8890,6 +8931,8 @@ class MainWindow(QMainWindow):
             order_map = self._sig_order_index
             meta_map = self._sig_meta_by_key
             for key in sorted(self._checked_keys_cache, key=lambda k: order_map.get(k, 10**9)):
+                if external_signal_tree.is_external_key(key):
+                    continue  # 外部台架数据不进入 BLF→DBC 转换选择，由 external_sources 独立加载
                 meta = meta_map.get(key)
                 if meta is None:
                     continue
@@ -8901,6 +8944,8 @@ class MainWindow(QMainWindow):
         for row in range(self.signal_model.rowCount()):
             ch_item = self.signal_model.item(row)
             if ch_item.checkState() == Qt.CheckState.Unchecked:
+                continue
+            if external_signal_tree.is_external_key(ch_item.data(KEY_ROLE)) or int(ch_item.data(CH_ROLE) or 0) < 0:
                 continue
             ch_key = str(ch_item.data(CH_ROLE) or "")
             msgs: dict[str, list[str]] = {}
@@ -9760,6 +9805,12 @@ class MainWindow(QMainWindow):
         config = self._preview_session_config(selection, time_format)
         selected_keys = self._selection_keys(selection)
         selected_set = set(selected_keys)
+        # 外部台架信号（ext/…）不在 BLF→DBC selection 里，但已勾选的外部信号
+        # 必须继续作为首屏可见候选，避免导入 BLF 重建会话后外部曲线消失。
+        selected_set.update(
+            k for k in (getattr(self, "_checked_keys_cache", None) or set())
+            if external_signal_tree.is_external_key(k)
+        )
         tab_scope = self._active_tab_keys_for_open
         if tab_scope:
             ordered_selected = [k for k in tab_scope if k in selected_set]
@@ -9774,7 +9825,10 @@ class MainWindow(QMainWindow):
             pre_vis = [k for k in ordered_selected if self._pre_load_visible.get(k, False)]
             initial_keys = pre_vis if pre_vis else ordered_selected[:WORKSPACE_DEFAULT_MAX_VISIBLE]
         # 流式提前预览：边建大容量磁盘缓存边向画布推送首屏信号的降采样曲线
-        config["preview_keys"] = list(initial_keys[:WORKSPACE_DEFAULT_MAX_VISIBLE])
+        # （ext/… 外部信号此刻尚未载入会话，不能交给 Rust 侧校验）
+        config["preview_keys"] = [
+            k for k in initial_keys if not external_signal_tree.is_external_key(k)
+        ][:WORKSPACE_DEFAULT_MAX_VISIBLE]
         self._preview_saved_statuses = {
             e.path: (STATUS_PENDING if e.status == STATUS_PARSING else e.status)
             for e in self.entries
@@ -10145,7 +10199,11 @@ class MainWindow(QMainWindow):
         initial_keys = list(result.get("initial_keys") or [])
         if preferred is not None:
             selected_keys = self._selection_keys(config.get("selected") or {})
-            valid_pref = [k for k in preferred if not selected_keys or k in set(selected_keys)]
+            allowed_pref = set(selected_keys) | {
+                k for k in (getattr(self, "_checked_keys_cache", None) or set())
+                if external_signal_tree.is_external_key(k)
+            }
+            valid_pref = [k for k in preferred if not selected_keys or k in allowed_pref]
             prev_order = list(view_settings.get("order") or [])
             view_settings["visible"] = valid_pref
             view_settings["order"] = list(dict.fromkeys([*prev_order, *valid_pref, *selected_keys]))
@@ -10160,6 +10218,18 @@ class MainWindow(QMainWindow):
             if hasattr(self, "external_sources") and self.external_sources.list_sources():
                 self.external_sources.sync_all_to_session(session)
                 self.external_data_panel.refresh(self.external_sources.list_sources())
+                try:
+                    info = session.info()  # 重新获取含外部信号的 info，供 allowed keys 使用
+                except Exception:  # noqa: BLE001
+                    pass
+                ext_init = [
+                    k for k in self._selected_order
+                    if external_signal_tree.is_external_key(k)
+                    and k in (getattr(self, "_checked_keys_cache", None) or set())
+                ]
+                if preferred is None and ext_init:
+                    wanted = [k for k in ext_init if self._pre_load_visible.get(k, True)]
+                    initial_keys = list(dict.fromkeys([*initial_keys, *wanted]))
             self.preview_workspace.set_session(
                 session, info=info, stats=result.get("stats") or [], config=config,
                 initial_keys=initial_keys,
@@ -10177,6 +10247,9 @@ class MainWindow(QMainWindow):
             self._finish_plot_failed(f"预览工作区载入失败：{type(exc).__name__}: {exc}")
             return
         self._last_preview_config = config
+        if hasattr(self, "external_sources") and self.external_sources.list_sources():
+            self._populate_signal_tree()
+            self._sync_external_session_signals()
         annotation_overlay = getattr(self, "annotation_overlay", None)
         if annotation_overlay is not None:
             annotation_overlay.clear_highlight()
@@ -10572,6 +10645,86 @@ class MainWindow(QMainWindow):
             logger.warning("[GUI] 外部数据空会话初始化失败：%s", exc)
         return self._active_plot_session()
 
+    def _refresh_external_view(self, *, rebuild_tree: bool = True) -> None:
+        """外部数据源变化后的统一 UI 同步：卡片 + 信号树 + 已选信号 + 画布增量。"""
+        if not hasattr(self, "external_data_panel"):
+            return
+        self.external_data_panel.refresh(self.external_sources.list_sources())
+        if rebuild_tree:
+            self._populate_signal_tree()
+        self._sync_external_session_signals()
+
+    def _sync_external_session_signals(self) -> None:
+        """把已勾选但尚未进入当前 PlotSession 的外部信号增量载入画布。"""
+        ws = getattr(self, "preview_workspace", None)
+        if ws is None or not ws.has_data():
+            return
+        checked_known = getattr(self, "_checked_keys_cache", None) or set()
+        ext_checked = [k for k in checked_known if external_signal_tree.is_external_key(k)]
+        if not ext_checked:
+            return
+        try:
+            known = set(ws.canvas.keys())
+        except Exception:  # noqa: BLE001
+            return
+        missing = [k for k in ext_checked if k not in known]
+        if not missing:
+            return
+        order = list(dict.fromkeys([*self._selected_order, *missing]))
+        self._selected_order = order
+        try:
+            ok = ws.sync_selected_keys_incremental(self.build_selection(), list(order))
+        except Exception:  # noqa: BLE001
+            ok = False
+        if ok:
+            self._sync_plot_state_to_tree()
+            self._sync_selected_panel()
+        else:
+            ws.mark_inputs_stale("已勾选外部信号，点击「刷新预览」以将其载入波形画布。")
+
+    def _on_external_panel_signal_toggled(self, key: str, checked: bool) -> None:
+        """“其他数据”卡片内的复选框：转交给信号树勾选，走统一联动逻辑。"""
+        item = self._find_signal_item(str(key))
+        if item is None:
+            return
+        want = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        if item.checkState() != want:
+            item.setCheckState(want)
+
+    def _on_external_source_action(self, source_id: str) -> None:
+        """待配置 / 错误状态行尾的紧凑操作标签：打开配置弹窗（错误时同时提示原因）。"""
+        rec = self.external_sources.get(str(source_id))
+        if rec is None:
+            return
+        if rec.status == "error" and rec.error_message:
+            self._notify(rec.error_message, level="error", toast=True)
+        if rec.status in ("pending", "error"):
+            self.edit_external_recipe(str(source_id))
+
+    def reload_external_source(self, source_id: str) -> bool:
+        """右键「重新加载」：用当前配方重新读取文件并刷新会话/树。"""
+        rec = self.external_sources.get(str(source_id))
+        if rec is None:
+            return False
+        sess = self._active_plot_session()
+        try:
+            if sess is not None:
+                self.external_sources.load_into_session(str(source_id), sess)
+            else:
+                res = external_source_preflight.refresh_record_without_session(rec)
+                if not res.get("ok"):
+                    self._notify(
+                        f"重新解析外部数据 {Path(rec.path).name} 失败：{res.get('error')}",
+                        level="error", toast=True,
+                    )
+        except Exception as exc:  # noqa: BLE001
+            self._notify(
+                f"重新解析外部数据 {Path(rec.path).name} 失败：{exc}",
+                level="error", toast=True,
+            )
+        self._refresh_external_view()
+        return True
+
     def import_external_data_paths(
         self,
         paths: list[str],
@@ -10638,7 +10791,7 @@ class MainWindow(QMainWindow):
                             f"加载外部数据 {Path(rec.path).name} 失败：{res.get('error')}",
                             level="error", toast=True,
                         )
-        self.external_data_panel.refresh(self.external_sources.list_sources())
+        self._refresh_external_view()
         if imported_ids:
             if self._workspace_mode == "preview" and self._sidebar_collapsed.get("other"):
                 self.set_sidebar_section_collapsed("other", False)
@@ -10682,7 +10835,7 @@ class MainWindow(QMainWindow):
                     f"重新解析外部数据 {Path(rec.path).name} 失败：{res.get('error')}",
                     level="error", toast=True,
                 )
-        self.external_data_panel.refresh(self.external_sources.list_sources())
+        self._refresh_external_view()
         return True
 
     def adjust_external_offset(self, source_id: str) -> bool:
@@ -10703,12 +10856,12 @@ class MainWindow(QMainWindow):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return False
         self.external_sources.set_offset(source_id, dlg.offset_seconds(), session=sess)
-        self.external_data_panel.refresh(self.external_sources.list_sources())
+        self._refresh_external_view()
         return True
 
     def remove_external_source(self, source_id: str) -> bool:
         ok = self.external_sources.remove(source_id, session=self._active_plot_session())
-        self.external_data_panel.refresh(self.external_sources.list_sources())
+        self._refresh_external_view()
         return ok
 
     def clear_external_sources(self) -> bool:
@@ -10717,7 +10870,7 @@ class MainWindow(QMainWindow):
         if not sources:
             return False
         self.external_sources.clear(session=self._active_plot_session())
-        self.external_data_panel.refresh(self.external_sources.list_sources())
+        self._refresh_external_view()
         self._notify(f"已清空 {len(sources)} 份其他数据", level="info", toast=True)
         return True
 
@@ -10814,7 +10967,7 @@ class MainWindow(QMainWindow):
                 self._notify(f"恢复外部数据源失败：{exc}", level="warning", toast=True)
         if items and self._active_plot_session() is None:
             self._ensure_external_plot_session()
-        self.external_data_panel.refresh(self.external_sources.list_sources())
+        self._refresh_external_view()
 
     def open_fbc_project(self, path: str) -> dict | None:
         try:

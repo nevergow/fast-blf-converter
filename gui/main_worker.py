@@ -153,8 +153,12 @@ class Worker(QThread):
             session.set_time_format(time_format)
             raw_min = float(raw_info.get("t_min") or 0.0)
             raw_max = float(raw_info.get("t_max") or (raw_min + 1.0))
-            keys = [str(key) for key in self.initial_keys if key]
-            if not keys:
+            raw_keys = [str(key) for key in self.initial_keys if key]
+            # 外部台架信号（ext/…）只有主线程把 external_sources 同步进会话后才存在；
+            # Worker 打开会话的这一刻它们还不在 Rust 会话里，直接 add_signals/stats 会
+            # BAD_CONFIG 未知信号 key。主线程会在 _open_preview_session 里同步后再续上。
+            keys = [k for k in raw_keys if not k.startswith("ext/")]
+            if not raw_keys:
                 info_init = session.info()
                 keys = [str(item.get("key")) for item in (info_init.get("signals") or [])
                         if item.get("cached")][:3]
