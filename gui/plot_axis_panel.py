@@ -56,6 +56,44 @@ def _make_divider(parent: QWidget) -> QFrame:
     return line
 
 
+class _RefElidedLabel(QLabel):
+    """单行省略标签：超长信号名/备注不会把右侧按钮挤出卡片，完整文本保留在 tooltip 里。"""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None,
+                 mode: Qt.TextElideMode = Qt.TextElideMode.ElideRight,
+                 tooltip: str | None = None) -> None:
+        super().__init__(parent)
+        self._full_text = ""
+        self._elide_mode = mode
+        self.setWordWrap(False)
+        self.setMinimumWidth(24)
+        # 横向 Ignored：让标签的 sizeHint 不参与最小宽度计算，空间不够时收缩省略，
+        # 把剩余宽度让给/留给右侧按钮。
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self._apply_full_text(text, tooltip)
+
+    def full_text(self) -> str:
+        return self._full_text
+
+    def _apply_full_text(self, text: str, tooltip: str | None = None) -> None:
+        self._full_text = str(text or "")
+        self.setToolTip(self._full_text if tooltip is None else str(tooltip))
+        self._update_elide()
+
+    def setText(self, text: str) -> None:  # noqa: N802 - Qt 命名
+        self._apply_full_text(text)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        super().resizeEvent(event)
+        self._update_elide()
+
+    def _update_elide(self) -> None:
+        w = max(16, self.contentsRect().width())
+        elided = self.fontMetrics().elidedText(self._full_text, self._elide_mode, w)
+        super().setText(elided)
+
+
 class _RefLineRow(QFrame):
     """支持双击直接编辑的参考线条目卡片。"""
 
@@ -727,20 +765,22 @@ class AxisViewPanel(QFrame):
             t_lbl = str(entry.get("target_label") or "全局")
             val_txt = f"{_fmt_num(float(val), 6)}{(' ' + unit) if unit else ''}" if val is not None else "—"
             desc_text = f"{lbl_txt} ({val_txt})" if lbl_txt else val_txt
-            info_lbl = QLabel(desc_text, row)
+            info_lbl = _RefElidedLabel(
+                desc_text, row, mode=Qt.TextElideMode.ElideRight,
+                tooltip=f"{desc_text} · 目标：{t_lbl}（双击编辑）",
+            )
             info_lbl.setObjectName("axisRefText")
-            info_lbl.setWordWrap(False)
-            info_lbl.setToolTip(f"{desc_text} · 目标：{t_lbl}（双击编辑）")
             top_lay.addWidget(info_lbl, 1)
             v_lay.addLayout(top_lay)
 
             bot_lay = QHBoxLayout()
             bot_lay.setContentsMargins(20, 0, 0, 0)
             bot_lay.setSpacing(4)
-            target_lbl = QLabel(t_lbl, row)
+            target_lbl = _RefElidedLabel(
+                t_lbl, row, mode=Qt.TextElideMode.ElideMiddle,
+                tooltip=f"目标曲线：{t_lbl}",
+            )
             target_lbl.setObjectName("axisRefTarget")
-            target_lbl.setWordWrap(False)
-            target_lbl.setToolTip(f"目标曲线：{t_lbl}")
             bot_lay.addWidget(target_lbl, 1)
 
             btn_edit = QToolButton(row)
