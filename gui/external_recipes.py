@@ -65,6 +65,7 @@ _ALLOWED_CLEANING_KEYS = {
     "strip_whitespace",
     "skip_empty_rows",
     "comment_prefixes",
+    "strip_time_suffix",
 }
 _ALLOWED_TIME_KEYS = {
     "col_index",
@@ -151,6 +152,7 @@ def validate_recipe(recipe: Any) -> dict[str, Any]:
         "strip_quotes": bool(raw_clean.get("strip_quotes", True)),
         "strip_whitespace": bool(raw_clean.get("strip_whitespace", True)),
         "skip_empty_rows": bool(raw_clean.get("skip_empty_rows", True)),
+        "strip_time_suffix": bool(raw_clean.get("strip_time_suffix", True)),
         "comment_prefixes": list(prefixes),
     }
 
@@ -168,7 +170,12 @@ def validate_recipe(recipe: Any) -> dict[str, Any]:
     if dcol is not None and (isinstance(dcol, bool) or not isinstance(dcol, int) or not (0 <= dcol <= 512)):
         raise CliError(ERR_BAD_ARGS, "time_config.date_col_index 必须为 null 或 0..512 整数")
     tfmt = raw_tc.get("format")
-    if tfmt not in _VALID_TIME_FORMATS:
+    if not isinstance(tfmt, str):
+        raise CliError(ERR_BAD_ARGS, f"不支持的时间格式：{tfmt!r}")
+    if tfmt.startswith("custom:"):
+        if not tfmt[len("custom:"):].strip() or len(tfmt) > 200:
+            raise CliError(ERR_BAD_ARGS, "自定义时间格式不能为空且长度须 <= 200")
+    elif tfmt not in _VALID_TIME_FORMATS:
         raise CliError(ERR_BAD_ARGS, f"不支持的时间格式：{tfmt!r}")
     tz_off = raw_tc.get("timezone_offset_s", 0)
     if isinstance(tz_off, bool) or not isinstance(tz_off, int) or not (-50400 <= tz_off <= 50400):
@@ -398,6 +405,7 @@ def make_default_recipe_from_inspect(inspect_res: dict[str, Any], *, name: str |
                 "strip_quotes": True,
                 "strip_whitespace": True,
                 "skip_empty_rows": True,
+                "strip_time_suffix": True,
                 "comment_prefixes": ["#", "//"],
             },
             "time_config": {

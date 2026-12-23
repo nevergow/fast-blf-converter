@@ -14,7 +14,6 @@ Key guarantees:
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 from typing import Any
 
@@ -44,52 +43,13 @@ from PySide6.QtWidgets import (
 import fast_blf_core as core
 
 try:
+    import external_preview
     import external_recipes
     import theme_tokens
 except ImportError:
-    from gui import external_recipes, theme_tokens
+    from gui import external_preview, external_recipes, theme_tokens
 
 MAX_PREVIEW_ROWS = 50
-
-
-def _clean_preview_cell(raw: str, strip_bt: bool, strip_q: bool, strip_ws: bool) -> str:
-    s = str(raw or "")
-    if strip_ws:
-        s = s.strip()
-    for _ in range(2):
-        if strip_bt and len(s) >= 2 and s.startswith("`") and s.endswith("`"):
-            s = s[1:-1]
-        if strip_q and len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
-            s = s[1:-1]
-        if strip_ws:
-            s = s.strip()
-    return s
-
-
-def _looks_valid_time_preview(val: str, fmt: str) -> bool:
-    if not val:
-        return False
-    if fmt in ("relative_s", "relative_ms", "unix_s", "unix_ms", "unix_us", "excel_serial_1900", "excel_serial_1904"):
-        try:
-            f = float(val)
-        except ValueError:
-            return False
-        if fmt.startswith("excel_"):
-            return 20000.0 <= f <= 80000.0
-        if fmt == "unix_s":
-            return 9e8 <= f <= 3e10
-        if fmt == "unix_ms":
-            return 9e11 <= f <= 3e13
-        if fmt == "unix_us":
-            return 9e14 <= f <= 3e16
-        return True
-    if re.match(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}", val) or re.match(r"^\d{14}", val) or re.match(r"^\d{1,2}:\d{2}", val):
-        return True
-    try:
-        float(val)
-        return fmt == "auto"
-    except ValueError:
-        return False
 
 
 class ExternalImportDialog(QDialog):
@@ -192,7 +152,10 @@ class ExternalImportDialog(QDialog):
         self.chk_ws.setChecked(bool(cleaning.get("strip_whitespace", True)))
         self.chk_skip_empty = QCheckBox("跳过空行/备注行", self)
         self.chk_skip_empty.setChecked(bool(cleaning.get("skip_empty_rows", True)))
-        for cb in (self.chk_backticks, self.chk_quotes, self.chk_ws, self.chk_skip_empty):
+        self.chk_time_suffix = QCheckBox("剥离时间末尾单位 (s / sec)", self)
+        self.chk_time_suffix.setChecked(bool(cleaning.get("strip_time_suffix", True)))
+        self.chk_time_suffix.setToolTip("如 2026/11/24 18:52:33.0s → 2026/11/24 18:52:33.0（仅当前一字符为数字时剥离）")
+        for cb in (self.chk_backticks, self.chk_quotes, self.chk_ws, self.chk_skip_empty, self.chk_time_suffix):
             cb.toggled.connect(self._refresh_preview_table)
             opt_row.addWidget(cb)
         opt_row.addStretch(1)
@@ -224,12 +187,50 @@ class ExternalImportDialog(QDialog):
             ("relative_ms", "相对毫秒 (ms)"),
         ):
             self.combo_time_fmt.addItem(fmt_lbl, fmt_id)
-        fidx = self.combo_time_fmt.findData(self._recipe["time_config"]["format"])
+        self.combo_time_fmt.addItem(
+            "自定义 (Excel 样式)", external_preview.CUSTOM_FORMAT_OPTION
+        )
+        combo_id, custom_text = external_preview.split_time_format(
+            str(self._recipe["time_config"]["format"])
+        )
+        fidx = self.combo_time_fmt.findData(combo_id)
         if fidx >= 0:
             self.combo_time_fmt.setCurrentIndex(fidx)
-        self.combo_time_fmt.currentIndexChanged.connect(self._refresh_preview_table)
+        self.combo_time_fmt.currentIndexChanged.connect(self._on_time_format_changed)
         time_row.addWidget(self.combo_time_fmt, 1)
         root.addLayout(time_row)
+
+        # ---- Excel-like custom time format + presets ----
+        custom_row = QHBoxLayout()
+        custom_row.setSpacing(8)
+        self.lbl_custom_fmt = QLabel("自定义时间格式：", self)
+        self.edit_custom_fmt = QLineEdit(self)
+        self.edit_custom_fmt.setObjectName("externalCustomTimeFormatEdit")
+        self.edit_custom_fmt.setPlaceholderText('例如 yyyy/MM/dd HH:mm:ss.f"s"  （Excel 风格）')
+        self.edit_custom_fmt.setClearButtonEnabled(True)
+        self.edit_custom_fmt.setText(custom_text)
+        self.edit_custom_fmt.textChanged.connect(self._refresh_preview_table)
+        custom_row.addWidget(self.lbl_custom_fmt)
+        custom_row.addWidget(self.edit_custom_fmt, 1)
+        root.addLayout(custom_row)
+
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+        preset_row.addWidget(QLabel("常用预设：", self))
+        for preset in external_preview.PREVIEW_TIME_FORMAT_PRESETS:
+            btn_preset = QPushButton(preset, self)
+            btn_preset.setObjectName("externalTimeFormatPresetBtn")
+            btn_preset.setToolTip(f"使用自定义时间格式 {preset}")
+            btn_preset.setStyleSheet("QPushButton { font-size: 11px; padding: 3px 8px; }")
+            btn_preset.clicked.connect(
+                lambda _c=False, pat=preset: self._apply_custom_format_preset(pat)
+            )
+            preset_row.addWidget(btn_preset)
+        preset_row.addStretch(1)
+        root.addLayout(preset_row)
+        self._sync_time_format_enabled()
+
+        # ---- Color Legend + Ambiguity/Status Banner ----
 
         # ---- Color Legend + Ambiguity/Status Banner ----
         leg_row = QHBoxLayout()
@@ -322,18 +323,73 @@ class ExternalImportDialog(QDialog):
         if menu.exec(self.table.viewport().mapToGlobal(pos)) is act_hdr:
             self.spin_header.setValue(r)
 
+    def _sync_time_format_enabled(self) -> None:
+        is_custom = (
+            self.combo_time_fmt.currentData()
+            == external_preview.CUSTOM_FORMAT_OPTION
+        )
+        self.edit_custom_fmt.setEnabled(is_custom)
+        self.lbl_custom_fmt.setEnabled(is_custom)
+
+    def _on_time_format_changed(self) -> None:
+        self._sync_time_format_enabled()
+        self._refresh_preview_table()
+
+    def _apply_custom_format_preset(self, pattern: str) -> None:
+        idx = self.combo_time_fmt.findData(external_preview.CUSTOM_FORMAT_OPTION)
+        if idx >= 0 and idx != self.combo_time_fmt.currentIndex():
+            self.combo_time_fmt.blockSignals(True)
+            self.combo_time_fmt.setCurrentIndex(idx)
+            self.combo_time_fmt.blockSignals(False)
+        self._sync_time_format_enabled()
+        self.edit_custom_fmt.setText(pattern)
+        self._refresh_preview_table()
+
+    def _cleaning_config(self) -> dict[str, Any]:
+        return {
+            "strip_backticks": self.chk_backticks.isChecked(),
+            "strip_quotes": self.chk_quotes.isChecked(),
+            "strip_whitespace": self.chk_ws.isChecked(),
+            "skip_empty_rows": self.chk_skip_empty.isChecked(),
+            "strip_time_suffix": self.chk_time_suffix.isChecked(),
+            "comment_prefixes": ["#", "//"],
+        }
+
+    def _current_time_format(self) -> str:
+        return external_preview.combine_time_format(
+            str(self.combo_time_fmt.currentData() or "auto"),
+            self.edit_custom_fmt.text(),
+        )
+
+    def _preview_spec(self) -> dict[str, Any]:
+        tcol = self.combo_time_col.currentData()
+        dcol = self.combo_date_col.currentData()
+        return external_preview.build_preview_spec(
+            header_row=int(self._header_row),
+            data_start_row=int(self._header_row) + 1,
+            time_col_index=int(tcol) if tcol is not None else 0,
+            date_col_index=int(dcol) if dcol is not None else None,
+            time_format=self._current_time_format(),
+            timezone_offset_s=int(self._recipe["time_config"].get("timezone_offset_s", 0)),
+            date1904=bool(self._inspect.get("date1904")),
+            cleaning=self._cleaning_config(),
+        )
+
+    def _evaluate_preview(self) -> dict[str, Any]:
+        rows = list(self._inspect.get("preview_rows") or [])[:MAX_PREVIEW_ROWS]
+        return external_preview.evaluate_preview(rows, self._preview_spec())
+
     def _current_headers(self) -> list[str]:
         rows = list(self._inspect.get("preview_rows") or [])
         if self._header_row < len(rows):
-            return [
-                _clean_preview_cell(
-                    c,
-                    self.chk_backticks.isChecked(),
-                    self.chk_quotes.isChecked(),
-                    self.chk_ws.isChecked(),
-                )
-                for c in rows[self._header_row]
-            ]
+            # 表头文本使用与真实导入相同的 Rust 清洗规则生成。
+            ev = self._evaluate_preview()
+            ev_rows = ev.get("rows") or []
+            if self._header_row < len(ev_rows):
+                cells = ev_rows[self._header_row].get("cells") or []
+                if cells:
+                    return [str(c.get("cleaned") or "") for c in cells]
+            return [str(c or "") for c in rows[self._header_row]]
         return []
 
     def _rebuild_column_controls(self) -> None:
@@ -383,64 +439,60 @@ class ExternalImportDialog(QDialog):
         self.table.setColumnCount(ncols)
         self.table.setHorizontalHeaderLabels([f"列 {i}" for i in range(ncols)])
 
-        strip_bt = self.chk_backticks.isChecked()
-        strip_q = self.chk_quotes.isChecked()
-        strip_ws = self.chk_ws.isChecked()
-        skip_empty = self.chk_skip_empty.isChecked()
-        tcol = self.combo_time_col.currentData()
-        dcol = self.combo_date_col.currentData()
-        tfmt = str(self.combo_time_fmt.currentData() or "auto")
+        ev = self._evaluate_preview()
+        ev_rows = ev.get("rows") or []
 
         c_gray = QColor("#ECEAE4")
         c_blue = QColor("#DFECF7")
         c_green = QColor("#E4F3EA")
         c_red = QColor("#FBE6E5")
 
-        ok_time = 0
-        fail_time = 0
-        fail_vals = 0
         for r_idx, raw_row in enumerate(rows):
-            first_non = next((c.strip() for c in raw_row if c.strip()), "")
-            is_comment = (not first_non and skip_empty) or first_non.startswith(("#", "//"))
-            is_header = r_idx == self._header_row
-            is_data = r_idx > self._header_row and not is_comment
+            row_ev = ev_rows[r_idx] if r_idx < len(ev_rows) else {}
+            kind = str(row_ev.get("kind") or "before")
+            cells = row_ev.get("cells") or []
             for c_idx in range(ncols):
                 raw_val = raw_row[c_idx] if c_idx < len(raw_row) else ""
-                cleaned = _clean_preview_cell(raw_val, strip_bt, strip_q, strip_ws)
+                cell_ev = cells[c_idx] if c_idx < len(cells) else {}
+                cleaned = str(cell_ev.get("cleaned") or "")
                 it = QTableWidgetItem(raw_val)
                 if cleaned != raw_val:
                     it.setToolTip(f"清洗后：{cleaned}")
-                if is_header:
+                if kind == "header":
                     it.setBackground(c_blue)
-                elif is_comment or r_idx < self._header_row:
+                elif kind in ("skip", "before"):
                     it.setBackground(c_gray)
-                elif is_data:
-                    if tcol is not None and c_idx == int(tcol):
-                        if _looks_valid_time_preview(cleaned, tfmt):
-                            it.setBackground(c_green)
-                            ok_time += 1
-                        else:
-                            it.setBackground(c_red)
-                            fail_time += 1
-                    elif dcol is not None and c_idx == int(dcol):
-                        if _looks_valid_time_preview(cleaned, tfmt):
-                            it.setBackground(c_green)
-                        else:
-                            it.setBackground(c_red)
-                            fail_time += 1
-                    elif cleaned:
-                        try:
-                            float(cleaned)
-                        except ValueError:
-                            it.setBackground(c_red)
-                            fail_vals += 1
+                elif kind == "data":
+                    if cell_ev.get("time_ok") is True:
+                        it.setBackground(c_green)
+                    elif cell_ev.get("time_ok") is False:
+                        it.setBackground(c_red)
+                    elif cell_ev.get("value_ok") is False:
+                        it.setBackground(c_red)
                 self.table.setItem(r_idx, c_idx, it)
 
+        ok_time = int(ev.get("ok_time") or 0)
+        fail_time = int(ev.get("fail_time") or 0)
+        fail_vals = int(ev.get("fail_values") or 0)
+        data_rows = int(ev.get("data_rows") or 0)
         self.lbl_stats.setText(
-            f"预览 {len(rows)} 行（封顶 50）· 有效时间 {ok_time} · 时间失败 {fail_time} · 异常数值 {fail_vals}"
+            f"预览 {len(rows)} 行（封顶 50）· 有效时间 {ok_time} 行"
+            f" · 时间失败 {fail_time} 行 · 异常数值 {fail_vals} 格"
         )
+
+        warn_msgs: list[str] = []
+        fmt_err = ev.get("format_error")
+        if fmt_err:
+            warn_msgs.append(f"自定义时间格式无效：{fmt_err}")
         tcands = list(self._inspect.get("time_candidates") or [])
-        warn_msgs = [str(c["warning"]) for c in tcands[:2] if c.get("warning")]
+        for cand in tcands[:2]:
+            if cand.get("warning"):
+                warn_msgs.append(str(cand["warning"]))
+        if data_rows > 0 and ok_time == 0 and not fmt_err:
+            warn_msgs.append(
+                "当前设置下没有任何一行能解析出有效时间，直接确认导入会失败；"
+                "请调整时间列 / 时间格式（可试自定义格式）或清洗选项。"
+            )
         if warn_msgs:
             pal = theme_tokens.current()
             self.lbl_warning.setStyleSheet(f"color: {pal.warning}; font-size: 12px;")
@@ -450,6 +502,10 @@ class ExternalImportDialog(QDialog):
             self.lbl_warning.setVisible(False)
 
     def build_recipe(self) -> dict[str, Any]:
+        ev = self._evaluate_preview()
+        fmt_err = ev.get("format_error")
+        if fmt_err:
+            raise ValueError(f"自定义时间格式无效：{fmt_err}")
         headers = self._current_headers()
         cols: list[dict[str, Any]] = []
         for r in range(self.col_table.rowCount()):
@@ -474,17 +530,11 @@ class ExternalImportDialog(QDialog):
                 "data_start_row": int(self._header_row) + 1,
                 "header_fingerprint": str(self._inspect.get("header_fingerprint") or ("0" * 64)),
                 "header_columns": headers,
-                "cleaning": {
-                    "strip_backticks": self.chk_backticks.isChecked(),
-                    "strip_quotes": self.chk_quotes.isChecked(),
-                    "strip_whitespace": self.chk_ws.isChecked(),
-                    "skip_empty_rows": self.chk_skip_empty.isChecked(),
-                    "comment_prefixes": ["#", "//"],
-                },
+                "cleaning": self._cleaning_config(),
                 "time_config": {
                     "col_index": int(self.combo_time_col.currentData() or 0),
                     "date_col_index": self.combo_date_col.currentData(),
-                    "format": str(self.combo_time_fmt.currentData() or "auto"),
+                    "format": self._current_time_format(),
                     "timezone_offset_s": int(self._recipe["time_config"].get("timezone_offset_s", 0)),
                     "default_offset_strategy": "absolute_origin",
                 },
@@ -526,10 +576,40 @@ class ExternalImportDialog(QDialog):
             return
         self._recipe = parsed
         self._header_row = int(parsed["header_row"])
-        self.spin_header.setValue(self._header_row)
         self._selected_cols = {int(c["index"]): (str(c["name"]), str(c.get("unit") or "")) for c in parsed["columns"]}
+        self._apply_recipe_to_controls()
         self._rebuild_column_controls()
         self._refresh_preview_table()
+
+    def _apply_recipe_to_controls(self) -> None:
+        """把（外来的）配方同步回所有可见控件；不触发级联刷新。"""
+        cleaning = self._recipe.get("cleaning") or {}
+        for cb, key in (
+            (self.chk_backticks, "strip_backticks"),
+            (self.chk_quotes, "strip_quotes"),
+            (self.chk_ws, "strip_whitespace"),
+            (self.chk_skip_empty, "skip_empty_rows"),
+            (self.chk_time_suffix, "strip_time_suffix"),
+        ):
+            cb.blockSignals(True)
+            cb.setChecked(bool(cleaning.get(key, True)))
+            cb.blockSignals(False)
+        combo_id, custom_text = external_preview.split_time_format(
+            str((self._recipe.get("time_config") or {}).get("format") or "auto")
+        )
+        self.combo_time_fmt.blockSignals(True)
+        idx = self.combo_time_fmt.findData(combo_id)
+        if idx >= 0:
+            self.combo_time_fmt.setCurrentIndex(idx)
+        self.combo_time_fmt.blockSignals(False)
+        self.edit_custom_fmt.blockSignals(True)
+        self.edit_custom_fmt.setText(custom_text)
+        self.edit_custom_fmt.blockSignals(False)
+        self._sync_time_format_enabled()
+        self.spin_header.blockSignals(True)
+        self.spin_header.setValue(int(self._recipe["header_row"]))
+        self.spin_header.blockSignals(False)
+        self._header_row = int(self._recipe["header_row"])
 
     def _on_save_recipe(self) -> None:
         try:

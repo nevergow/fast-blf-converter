@@ -39,6 +39,7 @@
         "strip_quotes": { "type": "boolean", "default": true },
         "strip_whitespace": { "type": "boolean", "default": true },
         "skip_empty_rows": { "type": "boolean", "default": true },
+        "strip_time_suffix": { "type": "boolean", "default": true, "description": "剥离时间末尾单位后缀（s/sec）" },
         "comment_prefixes": {
           "type": "array",
           "items": { "type": "string", "minLength": 1, "maxLength": 16 },
@@ -54,18 +55,28 @@
         "col_index": { "type": "integer", "minimum": 0, "maximum": 512 },
         "date_col_index": { "type": ["integer", "null"], "minimum": 0, "maximum": 512 },
         "format": {
-          "enum": [
-            "auto",
-            "iso",
-            "slash_ymd",
-            "compact_ymd",
-            "excel_serial_1900",
-            "excel_serial_1904",
-            "unix_s",
-            "unix_ms",
-            "unix_us",
-            "relative_s",
-            "relative_ms"
+          "oneOf": [
+            {
+              "enum": [
+                "auto",
+                "iso",
+                "slash_ymd",
+                "compact_ymd",
+                "excel_serial_1900",
+                "excel_serial_1904",
+                "unix_s",
+                "unix_ms",
+                "unix_us",
+                "relative_s",
+                "relative_ms"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "^custom:.+$",
+              "maxLength": 200,
+              "description": "Excel 风格自定义时间格式，如 custom:yyyy/MM/dd HH:mm:ss.f\"s\""
+            }
           ]
         },
         "timezone_offset_s": { "type": "integer", "minimum": -50400, "maximum": 50400, "default": 0 },

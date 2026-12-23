@@ -666,6 +666,9 @@ pub struct CleaningConfig {
     pub skip_empty_rows: bool,
     #[serde(default = "default_comment_prefixes")]
     pub comment_prefixes: Vec<String>,
+    /// 剥离时间字符串末尾的单位后缀（如 `s` / `sec` / `seconds`），仅当前一个字符是数字时生效。
+    #[serde(default = "default_true")]
+    pub strip_time_suffix: bool,
 }
 
 fn default_true() -> bool {
@@ -684,8 +687,25 @@ impl Default for CleaningConfig {
             strip_whitespace: true,
             skip_empty_rows: true,
             comment_prefixes: default_comment_prefixes(),
+            strip_time_suffix: true,
         }
     }
+}
+
+/// 剥离时间值末尾的单位后缀（`s` / `sec` / `secs` / `second` / `seconds`）。
+/// 只有后缀前一个非空字符是数字时才剥离，避免误伤普通文本（如 `status` / `12ms`）。
+pub(crate) fn strip_trailing_time_unit(s: &str) -> Option<&str> {
+    let trimmed = s.trim_end();
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in ["seconds", "second", "secs", "sec", "s"] {
+        if lower.ends_with(suffix) && trimmed.len() > suffix.len() {
+            let head = trimmed[..trimmed.len() - suffix.len()].trim_end();
+            if head.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+                return Some(head);
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn clean_cell(raw: &str, cfg: &CleaningConfig) -> String {
@@ -708,10 +728,19 @@ pub(crate) fn clean_cell(raw: &str, cfg: &CleaningConfig) -> String {
             s = s.trim().to_string();
         }
     }
+    if cfg.strip_time_suffix {
+        // 最多剥两轮，容忍 "33.0s sec" 这类拼接写法。
+        for _ in 0..2 {
+            match strip_trailing_time_unit(&s) {
+                Some(head) => s = head.to_string(),
+                None => break,
+            }
+        }
+    }
     s
 }
 
-fn is_comment_or_empty_row(row: &[String], cfg: &CleaningConfig) -> bool {
+pub(crate) fn is_comment_or_empty_row(row: &[String], cfg: &CleaningConfig) -> bool {
     let first_non_empty = row
         .iter()
         .map(|c| c.trim())
@@ -836,6 +865,11 @@ pub(crate) fn parse_timestamp_cell(
         return None;
     }
 
+    if let Some(pattern) = fmt.strip_prefix("custom:") {
+        // 类似 Excel 的「自定义时间格式」：与预览走同一个解析函数。
+        return crate::excel_time_format::parse_excel_datetime(&cleaned, pattern)
+            .map(|u| (u - tz_offset_s as f64, ParsedTimeKind::AbsoluteUnixS));
+    }
     match fmt {
         "iso" | "slash_ymd" | "compact_ymd" => {
             parse_naive_datetime_flexible(&cleaned, fmt)

@@ -22,7 +22,10 @@ pub mod computed;
 mod dbc_norm;
 mod decoder;
 mod error;
+mod excel_time_format;
 mod exporter;
+pub mod external_preview;
+mod external_standalone;
 pub mod external_table;
 mod external_xls;
 mod fast_blf;
@@ -2099,6 +2102,37 @@ fn inspect_external_table<'py>(
 }
 
 /// Stage C (C1): Open an empty PlotSession (zero BLF files) for standalone external Excel/CSV analysis.
+/// 外部数据预览求值：与真实导入共用 Rust 清洗 / 时间解析。
+#[pyfunction]
+fn evaluate_external_preview<'py>(
+    py: Python<'py>,
+    rows_json: &str,
+    spec_json: &str,
+) -> PyResult<Py<PyAny>> {
+    let rows: Vec<Vec<String>> = serde_json::from_str(rows_json)
+        .map_err(|e| PyErr::from(CoreError::bad_config(format!("预览行 JSON 无效：{e}"))))?;
+    let spec: external_preview::PreviewSpec = serde_json::from_str(spec_json)
+        .map_err(|e| PyErr::from(CoreError::bad_config(format!("预览配置 JSON 无效：{e}"))))?;
+    let res = external_preview::evaluate_preview_rows(&rows, &spec);
+    let val = serde_json::to_value(&res)
+        .map_err(|e| PyErr::from(CoreError::export_internal(format!("序列化预览结果失败：{e}"))))?;
+    plot_session::v2_external::json_value_to_py(py, &val)
+}
+
+/// 无活动 PlotSession 时对外部数据做一次真实解析（与 session.load_external_source 同一底层），
+/// 供 GUI 在「待配置」状态确认配方后立刻刷新卡片状态。
+#[pyfunction]
+fn load_external_table_standalone<'py>(
+    py: Python<'py>,
+    spec_json: &str,
+    origin_unix_s: Option<f64>,
+    raw_t_min: Option<f64>,
+) -> PyResult<Py<PyAny>> {
+    let val = external_standalone::load_external_source_standalone(spec_json, origin_unix_s, raw_t_min)
+        .map_err(PyErr::from)?;
+    plot_session::v2_external::json_value_to_py(py, &val)
+}
+
 #[pyfunction]
 fn open_empty_plot_session(py: Python<'_>, cache_dir: &str) -> PyResult<plot_session::PlotSession> {
     let dir = PathBuf::from(cache_dir);
@@ -2118,6 +2152,8 @@ fn fast_blf_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(open_plot_session, m)?)?;
     m.add_function(wrap_pyfunction!(open_empty_plot_session, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_external_table, m)?)?;
+    m.add_function(wrap_pyfunction!(evaluate_external_preview, m)?)?;
+    m.add_function(wrap_pyfunction!(load_external_table_standalone, m)?)?;
     m.add_function(wrap_pyfunction!(compute_source_identity, m)?)?;
     m.add_function(wrap_pyfunction!(regex_match_indices, m)?)?;
     m.add_class::<decoder::cancel::CancelToken>()?;

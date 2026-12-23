@@ -87,6 +87,7 @@ try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path �
     import external_data_panel
     import external_drop_routing
     import external_import_dialog
+    import external_source_preflight
     import external_recipes
     import project_session
     import i18n
@@ -225,7 +226,7 @@ except ImportError:  # 作为包导入（gui.main）时
     from gui import export_defaults
     from gui import export_formula_panel
     from gui import external_align_dialog
-    from gui import external_data_panel
+    from gui import external_data_panel, external_source_preflight
     from gui import external_drop_routing
     from gui import external_import_dialog
     from gui import external_recipes
@@ -10625,6 +10626,18 @@ class MainWindow(QMainWindow):
             imported_ids.append(sid)
         if imported_ids and self._active_plot_session() is None:
             self._ensure_external_plot_session()
+        if imported_ids and self._active_plot_session() is None:
+            # BLF/DBC 条目已存在但尚未打开预览会话：先做一次真实解析校验，
+            # 让「待配置」立刻变成已解析（信号可见），而不是静默等待后续预览。
+            for sid in imported_ids:
+                rec = self.external_sources.get(sid)
+                if rec is not None and rec.status == "pending":
+                    res = external_source_preflight.refresh_record_without_session(rec)
+                    if not res.get("ok"):
+                        self._notify(
+                            f"加载外部数据 {Path(rec.path).name} 失败：{res.get('error')}",
+                            level="error", toast=True,
+                        )
         self.external_data_panel.refresh(self.external_sources.list_sources())
         if imported_ids:
             if self._workspace_mode == "preview" and self._sidebar_collapsed.get("other"):
@@ -10650,8 +10663,25 @@ class MainWindow(QMainWindow):
             dlg.deleteLater()
         rec.sheet_name = rec.recipe.get("sheet_name")
         sess = self._active_plot_session()
+        if sess is None:
+            sess = self._ensure_external_plot_session()
         if sess is not None:
-            self.external_sources.load_into_session(source_id, sess)
+            try:
+                self.external_sources.load_into_session(source_id, sess)
+            except Exception as exc:  # noqa: BLE001
+                self._notify(
+                    f"重新解析外部数据 {Path(rec.path).name} 失败：{exc}",
+                    level="error", toast=True,
+                )
+        else:
+            # 没有可用的 PlotSession（例如 BLF 条目已加入但尚未预览）时，
+            # 立即用 Rust 核心同一套解析校验配方并刷新卡片状态/信号列表。
+            res = external_source_preflight.refresh_record_without_session(rec)
+            if not res.get("ok"):
+                self._notify(
+                    f"重新解析外部数据 {Path(rec.path).name} 失败：{res.get('error')}",
+                    level="error", toast=True,
+                )
         self.external_data_panel.refresh(self.external_sources.list_sources())
         return True
 
