@@ -44,7 +44,7 @@ Download the package for your platform from [GitHub Releases](https://github.com
 > xattr -cr /Applications/FastBLFConverter.app
 > ```
 
-**Release notes:** See [V2.0.2 release notes](docs/releases/v2.0.2.md) (and [V2.0.1](docs/releases/v2.0.1.md), [V2.0.0](docs/releases/v2.0.0.md)) for full changes, upgrade notes, and limitations.
+**Release notes:** See [V2.0.3 release notes](docs/releases/v2.0.3.md) (and [V2.0.2](docs/releases/v2.0.2.md), [V2.0.1](docs/releases/v2.0.1.md), [V2.0.0](docs/releases/v2.0.0.md)) for full changes, upgrade notes, and limitations.
 
 ## Quick start
 
@@ -100,6 +100,15 @@ INCA `.dat` and ASAM MDF 3.x / 4.x (`.mdf`, `.mf4`) files carry their own channe
 | **Offline HTML** | Sharing interactive waveforms and statistics in a browser | Single self-contained `.html` file with embedded ECharts | Works completely offline; uses min/max bucketed series (default 1,200 buckets via CLI) rather than raw multi-million-row tables. |
 
 Wide-table resampling enforces a `20,000,000` grid-point cap and a configurable memory budget (default `1536 MB`) to avoid out-of-memory crashes on long high-frequency logs.
+
+## What is new in V2.0.3
+
+Key fixes in **V2.0.3** ([full release notes](docs/releases/v2.0.3.md)):
+
+- **External bench data import:** the import dialog defaults to Auto time-format detection and previews the first 50 rows; relative seconds are recognized; imported sources stay valid across BLF imports/remounts and app restarts, and real failures show the concrete error text.
+- **Event annotation management:** the canvas context menu gains **Manage Annotations…** plus edit/delete shortcuts near an annotation; the manager lists time, label/note and type, and supports jump, edit, delete and clear all.
+- **Enum labels on Y-axis ticks:** lanes/axes with a single `VAL_` signal display enum text next to integer ticks (elided, collision-thinned, with padding); full text remains in hover/readout.
+- **Large BLF loading:** preview assembly for large logs is faster (a timing probe is included); the live readout gains a per-row eye toggle synced with the canvas and signal tree, reference-line cards elide long signal names, and the sidebar's **Other Data** group is unified with BLF/DBC with all three groups collapsing upward.
 
 ## What is new in V2.0.2
 
