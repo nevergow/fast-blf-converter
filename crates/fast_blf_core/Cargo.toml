@@ -42,6 +42,8 @@ chrono = "0.4"
 encoding_rs = "0.8"
 # N2：AI v2 inspect --regex 线性时间无回溯正则匹配（已在 Cargo.lock 解析）。
 regex = "1"
+# 旧版 .xls (BIFF8) 只读解析（与 .xlsx 走同一套时间/列清洗管线）。
+calamine = "0.40"
 
 [dev-dependencies]
 tempfile = "3"

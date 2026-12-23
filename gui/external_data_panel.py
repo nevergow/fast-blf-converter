@@ -36,7 +36,7 @@ except ImportError:
     import theme_tokens
     import icons as ui_icons
 
-EXTERNAL_EXTENSIONS = {".xlsx", ".csv", ".tsv"}
+EXTERNAL_EXTENSIONS = {".xlsx", ".xls", ".csv", ".tsv"}
 
 
 def is_external_data_path(path: str | Path) -> bool:
@@ -298,7 +298,7 @@ class ExternalDataPanel(QFrame):
         pal = theme_tokens.current()
         if not sources:
             empty = QLabel(
-                "Drop .xlsx / .csv data files here" if en else "可拖入 .xlsx / .csv 数据文件",
+                "Drop .xlsx / .xls / .csv data files here" if en else "可拖入 .xlsx / .xls / .csv 数据文件",
                 self._body,
             )
             empty.setWordWrap(True)

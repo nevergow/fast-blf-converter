@@ -24,6 +24,7 @@ mod decoder;
 mod error;
 mod exporter;
 pub mod external_table;
+mod external_xls;
 mod fast_blf;
 pub mod frame_cache;
 pub mod mdf3;

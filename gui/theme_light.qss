@@ -2285,6 +2285,26 @@ QTreeWidget#blfFileTree[dropActive="true"] {
     background-color: #F4F1EA;
 }
 
+QFrame#previewExternalPanel[dropActive="true"],
+QFrame#previewDbcPanel[dropActive="true"] {
+    border: 1.5px dashed #1C1B19;
+    background-color: #F4F1EA;
+}
+
+QScrollArea#externalDataScroll[dropActive="true"] {
+    border: 1.5px dashed #1C1B19;
+    background-color: #F4F1EA;
+}
+
+QLabel#fbcDropOverlay {
+    background-color: rgba(244, 241, 234, 238);
+    border: 3px dashed #1C1B19;
+    color: #1C1B19;
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: 1px;
+}
+
 QToolButton#parseToggleBtn {
     background-color: transparent;
     color: #5A5751;

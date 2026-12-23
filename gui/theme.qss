@@ -2286,6 +2286,27 @@ QTreeWidget#blfFileTree[dropActive="true"] {
     background-color: #1A2431;
 }
 
+/* 拖拽分流高亮：其他数据 / DBC 信号分组（与 BLF 分组同一视觉语言） */
+QFrame#previewExternalPanel[dropActive="true"],
+QFrame#previewDbcPanel[dropActive="true"] {
+    border: 1.5px dashed #D4724E;
+    background-color: #1A2636;
+}
+
+QScrollArea#externalDataScroll[dropActive="true"] {
+    border: 1.5px dashed #D4724E;
+    background-color: #1A2431;
+}
+
+QLabel#fbcDropOverlay {
+    background-color: rgba(16, 26, 38, 235);
+    border: 3px dashed #D4724E;
+    color: #E8EDF3;
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: 1px;
+}
+
 QToolButton#parseToggleBtn {
     background-color: transparent;
     color: #AAB3C0;

@@ -1231,6 +1231,69 @@ pub fn inspect_external_table_impl(
         .to_lowercase();
     let cfg = CleaningConfig::default();
 
+    if ext == "xls" {
+        // 旧版 BIFF .xls：经 calamine 转成与 .xlsx 相同的单元格矩阵后走同一套识别。
+        let sheets = crate::external_xls::read_xls_sheets(path)
+            .map_err(|e| CoreError::blf_open(format!("读取外部数据文件失败：{e}")))?;
+        let mut sheet_metas: Vec<ExternalSheetMeta> = Vec::new();
+        let mut previews_by_sheet: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+        for (index, (name, rows)) in sheets.iter().enumerate() {
+            let mut valid_rows = 0usize;
+            for row in rows.iter() {
+                let non_empty = row.iter().filter(|c| !c.trim().is_empty()).count();
+                if non_empty >= 2 && !is_comment_or_empty_row(row, &cfg) {
+                    valid_rows += 1;
+                }
+            }
+            sheet_metas.push(ExternalSheetMeta {
+                name: name.clone(),
+                index,
+                valid_rows,
+                total_rows: rows.len(),
+            });
+            previews_by_sheet
+                .insert(name.clone(), rows.iter().take(preview_cap).cloned().collect());
+        }
+        let selected_name = if let Some(req) = requested_sheet.filter(|s| !s.is_empty()) {
+            if previews_by_sheet.contains_key(req) {
+                req.to_string()
+            } else {
+                return Err(CoreError::bad_config(format!("工作簿中不存在工作表：{req}")));
+            }
+        } else {
+            sheet_metas
+                .iter()
+                .max_by(|a, b| a.valid_rows.cmp(&b.valid_rows).then_with(|| b.index.cmp(&a.index)))
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| sheet_metas[0].name.clone())
+        };
+        let preview_rows = previews_by_sheet.remove(&selected_name).unwrap_or_default();
+        let header_row = suggest_header_row(&preview_rows, &cfg);
+        let header_columns: Vec<String> = preview_rows
+            .get(header_row)
+            .map(|r| r.iter().map(|c| clean_cell(c, &cfg)).collect())
+            .unwrap_or_default();
+        let header_fp = compute_header_fingerprint("xlsx", &header_columns);
+        let time_candidates = detect_time_candidates(&preview_rows, header_row, false, &cfg);
+        return Ok(ExternalInspectResult {
+            file_path: path.to_string_lossy().to_string(),
+            file_kind: "xlsx".to_string(),
+            file_sha256,
+            file_size,
+            encoding: "utf-8".to_string(),
+            has_bom: false,
+            delimiter: String::new(),
+            date1904: false,
+            sheets: sheet_metas,
+            selected_sheet: Some(selected_name),
+            preview_rows,
+            suggested_header_row: header_row,
+            header_columns,
+            header_fingerprint: header_fp,
+            time_candidates,
+        });
+    }
+
     if ext == "xlsx" {
         let mut zip = SimpleZip::open(path)?;
         let (sheet_infos, date1904) = parse_workbook_sheets(&mut zip)?;
@@ -1534,6 +1597,21 @@ pub fn load_external_table_impl(
             r_idx += 1;
             true
         });
+    } else if ext == "xls" {
+        let sheets = crate::external_xls::read_xls_sheets(path)
+            .map_err(|e| CoreError::blf_open(format!("读取外部数据文件失败：{e}")))?;
+        let target = if let Some(req) = spec.sheet_name.as_deref().filter(|s| !s.is_empty()) {
+            sheets
+                .iter()
+                .find(|(name, _)| name == req)
+                .ok_or_else(|| CoreError::bad_config(format!("工作簿中不存在工作表：{req}")))?
+        } else {
+            &sheets[0]
+        };
+        selected_sheet = Some(target.0.clone());
+        for (r_idx, row) in target.1.iter().enumerate() {
+            process_row(r_idx, row.clone(), false);
+        }
     } else {
         let (text, _enc, _bom) = decode_csv_bytes(&raw_bytes, &spec.encoding);
         let delim = if spec.delimiter == "auto" || spec.delimiter.is_empty() {

@@ -85,6 +85,7 @@ try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path �
     import export_formula_panel
     import external_align_dialog
     import external_data_panel
+    import external_drop_routing
     import external_import_dialog
     import external_recipes
     import project_session
@@ -225,6 +226,7 @@ except ImportError:  # 作为包导入（gui.main）时
     from gui import export_formula_panel
     from gui import external_align_dialog
     from gui import external_data_panel
+    from gui import external_drop_routing
     from gui import external_import_dialog
     from gui import external_recipes
     from gui import project_session
@@ -10420,82 +10422,89 @@ class MainWindow(QMainWindow):
                 break
         return handled
 
-    def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+    # ------------------------------------------------------ 拖拽目标分流 ------
+    def _drag_targets_for_event(self, event):
+        """把一次拖拽按后缀分流到对应分组;忙碌/无 URL 时返回 None。"""
         if self._is_export_or_preview_busy() or not event.mimeData().hasUrls():
+            return None
+        return external_drop_routing.classify_drop_paths(
+            [url.toLocalFile() for url in event.mimeData().urls()]
+        )
+
+    def _set_group_drop_active(self, group: str, active: bool) -> None:
+        """给分组面板设置 QSS 高亮属性: group in {'other', 'dbc'}。"""
+        widgets = {
+            "other": (
+                getattr(self, "external_side_panel", None),
+                getattr(self, "external_scroll", None),
+            ),
+            "dbc": (getattr(self, "dbc_side_panel", None),),
+        }.get(group, ())
+        for widget in widgets:
+            external_drop_routing.set_widget_drop_active(widget, active)
+
+    def _sync_project_drop_overlay(self, show: bool) -> None:
+        overlay = getattr(self, "_project_drop_overlay", None)
+        if show:
+            if overlay is None:
+                overlay = external_drop_routing.ProjectDropOverlay(self)
+                self._project_drop_overlay = overlay
+            overlay.show_hint("松开鼠标,打开 .fbc 工程")
+        elif overlay is not None:
+            overlay.hide_hint()
+
+    def _apply_drag_feedback(self, targets, event) -> None:
+        """按分类结果刷新三个分组高亮、DBC 悬停通道与工程提示层。"""
+        self._set_blf_drop_active(bool(targets.blf))
+        self._set_group_drop_active("other", bool(targets.external))
+        self._set_group_drop_active("dbc", bool(targets.dbc))
+        self._sync_project_drop_overlay(bool(targets.fbc))
+        if targets.dbc:
+            self._sync_dbc_drag_hover(event)
+        else:
+            self.signal_view.clear_drop_hover()
+
+    def _clear_drag_feedback(self) -> None:
+        self._set_blf_drop_active(False)
+        self._set_group_drop_active("other", False)
+        self._set_group_drop_active("dbc", False)
+        self._sync_project_drop_overlay(False)
+        self.signal_view.clear_drop_hover()
+
+    def _expand_sidebar_for_drag(self, targets) -> None:
+        """预览模式下拖入时若目标分组折叠,自动展开以给出可见落点。"""
+        if self._workspace_mode != "preview":
+            return
+        for attr, section in (("blf", "blf"), ("dbc", "dbc"), ("external", "other")):
+            if getattr(targets, attr, False) and self._sidebar_collapsed.get(section):
+                self.set_sidebar_section_collapsed(section, False)
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        targets = self._drag_targets_for_event(event)
+        if targets is None or not targets.any:
+            self._clear_drag_feedback()
             event.ignore()
             return
-        has_blf = False
-        has_dbc = False
-        has_json = False
-        for url in event.mimeData().urls():
-            local = url.toLocalFile()
-            if not local:
-                continue
-            if _is_log_file(local) or os.path.isdir(local):
-                has_blf = True
-            elif local.lower().endswith(".dbc"):
-                has_dbc = True
-            elif os.path.isfile(local) and (
-                external_data_panel.is_external_data_path(local)
-                or project_session.is_fbc_project_path(local)
-            ):
-                has_blf = True
-            elif os.path.isfile(local) and (
-                local.lower().endswith(".json")
-                or external_data_panel.is_external_data_path(local)
-                or project_session.is_fbc_project_path(local)
-            ):
-                has_json = True
-        if has_blf or has_dbc or has_json:
-            if has_blf and self._workspace_mode == "preview" and self._sidebar_collapsed.get("blf"):
-                self.set_sidebar_section_collapsed("blf", False)
-            if has_dbc and self._workspace_mode == "preview" and self._sidebar_collapsed.get("dbc"):
-                self.set_sidebar_section_collapsed("dbc", False)
-            if has_blf:
-                self._set_blf_drop_active(True)
-            self._sync_dbc_drag_hover(event)
-            event.acceptProposedAction()
-            return
-        event.ignore()
+        self._expand_sidebar_for_drag(targets)
+        self._apply_drag_feedback(targets, event)
+        event.acceptProposedAction()
 
     def dragMoveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        if self._is_export_or_preview_busy() or not event.mimeData().hasUrls():
-            self._set_blf_drop_active(False)
+        targets = self._drag_targets_for_event(event)
+        if targets is None or not targets.any:
+            self._clear_drag_feedback()
             event.ignore()
             return
-        has_blf = False
-        has_dbc = False
-        for url in event.mimeData().urls():
-            local = url.toLocalFile()
-            if not local:
-                continue
-            if _is_log_file(local) or os.path.isdir(local):
-                has_blf = True
-            elif local.lower().endswith(".dbc"):
-                has_dbc = True
-            elif os.path.isfile(local) and (
-                external_data_panel.is_external_data_path(local)
-                or project_session.is_fbc_project_path(local)
-            ):
-                has_blf = True
-        if has_blf or has_dbc:
-            self._set_blf_drop_active(has_blf)
-            self._sync_dbc_drag_hover(event)
-            event.acceptProposedAction()
-            return
-        self._set_blf_drop_active(False)
-        self.signal_view.clear_drop_hover()
-        event.ignore()
+        self._apply_drag_feedback(targets, event)
+        event.acceptProposedAction()
 
     def dragLeaveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        self._set_blf_drop_active(False)
-        self.signal_view.clear_drop_hover()
+        self._clear_drag_feedback()
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event) -> None:  # noqa: N802 - Qt 命名
-        self._set_blf_drop_active(False)
+        self._clear_drag_feedback()
         if self._is_export_or_preview_busy() or not event.mimeData().hasUrls():
-            self.signal_view.clear_drop_hover()
             event.ignore()
             return
         hovered_ch = self._sync_dbc_drag_hover(event)
@@ -10517,7 +10526,7 @@ class MainWindow(QMainWindow):
             self,
             "添加其他数据文件（Excel / CSV）",
             start_dir,
-            "其他数据 (*.xlsx *.csv *.tsv);;Excel (*.xlsx);;CSV (*.csv *.tsv);;所有文件 (*)",
+            "其他数据 (*.xlsx *.xls *.csv *.tsv);;Excel (*.xlsx *.xls);;CSV (*.csv *.tsv);;所有文件 (*)",
         )
         if paths:
             self._remember_dir("last_blf_dir", paths[0])
