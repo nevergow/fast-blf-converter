@@ -125,16 +125,44 @@ def _unpack_blf_systemtime(head: bytes, offset: int) -> float | None:
 
 
 def _read_log_time_bounds(path: str) -> tuple[float | None, float | None]:
-    """O(1) 读取 BLF 头起止墙钟 ``(t_start_epoch, t_stop_epoch)``（MDF3 返回起点）。"""
+    """O(1) 读取 BLF 头起止墙钟 ``(t_start_epoch, t_stop_epoch)``（MDF 返回起点）。
+
+    同时支持 MDF 3.x（``HD`` + ``hd_date_str``/``hd_time_str``）与 MDF 4.x
+    （``##HD`` + ``hd_start_time_ns``，按 ``hd_time_flags`` 处理本地时间/UTC 偏移）。
+    MDF 4.x 的口径与 Rust ``open_mdf4`` 保持一致：这样 ``.mdf`` 后缀的 MDF 4.10
+    文件不会拿 MDF 3 头偏移去解出垃圾时间，录制时间排序与切片时间轴兜底也不会
+    退回文件 mtime。
+    """
     try:
         with open(path, "rb") as fh:
-            head = fh.read(228)
+            head = fh.read(512)
         if len(head) >= 56 and head[0:4] == b"LOGG":
             t0 = _unpack_blf_systemtime(head, 40)
             t1 = _unpack_blf_systemtime(head, 56) if len(head) >= 72 else None
             if t0 is not None and t1 is not None and t1 >= t0:
                 return t0, t1
             return t0, None
+        elif len(head) >= 104 and head[0:3] == b"MDF" and head[64:68] == b"##HD":
+            # MDF 4.x：IDBLOCK(64) + ##HD 块头(24) + links_nr*8 才到 HD 数据区。
+            version = int.from_bytes(head[28:30], "little")
+            if 400 <= version < 500:
+                hd_links = int.from_bytes(head[80:88], "little")
+                data_off = 64 + 24 + hd_links * 8
+                if 0 <= hd_links <= 64 and len(head) >= data_off + 13:
+                    start_ns = int.from_bytes(head[data_off:data_off + 8], "little")
+                    tz_min = int.from_bytes(
+                        head[data_off + 8:data_off + 10], "little", signed=True
+                    )
+                    dst_min = int.from_bytes(
+                        head[data_off + 10:data_off + 12], "little", signed=True
+                    )
+                    time_flags = head[data_off + 12]
+                    if 631_152_000_000_000_000 <= start_ns <= 4_102_444_800_000_000_000:
+                        epoch = start_ns / 1e9
+                        # time_flags bit0 = 本地时间；bit1 = 偏移量有效。
+                        if (time_flags & 0x01) == 0 and (time_flags & 0x02) != 0:
+                            epoch += (tz_min + dst_min) * 60.0
+                        return epoch, None
         elif len(head) >= 100 and head[0:3] == b"MDF" and head[64:66] == b"HD":
             d_str = head[82:92].decode("ascii", errors="ignore").strip("\x00 ")
             t_str = head[92:100].decode("ascii", errors="ignore").strip("\x00 ")
