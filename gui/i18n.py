@@ -1121,7 +1121,10 @@ class _I18nEventFilter(QObject):
     """拦截弹出的菜单与对话框 Show 事件，确保动态创建的弹窗在英文模式下也自动翻译。"""
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
-        if is_english() and event.type() == QEvent.Type.Show:
+        # 先判事件类型再判语言：绝大多数事件（Paint/Polish/Resize…）都不是 Show，
+        # 避免为每个事件都进入 is_english() → current_language() 的环境变量查找
+        # （打开 495 条信号时仅此一项就有约 2.5 万次多余调用）。
+        if event.type() == QEvent.Type.Show and is_english():
             if isinstance(watched, QMenu):
                 _translate_actions(watched.actions())
             elif isinstance(watched, QDialog):

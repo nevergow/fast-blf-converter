@@ -399,19 +399,43 @@ def _golden_angle_color(base_hex: str, step: int, theme_mode: str) -> str:
     return adapt_color_for_theme(raw, theme_mode)
 
 
+_THEME_TOKENS_MODULE: object | None = None
+_THEME_TOKENS_RESOLVED: bool = False
+
+
+def _theme_tokens_module() -> object | None:
+    """缓存 theme_tokens 模块引用。
+
+    ``palette_colors`` 在打开预览时会被逐条信号调用（495 条信号 → 495 次），
+    而函数内的 ``import theme_tokens`` 每次都会走一遍 importlib 查找（约 90µs/次，
+    合计 ~45ms）。模块引用只需解析一次。
+    """
+    global _THEME_TOKENS_MODULE, _THEME_TOKENS_RESOLVED
+    if not _THEME_TOKENS_RESOLVED:
+        try:
+            import theme_tokens as _tt  # type: ignore
+        except ImportError:
+            try:
+                from gui import theme_tokens as _tt  # type: ignore
+            except Exception:  # noqa: BLE001
+                _tt = None
+        _THEME_TOKENS_MODULE = _tt
+        _THEME_TOKENS_RESOLVED = True
+    return _THEME_TOKENS_MODULE
+
+
 def palette_colors(palette_id: str | None, theme_mode: str = "light") -> list[str]:
     """返回某套色板在指定主题下的完整颜色列表。"""
     spec = get_palette(palette_id)
     if spec.id == DEFAULT_PALETTE_ID:
         # 优先使用 theme_tokens 中精调的浅/深色仪表色板（确保主题切换与测试口径完全一致）
         try:
-            try:
-                import theme_tokens  # type: ignore
-            except ImportError:
-                from gui import theme_tokens  # type: ignore
+            tt = _theme_tokens_module()
+            if tt is None:
+                raise ImportError("theme_tokens unavailable")
             if str(theme_mode).lower() == "dark":
-                return list(theme_tokens.DARK_PALETTE.series_palette)
-            return list(theme_tokens.LIGHT_PALETTE.series_palette)
+                return list(tt.DARK_PALETTE.series_palette)  # type: ignore[attr-defined]
+            return list(tt.LIGHT_PALETTE.series_palette)  # type: ignore[attr-defined]
         except Exception:  # noqa: BLE001
             pass
     return [adapt_color_for_theme(c, theme_mode) for c in spec.colors]
