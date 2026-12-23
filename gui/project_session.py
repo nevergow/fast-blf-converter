@@ -207,19 +207,46 @@ def build_fbc_project(
     for es in external_sources:
         enc_p, is_rel = _encode_path(es["path"], proj_dir)
         sha, sz = _file_identity(es["path"])
-        ext_entries.append(
-            {
-                "source_id": str(es["source_id"]),
-                "path": enc_p,
-                "is_relative": is_rel,
-                "sha256": sha or es.get("file_sha256"),
-                "size_bytes": sz,
-                "sheet_name": es.get("sheet_name"),
-                "origin_unix_s": es.get("origin_unix_s"),
-                "time_offset_s": float(es.get("time_offset_s", 0.0)),
-                "recipe": dict(es["recipe"]),
-            }
-        )
+        entry: dict[str, Any] = {
+            "source_id": str(es["source_id"]),
+            "path": enc_p,
+            "is_relative": is_rel,
+            "sha256": sha or es.get("file_sha256"),
+            "size_bytes": sz,
+            "sheet_name": es.get("sheet_name"),
+            "origin_unix_s": es.get("origin_unix_s"),
+            "time_offset_s": float(es.get("time_offset_s", 0.0)),
+            "recipe": dict(es["recipe"]),
+        }
+        display_name = es.get("display_name")
+        if isinstance(display_name, str) and display_name.strip():
+            entry["display_name"] = display_name[:256]
+        merged_from = es.get("merged_from")
+        if isinstance(merged_from, list) and merged_from:
+            segs_out: list[dict[str, Any]] = []
+            for snap in merged_from[:64]:
+                if not isinstance(snap, dict):
+                    continue
+                snap_out = dict(snap)
+                sp = snap_out.get("path")
+                if isinstance(sp, str) and sp:
+                    enc_snap, rel_snap = _encode_path(sp, proj_dir)
+                    snap_out["path"] = enc_snap
+                    snap_out["is_relative"] = rel_snap
+                segs_out.append(snap_out)
+            entry["merged_from"] = segs_out
+            entry["merge_policy"] = str(es.get("merge_policy") or "prefer_later")
+            entry["gap_threshold_s"] = float(es.get("gap_threshold_s", 1.0))
+        gaps = es.get("gaps")
+        if isinstance(gaps, list) and gaps:
+            try:
+                entry["gaps"] = [[float(g[0]), float(g[1])] for g in gaps[:512]]
+            except (TypeError, ValueError, IndexError):
+                pass
+        seg_info = es.get("segments_info")
+        if isinstance(seg_info, list) and seg_info:
+            entry["segments_info"] = [dict(x) for x in seg_info[:64] if isinstance(x, dict)]
+        ext_entries.append(entry)
 
     payload: dict[str, Any] = {
         "schema_version": FBC_SCHEMA_VERSION,
@@ -309,7 +336,24 @@ def load_fbc_project(project_path: str | Path) -> dict[str, Any]:
             )
         elif not sha_ok:
             fingerprint_warnings.append(f"外部台架文件内容已变更：{full.name}")
-        resolved_exts.append({**item, "resolved_path": str(full), "exists": exists, "fingerprint_ok": sha_ok})
+        resolved_item = {**item, "resolved_path": str(full), "exists": exists, "fingerprint_ok": sha_ok}
+        if isinstance(item.get("merged_from"), list):
+            segs_resolved: list[dict[str, Any]] = []
+            for snap in item["merged_from"]:
+                if not isinstance(snap, dict):
+                    continue
+                snap = dict(snap)
+                sp = snap.get("path")
+                if isinstance(sp, str) and sp:
+                    try:
+                        snap["path"] = str(
+                            _decode_path(sp, bool(snap.get("is_relative", True)), proj_dir)
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                segs_resolved.append(snap)
+            resolved_item["merged_from"] = segs_resolved
+        resolved_exts.append(resolved_item)
 
     return {
         "project_path": str(proj_path),

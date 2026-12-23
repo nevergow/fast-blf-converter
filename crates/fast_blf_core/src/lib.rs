@@ -24,6 +24,7 @@ mod decoder;
 mod error;
 mod excel_time_format;
 mod exporter;
+pub mod external_merge;
 pub mod external_preview;
 mod external_standalone;
 pub mod external_table;

@@ -30,9 +30,11 @@ pub(super) struct ExternalSourceState {
     pub(super) origin_unix_s: Option<f64>,
     pub(super) time_offset_s: f64,
     pub(super) columns: Vec<LoadedExternalColumn>,
+    /// 合并段的断档区间（会话 raw 坐标）；普通单文件为空。
+    pub(super) gaps: Vec<(f64, f64)>,
 }
 
-fn materialize_external_column(col: &LoadedExternalColumn, offset_s: f64) -> Arc<ComputedSignalData> {
+pub(super) fn materialize_external_column(col: &LoadedExternalColumn, offset_s: f64) -> Arc<ComputedSignalData> {
     let shifted_times: Vec<f64> = col.raw_times.iter().map(|&t| t + offset_s).collect();
     let (pyramid, stats) = build_computed_pyramid_and_stats(&col.values);
     Arc::new(ComputedSignalData {
@@ -51,7 +53,7 @@ fn materialize_external_column(col: &LoadedExternalColumn, offset_s: f64) -> Arc
     })
 }
 
-fn expand_session_time_bounds(state: &mut SessionState) {
+pub(super) fn expand_session_time_bounds(state: &mut SessionState) {
     let mut lo = state.meta.t_min;
     let mut hi = state.meta.t_max;
     let mut any = state.meta.messages.iter().any(|m| m.frames > 0);
@@ -74,6 +76,24 @@ fn expand_session_time_bounds(state: &mut SessionState) {
         updated.t_min = lo;
         updated.t_max = hi;
         state.meta = Arc::new(updated);
+    }
+}
+
+/// 一段外部数据的会话 raw 时间范围（min start / max end）；无有效样本时返回 (None, None)。
+pub(super) fn ext_time_range(columns: &[LoadedExternalColumn]) -> (Option<f64>, Option<f64>) {
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for c in columns {
+        if let (Some(&a), Some(&b)) = (c.raw_times.first(), c.raw_times.last()) {
+            let (a, b) = if a <= b { (a, b) } else { (b, a) };
+            lo = lo.min(a);
+            hi = hi.max(b);
+        }
+    }
+    if lo.is_finite() && hi.is_finite() {
+        (Some(lo), Some(hi))
+    } else {
+        (None, None)
     }
 }
 
@@ -100,6 +120,7 @@ impl SessionInner {
         };
 
         let loaded = load_external_table_impl(&spec, sess_abs_origin_s, sess_raw_t_min)?;
+        let (start_s, end_s) = ext_time_range(&loaded.columns);
         let offset_s = loaded.time_offset_s;
 
         // Build pyramids outside lock for speed
@@ -124,8 +145,14 @@ impl SessionInner {
                 }
             }
             // Remove any previous columns from this same source_id
+            // 同一 source_id 重新载入 / 合并覆盖时：旧键若在合并结果里仍存在，
+            // 保留它的 active 状态（画布可见性），否则重载后曲线会莫名消失。
+            let mut prev_active_keys: Vec<String> = Vec::new();
             if let Some(prev) = state.external_sources.remove(&loaded.source_id) {
                 for col in &prev.columns {
+                    if state.active.contains(&col.key) {
+                        prev_active_keys.push(col.key.clone());
+                    }
                     state.computed.remove(&col.key);
                     state.active.remove(&col.key);
                 }
@@ -154,8 +181,14 @@ impl SessionInner {
                     origin_unix_s: loaded.origin_unix_s,
                     time_offset_s: loaded.time_offset_s,
                     columns: loaded.columns,
+                    gaps: Vec::new(),
                 },
             );
+            for key in &prev_active_keys {
+                if state.computed.contains_key(key) {
+                    state.active.insert(key.clone());
+                }
+            }
             expand_session_time_bounds(&mut state);
         }
 
@@ -171,6 +204,8 @@ impl SessionInner {
             "origin_unix_s": loaded.origin_unix_s,
             "time_offset_s": loaded.time_offset_s,
             "signals": sig_summaries,
+            "start_s": start_s,
+            "end_s": end_s,
         }))
     }
 

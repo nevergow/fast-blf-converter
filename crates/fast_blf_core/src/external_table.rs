@@ -1449,7 +1449,7 @@ pub fn inspect_external_table_impl(
 // ---------------------------------------------------------------------------
 // Full streaming load according to a declarative spec/recipe
 // ---------------------------------------------------------------------------
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ExternalColumnSpec {
     pub index: usize,
     pub key: String,

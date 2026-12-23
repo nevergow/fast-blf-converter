@@ -37,6 +37,7 @@ mod v2_ops;
 mod v2_analysis;
 mod v2_export;
 pub(crate) mod v2_external;
+mod v2_external_merge;
 mod perf_timing;
 use perf_timing::PerfTiming;
 mod viewport;
@@ -814,6 +815,20 @@ impl SessionInner {
                 mean: Vec::new(),
                 left: series.left,
                 right: series.right,
+                gaps: snapshot
+                    .external_gaps
+                    .get(&series.key)
+                    .map(|gs| {
+                        gs.iter()
+                            .map(|&(a, b)| {
+                                (
+                                    time_axis::from_raw_seconds(a, raw_min, format),
+                                    time_axis::from_raw_seconds(b, raw_min, format),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             })
             .collect();
         for bucket in 0..n_out {
@@ -917,6 +932,16 @@ impl SessionInner {
             time_indices,
             signal_filters: state.signal_filters.clone(),
             pending,
+            external_gaps: state
+                .external_sources
+                .values()
+                .filter(|src| !src.gaps.is_empty())
+                .flat_map(|src| {
+                    src.columns
+                        .iter()
+                        .map(move |c| (c.key.clone(), src.gaps.clone()))
+                })
+                .collect(),
         }
     }
 
@@ -1697,6 +1722,8 @@ struct ViewSnapshot {
     signal_filters: HashMap<String, OutlierFilter>,
     /// `active` 中尚无金字塔的信号数（未就绪 = 真缺数据）。
     pending: u64,
+    /// 合并外部数据源的断档（按信号 key，会话 raw 坐标）。
+    external_gaps: HashMap<String, Vec<(f64, f64)>>,
 }
 
 /// `view()` 期间的读盘/解码错误记账（A6：不许静默）。
@@ -2872,6 +2899,22 @@ impl PlotSession {
         v2_external::json_value_to_py(py, &val)
     }
 
+    /// 第5项：把多段（显式确认过的）外部数据按时间拼接后载入会话为一个外部数据源。
+    pub fn load_external_merged_source<'py>(
+        &self,
+        py: Python<'py>,
+        spec_json: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let json_owned = spec_json.to_string();
+        let inner = Arc::clone(&self.inner);
+        let val = py.detach(move || {
+            catch_session_panic("load_external_merged_source", || {
+                inner.load_external_merged_source_impl(&json_owned)
+            })
+        })?;
+        v2_external::json_value_to_py(py, &val)
+    }
+
     /// Stage C (C3): Shift an external source's Δt in seconds without re-decoding disk or BLF cache.
     pub fn set_external_offset<'py>(
         &self,
@@ -2944,6 +2987,8 @@ pub(super) struct ViewSeries {
     mean: Vec<f64>,
     left: Option<(f64, f64)>,
     right: Option<(f64, f64)>,
+    /// 断档区间（已换算到与 view t 相同的显示坐标）。
+    gaps: Vec<(f64, f64)>,
 }
 
 pub(super) struct ViewData {

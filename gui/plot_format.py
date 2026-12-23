@@ -578,6 +578,8 @@ class SeriesCache:
     means: Sequence[float | None]
     left_anchor: tuple[float, float] | None = None
     right_anchor: tuple[float, float] | None = None
+    # 外部合并数据的段间断档 (start, end)（画布时间坐标）；折线不跨缺口硬连。
+    gaps: tuple[tuple[float, float], ...] = ()
 
 
 @dataclass

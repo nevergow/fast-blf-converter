@@ -70,6 +70,7 @@ a = Analysis(
         "external_recipes",
         "external_preview",
         "external_data_panel",
+        "external_merge",
         "external_signal_tree",
         "sidebar_tree_toggle",
         "external_source_preflight",

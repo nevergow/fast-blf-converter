@@ -33,11 +33,13 @@ try:
     from gui import i18n, theme_tokens
     from gui import icons as ui_icons
     from gui import external_signal_tree
+    from gui import external_merge
 except ImportError:
     import i18n
     import theme_tokens
     import icons as ui_icons
     import external_signal_tree
+    import external_merge
 
 EXTERNAL_EXTENSIONS = {".xlsx", ".xls", ".csv", ".tsv"}
 
@@ -66,6 +68,80 @@ class ExternalSourceRecord:
     parsed_rows: int = 0
     failed_time_rows: int = 0
     signals: list[dict[str, Any]] = field(default_factory=list)
+    # ---- 第5项：手动多文件按时间合并 ----
+    display_name: str = ""
+    merged_from: list[dict[str, Any]] = field(default_factory=list)
+    merge_policy: str = "prefer_later"
+    gap_threshold_s: float = 1.0
+    gaps: list[list[float]] = field(default_factory=list)
+    segments_info: list[dict[str, Any]] = field(default_factory=list)
+    start_s: float | None = None
+    end_s: float | None = None
+
+    @property
+    def is_merged(self) -> bool:
+        return bool(self.merged_from)
+
+    def title(self) -> str:
+        return self.display_name or Path(self.path).name
+
+    def to_dict(self) -> dict[str, Any]:
+        """合并组持久化 / 分段快照用的可 JSON 化字典（不含运行时信号缓存）。"""
+        return {
+            "source_id": self.source_id,
+            "path": self.path,
+            "recipe": self.recipe,
+            "file_sha256": self.file_sha256,
+            "sheet_name": self.sheet_name,
+            "origin_unix_s": self.origin_unix_s,
+            "time_offset_s": self.time_offset_s,
+            "is_relative": self.is_relative,
+            "display_name": self.display_name,
+            "merged_from": self.merged_from,
+            "merge_policy": self.merge_policy,
+            "gap_threshold_s": self.gap_threshold_s,
+            "gaps": self.gaps,
+            "segments_info": self.segments_info,
+            "start_s": self.start_s,
+            "end_s": self.end_s,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "ExternalSourceRecord":
+        origin = data.get("origin_unix_s")
+        start = data.get("start_s")
+        end = data.get("end_s")
+        return cls(
+            source_id=str(data.get("source_id") or ""),
+            path=str(data.get("path") or ""),
+            recipe=dict(data.get("recipe") or {}),
+            file_sha256=str(data.get("file_sha256") or ""),
+            sheet_name=data.get("sheet_name"),
+            origin_unix_s=float(origin) if origin is not None else None,
+            time_offset_s=float(data.get("time_offset_s") or 0.0),
+            is_relative=bool(data.get("is_relative", False)),
+            display_name=str(data.get("display_name") or ""),
+            merged_from=[dict(x) for x in (data.get("merged_from") or [])],
+            merge_policy=str(data.get("merge_policy") or "prefer_later"),
+            gap_threshold_s=float(data.get("gap_threshold_s") or 1.0),
+            gaps=[list(g) for g in (data.get("gaps") or [])],
+            segments_info=[dict(x) for x in (data.get("segments_info") or [])],
+            start_s=float(start) if start is not None else None,
+            end_s=float(end) if end is not None else None,
+        )
+
+    def build_merged_load_spec(self) -> dict[str, Any]:
+        """合并组的 Rust 载荷：每段用自己的配方 spec，外层给出合并策略 / 断档阈值。"""
+        segments = [
+            ExternalSourceRecord.from_dict(snap).build_load_spec()
+            for snap in self.merged_from
+        ]
+        return {
+            "source_id": self.source_id,
+            "overlap_policy": self.merge_policy or "prefer_later",
+            "gap_threshold_s": float(self.gap_threshold_s),
+            "segments": segments,
+        }
 
     def build_load_spec(self) -> dict[str, Any]:
         tc = self.recipe["time_config"]
@@ -135,8 +211,22 @@ class ExternalSourceManager:
     def load_into_session(self, source_id: str, session: Any) -> dict[str, Any]:
         rec = self._sources[source_id]
         try:
-            spec = rec.build_load_spec()
-            res = session.load_external_source(json.dumps(spec, ensure_ascii=False))
+            if rec.is_merged:
+                spec = rec.build_merged_load_spec()
+                res = session.load_external_merged_source(
+                    json.dumps(spec, ensure_ascii=False)
+                )
+                # 合并结果已替代各旧分段：清掉会话里其余旧分段源（主段 id 已被覆盖）。
+                for snap in rec.merged_from:
+                    sid = str(snap.get("source_id") or "")
+                    if sid and sid != rec.source_id:
+                        try:
+                            session.remove_external_source(sid)
+                        except Exception:  # noqa: BLE001
+                            pass
+            else:
+                spec = rec.build_load_spec()
+                res = session.load_external_source(json.dumps(spec, ensure_ascii=False))
         except Exception as exc:  # noqa: BLE001
             rec.status = "error"
             rec.error_message = str(exc)
@@ -145,6 +235,9 @@ class ExternalSourceManager:
             rec.signals = []
             rec.parsed_rows = 0
             rec.failed_time_rows = 0
+            if rec.is_merged:
+                rec.gaps = []
+                rec.segments_info = []
             raise
         rec.file_sha256 = str(res.get("file_sha256") or rec.file_sha256)
         rec.sheet_name = res.get("sheet_name") or rec.sheet_name
@@ -154,6 +247,16 @@ class ExternalSourceManager:
         rec.parsed_rows = int(res.get("parsed_rows") or 0)
         rec.failed_time_rows = int(res.get("failed_time_rows") or 0)
         rec.signals = list(res.get("signals") or [])
+        if res.get("gaps") is not None:
+            rec.gaps = [[float(g[0]), float(g[1])] for g in (res.get("gaps") or [])]
+        else:
+            rec.gaps = []
+        if res.get("segments") is not None:
+            rec.segments_info = [dict(seg) for seg in (res.get("segments") or [])]
+        if res.get("start_s") is not None:
+            rec.start_s = float(res["start_s"])
+        if res.get("end_s") is not None:
+            rec.end_s = float(res["end_s"])
         rec.status = "ready"
         rec.error_message = ""
         return dict(res)
@@ -197,6 +300,179 @@ class ExternalSourceManager:
     def clear(self, session: Any | None = None) -> None:
         for sid in list(self._order):
             self.remove(sid, session=session)
+
+    # ------------------------------------------------- 第5项：手动合并 / 拆分
+    def merge_sources(
+        self,
+        source_ids: list[str],
+        session: Any | None = None,
+        *,
+        policy: str = "prefer_later",
+        gap_threshold_s: float = 1.0,
+    ) -> ExternalSourceRecord:
+        """把 2 段及以上独立文件按给定顺序合并为 1 个主条目（手动显式触发）。
+
+        拖入流程永远不调用这里：批量拖入仍各自独立。
+        """
+        ids = [str(s) for s in source_ids]
+        if len(ids) < 2:
+            raise ValueError("按时间合并至少需要 2 个外部数据文件")
+        if len(set(ids)) != len(ids):
+            raise ValueError("合并列表中存在重复的文件")
+        segs: list[ExternalSourceRecord] = []
+        for sid in ids:
+            r = self.get(sid)
+            if r is None:
+                raise ValueError(f"找不到要合并的外部数据：{sid}")
+            if r.is_merged:
+                raise ValueError(f"已是合并组，请先拆分：{r.title()}")
+            if r.status == "missing":
+                raise ValueError(f"文件缺失，无法合并：{Path(r.path).name}")
+            if not r.recipe.get("columns"):
+                raise ValueError(f"尚未配置数据列，无法合并：{Path(r.path).name}")
+            segs.append(r)
+
+        primary = segs[0]
+        merged_from = [r.to_dict() for r in segs]
+        display = f"{primary.title()} (+{len(segs) - 1}段)"
+        merged = ExternalSourceRecord(
+            source_id=primary.source_id,
+            path=primary.path,
+            recipe=dict(primary.recipe),
+            file_sha256=primary.file_sha256,
+            sheet_name=primary.sheet_name,
+            origin_unix_s=primary.origin_unix_s,
+            time_offset_s=0.0,
+            is_relative=primary.is_relative,
+            status="pending",
+            display_name=display,
+            merged_from=merged_from,
+            merge_policy=str(policy),
+            gap_threshold_s=float(gap_threshold_s),
+        )
+        old_sources = dict(self._sources)
+        old_order = list(self._order)
+        pos = self._order.index(primary.source_id)
+        for r in segs[1:]:
+            self._sources.pop(r.source_id, None)
+        self._order = [s for s in self._order if s not in {r.source_id for r in segs[1:]}]
+        self._sources[primary.source_id] = merged
+        # 保持主条目在原列表中的位置
+        self._order = [s for s in self._order if s != primary.source_id]
+        self._order.insert(min(pos, len(self._order)), primary.source_id)
+        if session is None:
+            return merged
+        try:
+            self.load_into_session(primary.source_id, session)
+        except Exception:
+            # 合并失败：完整回滚管理器的记录快照，不丢用户原有文件。
+            self._sources = old_sources
+            self._order = old_order
+            raise
+        finally:
+            for r in segs[1:]:
+                try:
+                    session.remove_external_source(r.source_id)
+                except Exception:  # noqa: BLE001
+                    pass
+        return merged
+
+    def split_merged(self, source_id: str, session: Any | None = None) -> list[str]:
+        """把合并组拆回独立文件（按原分段顺序恢复，逐个重新载入会话）。"""
+        rec = self.get(str(source_id))
+        if rec is None or not rec.is_merged:
+            raise ValueError("该外部数据不是合并组")
+        pos = self._order.index(source_id)
+        self._sources.pop(source_id, None)
+        self._order = [s for s in self._order if s != source_id]
+        snapshot_ids = {str(snap.get("source_id") or "") for snap in rec.merged_from}
+        if session is not None and source_id not in snapshot_ids:
+            try:
+                session.remove_external_source(source_id)
+            except Exception:  # noqa: BLE001
+                pass
+        # 若某个分段复用了主条目 source_id（默认就是主段），上面的会话源不提前移除：
+        # 交给 load_into_session 原地覆盖，Rust 侧会把仍存在的信号键的 active 状态保留下来，
+        # 否则拆分后主段的已显示曲线会从画布上消失。
+        restored_ids: list[str] = []
+        for i, snap in enumerate(rec.merged_from):
+            orig = ExternalSourceRecord.from_dict(snap)
+            if Path(orig.path).is_file():
+                orig.status = "ready"
+            else:
+                orig.status = "missing"
+                orig.error_message = "文件缺失"
+            # 主条目 id 可能与某个快照相同：此时已从管理器摘除，可直接复用。
+            if orig.source_id in self._sources:
+                orig.source_id = self.new_source_id(orig.path)
+            self._sources[orig.source_id] = orig
+            self._order.insert(min(pos + i, len(self._order)), orig.source_id)
+            restored_ids.append(orig.source_id)
+            if session is not None and orig.status != "missing":
+                try:
+                    self.load_into_session(orig.source_id, session)
+                except Exception:  # noqa: BLE001
+                    pass
+        return restored_ids
+
+    def remove_merged_segment(
+        self,
+        source_id: str,
+        seg_source_id: str,
+        session: Any | None = None,
+    ) -> ExternalSourceRecord | None:
+        """从一个合并组中移除单段；剩余 ≥1 段时重算（剩 1 段则恢复为独立文件）。"""
+        rec = self.get(str(source_id))
+        if rec is None or not rec.is_merged:
+            raise ValueError("该外部数据不是合并组")
+        remaining = [
+            dict(snap)
+            for snap in rec.merged_from
+            if str(snap.get("source_id") or "") != str(seg_source_id)
+        ]
+        if len(remaining) == len(rec.merged_from):
+            raise ValueError("找不到要移除的分段")
+        if not remaining:
+            self.remove(source_id, session=session)
+            return None
+        if len(remaining) == 1:
+            restored = ExternalSourceRecord.from_dict(remaining[0])
+            restored.status = "ready" if Path(restored.path).is_file() else "missing"
+            if restored.status == "missing":
+                restored.error_message = "文件缺失"
+            pos = self._order.index(source_id)
+            self._sources.pop(source_id, None)
+            self._order = [s for s in self._order if s != source_id]
+            if session is not None:
+                try:
+                    session.remove_external_source(source_id)
+                except Exception:  # noqa: BLE001
+                    pass
+            if restored.source_id in self._sources:
+                restored.source_id = self.new_source_id(restored.path)
+            self._sources[restored.source_id] = restored
+            self._order.insert(min(pos, len(self._order)), restored.source_id)
+            if session is not None and restored.status != "missing":
+                try:
+                    self.load_into_session(restored.source_id, session)
+                except Exception:  # noqa: BLE001
+                    pass
+            return restored
+        base = ExternalSourceRecord.from_dict(remaining[0])
+        base.source_id = rec.source_id
+        base.time_offset_s = 0.0
+        base.status = "pending"
+        base.display_name = f"{Path(str(remaining[0].get('path') or base.path)).name} (+{len(remaining) - 1}段)"
+        base.merged_from = remaining
+        base.merge_policy = rec.merge_policy
+        base.gap_threshold_s = rec.gap_threshold_s
+        self._sources[rec.source_id] = base
+        if session is not None:
+            try:
+                self.load_into_session(rec.source_id, session)
+            except Exception:  # noqa: BLE001
+                pass
+        return base
 
     def catalog_entries(self) -> list[dict[str, Any]]:
         """Return unified signal descriptors matching DBC/computed signal format for tree/plot/formula."""
@@ -261,6 +537,9 @@ class ExternalDataPanel(QFrame):
     source_action_requested = Signal(str)  # pending / error inline action tag
     reload_requested = Signal(str)  # source_id
     expansion_changed = Signal(bool)  # 所有文件子项是否全部展开
+    merge_requested = Signal(list)  # 第5项：多选后的 source_id 列表（首项为主段）
+    split_requested = Signal(str)  # 合并组 source_id
+    remove_segment_requested = Signal(str, str)  # 合并组 source_id, 分段 source_id
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -270,6 +549,7 @@ class ExternalDataPanel(QFrame):
         self._expanded: set[str] = set()
         self._known_ids: set[str] = set()
         self._syncing_checks = False
+        self._selected: list[str] = []
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
@@ -345,17 +625,95 @@ class ExternalDataPanel(QFrame):
     def checked_keys(self) -> set[str]:
         return {k for k, cb in self._signal_checks.items() if cb.isChecked()}
 
+    # ------------------------------------------------------- multi-selection
+    def _style_card(self, card: QFrame, pal, selected: bool) -> None:
+        if selected:
+            card.setStyleSheet(
+                f"QFrame#externalSourceCard {{ background: {pal.accent_soft_bg}; "
+                f"border: 2px solid {pal.accent}; border-radius: 6px; }}"
+            )
+        else:
+            card.setStyleSheet(
+                f"QFrame#externalSourceCard {{ background: {pal.surface_header}; "
+                f"border: 1px solid {pal.border}; border-radius: 6px; }}"
+            )
+        card.setProperty("mergeSelected", bool(selected))
+
+    def _apply_selection_styles(self) -> None:
+        pal = theme_tokens.current()
+        for card in self._body.findChildren(QFrame, "externalSourceCard"):
+            sid = str(card.property("extCardSid") or "")
+            if sid:
+                self._style_card(card, pal, sid in self._selected)
+
+    def _handle_card_press(self, sid: str, modifiers) -> None:
+        additive = bool(
+            modifiers
+            & (
+                Qt.KeyboardModifier.ControlModifier
+                | Qt.KeyboardModifier.MetaModifier
+                | Qt.KeyboardModifier.ShiftModifier
+            )
+        )
+        if additive:
+            if sid in self._selected:
+                self._selected.remove(sid)
+            else:
+                self._selected.append(sid)
+        elif self._selected != [sid]:
+            self._selected = [sid]
+        self._apply_selection_styles()
+
+    def select_source(self, source_id: str, additive: bool = True) -> None:
+        """选中一张卡片（供测试 / 程序化多选）；additive=False 时单选。"""
+        sid = str(source_id)
+        if sid not in {r.source_id for r in self._last_sources}:
+            return
+        if additive:
+            if sid in self._selected:
+                self._selected.remove(sid)
+            else:
+                self._selected.append(sid)
+        else:
+            self._selected = [sid]
+        self._apply_selection_styles()
+
+    def selected_source_ids(self) -> list[str]:
+        live = {r.source_id for r in self._last_sources}
+        return [s for s in self._selected if s in live]
+
+    def clear_selection(self) -> None:
+        self._selected = []
+        self._apply_selection_styles()
+
     # -------------------------------------------------------------- events
     def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Qt API
         try:
+            if event.type() == QEvent.Type.MouseButtonPress and obj is not None:
+                sid = obj.property("extCardSid")
+                if (
+                    sid
+                    and event.button() == Qt.MouseButton.LeftButton
+                ):
+                    self._handle_card_press(str(sid), event.modifiers())
+                    return False
             if event.type() == QEvent.Type.MouseButtonDblClick and obj is not None:
                 sid = obj.property("extSid")
                 if sid:
+                    rec = self._source_by_id(str(sid))
+                    if rec is not None and rec.is_merged:
+                        return True  # 合并组：双击不直接改主段配方
                     self.edit_recipe_requested.emit(str(sid))
                     return True
         except Exception:  # noqa: BLE001
             pass
         return super().eventFilter(obj, event)
+
+    def _source_by_id(self, source_id: str) -> ExternalSourceRecord | None:
+        for rec in self._last_sources:
+            if rec.source_id == source_id:
+                return rec
+        return None
 
     def apply_language(self) -> None:
         self.refresh(list(self._last_sources))
@@ -363,20 +721,52 @@ class ExternalDataPanel(QFrame):
     def _show_context_menu(self, card: QWidget, rec: ExternalSourceRecord, pos) -> None:
         en = i18n.current_language() == "en"
         menu = QMenu(card)
-        act_recipe = menu.addAction("Edit Recipe…" if en else "改配方…")
-        act_offset = menu.addAction("Adjust Offset Δt…" if en else "调偏移 Δt…")
+        selected_ids = self.selected_source_ids()
+        merge_ids: list[str] = []
+        if rec.source_id in selected_ids and len(selected_ids) >= 2:
+            merge_ids = [rec.source_id, *[s for s in selected_ids if s != rec.source_id]]
+        act_merge = None
+        if merge_ids:
+            act_merge = menu.addAction(
+                "按时间合并为一个数据源…" if not en else "Merge into one source by time…"
+            )
+            menu.addSeparator()
+        act_recipe = None
+        act_offset = None
+        if not rec.is_merged:
+            act_recipe = menu.addAction("Edit Recipe…" if en else "改配方…")
+            act_offset = menu.addAction("Adjust Offset Δt…" if en else "调偏移 Δt…")
         act_reload = menu.addAction("Reload" if en else "重新加载")
+        act_split = None
+        seg_actions: dict[Any, str] = {}
+        if rec.is_merged:
+            act_split = menu.addAction("拆分回独立文件" if not en else "Split back to files")
+            if hasattr(menu, "addMenu"):
+                sub = menu.addMenu("移除单段" if not en else "Remove one segment")
+                for snap in rec.merged_from:
+                    p = str(snap.get("path") or "")
+                    seg_actions[sub.addAction(Path(p).name)] = str(snap.get("source_id") or "")
         menu.addSeparator()
         act_remove = menu.addAction("Remove" if en else "移除")
         chosen = menu.exec(card.mapToGlobal(pos))
-        if chosen is act_recipe:
+        if chosen is None:
+            return
+        if chosen is act_merge:
+            self.merge_requested.emit(list(merge_ids))
+        elif chosen is act_recipe:
             self.edit_recipe_requested.emit(rec.source_id)
         elif chosen is act_offset:
             self.adjust_offset_requested.emit(rec.source_id)
         elif chosen is act_reload:
             self.reload_requested.emit(rec.source_id)
+        elif chosen is act_split:
+            self.split_requested.emit(rec.source_id)
         elif chosen is act_remove:
             self.remove_source_requested.emit(rec.source_id)
+        else:
+            seg_id = seg_actions.get(chosen)
+            if seg_id:
+                self.remove_segment_requested.emit(rec.source_id, seg_id)
 
     def refresh(self, sources: list[ExternalSourceRecord]) -> None:
         self._last_sources = list(sources)
@@ -390,6 +780,7 @@ class ExternalDataPanel(QFrame):
         live = {r.source_id for r in self._last_sources}
         self._expanded &= live
         self._known_ids &= live
+        self._selected = [s for s in self._selected if s in live]
         self._signal_checks = {}
         while self._body_lay.count():
             item = self._body_lay.takeAt(0)
@@ -423,15 +814,17 @@ class ExternalDataPanel(QFrame):
     ) -> None:
         card = QFrame(self._body)
         card.setObjectName("externalSourceCard")
-        card.setStyleSheet(
-            f"QFrame#externalSourceCard {{ background: {pal.surface_header}; "
-            f"border: 1px solid {pal.border}; border-radius: 6px; }}"
-        )
+        self._style_card(card, pal, rec.source_id in self._selected)
+        card.setProperty("extCardSid", rec.source_id)
         card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         card.customContextMenuRequested.connect(
             lambda pos, c=card, r=rec: self._show_context_menu(c, r, pos)
         )
-        card.setToolTip(rec.path + ("\n" + rec.error_message if rec.error_message else ""))
+        card.installEventFilter(self)
+        tip = rec.path + ("\n" + rec.error_message if rec.error_message else "")
+        if rec.is_merged:
+            tip += "\n" + external_merge.segment_tooltip(rec, en)
+        card.setToolTip(tip)
 
         cv = QVBoxLayout(card)
         cv.setContentsMargins(4, 4, 6, 4)
@@ -441,7 +834,7 @@ class ExternalDataPanel(QFrame):
         top.setSpacing(3)
         expanded = rec.source_id in self._expanded
         signals = list(rec.signals or [])
-        fname = Path(rec.path).name
+        fname = rec.title()
         n_sig = len(signals)
         if rec.status == "pending":
             tag_txt = "Configure…" if en else "去配置…"
@@ -473,6 +866,8 @@ class ExternalDataPanel(QFrame):
 
         if rec.status == "ready":
             info = f"{n_sig} signals" if en else f"{n_sig} 路信号"
+            if rec.gaps:
+                info += f" · {len(rec.gaps)} gaps" if en else f" · {len(rec.gaps)} 处断档"
             if abs(rec.time_offset_s) > 1e-9:
                 info += f" · Δt={rec.time_offset_s:+.3f}s"
             lbl_info = QLabel(info, card)

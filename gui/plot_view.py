@@ -1269,6 +1269,18 @@ class PlotCanvas(QWidget):
                 return (at, av)
             return None
 
+        def _parse_gaps(raw) -> tuple[tuple[float, float], ...]:
+            out: list[tuple[float, float]] = []
+            for g in (raw or []):
+                try:
+                    ga, gb = float(g[0]) - offset, float(g[1]) - offset
+                except (TypeError, ValueError, IndexError, KeyError):
+                    continue
+                if not (math.isfinite(ga) and math.isfinite(gb)):
+                    continue
+                out.append((ga, gb) if ga <= gb else (gb, ga))
+            return tuple(out)
+
         cache: dict[str, SeriesCache] = {}
         for item in (result.get("series") or []):
             key = str(item.get("key") or "")
@@ -1281,6 +1293,7 @@ class PlotCanvas(QWidget):
                 plot_transport.numeric_column(item.get("mean")),
                 left_anchor=_parse_anchor(item.get("left")),
                 right_anchor=_parse_anchor(item.get("right")),
+                gaps=_parse_gaps(item.get("gaps")),
             )
         return cache
 
@@ -2931,6 +2944,16 @@ class PlotCanvas(QWidget):
         return (x1 + t0 * dx, y1 + t0 * dy, x1 + t1 * dx, y1 + t1 * dy)
 
     @classmethod
+    @staticmethod
+    def _spans_gap(ta: float, tb: float, gaps: tuple[tuple[float, float], ...]) -> bool:
+        """相邻采样时间 [ta, tb] 是否跨过某个断档区间（避免跨缺口拉直线）。"""
+        if not gaps or tb <= ta:
+            return False
+        for ga, gb in gaps:
+            if tb > ga and ta < gb:
+                return True
+        return False
+
     def _add_clipped_segment(
         cls,
         path: QPainterPath,
@@ -3000,6 +3023,7 @@ class PlotCanvas(QWidget):
 
         left_anchor = cache.left_anchor
         right_anchor = cache.right_anchor
+        gaps = tuple(getattr(cache, "gaps", ()) or ())
         if active_style == "scatter":
             for t, fmin, fmax, _fmean in in_window_pts:
                 if t0 <= t <= t1:
@@ -3025,6 +3049,12 @@ class PlotCanvas(QWidget):
                     mean_last = self._add_clipped_segment(
                         mean, x0, ly, x1, ly, clip_bounds, mean_last)
             for t, fmin, fmax, fmean in in_window_pts:
+                if (prev_t is not None and self._spans_gap(prev_t, t, gaps)):
+                    # 断档：阶梯保持线在此断开，绝不横跨缺口
+                    prev_t = None
+                    prev_ymean = None
+                    path_last = None
+                    mean_last = None
                 px = _tx(t)
                 ymin, ymax, ymean = _vy(fmin), _vy(fmax), _vy(fmean)
                 if prev_t is not None and prev_ymean is not None:
@@ -3074,8 +3104,12 @@ class PlotCanvas(QWidget):
             for t, fmin, fmax, fmean, is_anchor in logical:
                 if prev_seg is not None:
                     pt, _pmin, pmax, pmean = prev_seg
+                    if self._spans_gap(pt, t, gaps):
+                        # 断档：该段不连线，下一段从新的 moveTo 开始
+                        path_last = None
+                        mean_last = None
                     # 若整段在 [t0, t1] 之外则跳过；跨越 t0/t1 时精确插值到边界
-                    if t >= t0 and pt <= t1:
+                    elif t >= t0 and pt <= t1:
                         ta, va = pt, pmax
                         tb, vb = t, fmin
                         ma, mb = pmean, fmean
@@ -9441,6 +9475,14 @@ class PreviewWorkspace(QWidget):
             initial_keys=first, format_meta=self._format_meta,
             settings=settings or self._view_settings,
             max_initial=None)
+        # canvas.set_session 会把 initial_keys 视为“已激活”，但 Rust 会话的 active 集
+        # 只有真正调用过 add_signals 才有（外部数据空会话 / 合并重载就是没调用的场景）。
+        # 这里幂等补一次，避免出现“画布列着信号却取不到任何曲线”的空画布。
+        if first:
+            try:
+                session.add_signals(list(first))
+            except Exception:  # noqa: BLE001 - 激活失败不影响后续手动勾选重试
+                pass
         self._initial_keys = first
         # 记录尚在后台预取的未缓存信号（如 ch1 已命中缓存、ch2 正后台补采），消除 250ms 轮询竞态
         uncached: set[str] = set()

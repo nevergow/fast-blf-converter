@@ -71,6 +71,13 @@ impl PlotSession {
             if let Some((t, v)) = item.right {
                 dict.set_item("right", PyList::new(py, [t, v])?)?;
             }
+            if !item.gaps.is_empty() {
+                let gaps = PyList::empty(py);
+                for &(a, b) in &item.gaps {
+                    gaps.append(PyList::new(py, [a, b])?)?;
+                }
+                dict.set_item("gaps", gaps)?;
+            }
             series.append(dict)?;
         }
         out.set_item("series", series)?;

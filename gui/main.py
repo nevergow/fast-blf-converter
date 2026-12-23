@@ -88,6 +88,7 @@ try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path �
     import external_drop_routing
     import external_import_dialog
     import external_source_preflight
+    import external_merge
     import external_signal_tree
     import external_recipes
     import sidebar_tree_toggle
@@ -229,7 +230,7 @@ except ImportError:  # 作为包导入（gui.main）时
     from gui import export_defaults
     from gui import export_formula_panel
     from gui import external_align_dialog
-    from gui import external_data_panel, external_source_preflight
+    from gui import external_data_panel, external_source_preflight, external_merge
     from gui import external_drop_routing
     from gui import external_signal_tree
     from gui import sidebar_tree_toggle
@@ -2316,6 +2317,9 @@ class MainWindow(QMainWindow):
         self.external_data_panel.signal_toggled.connect(self._on_external_panel_signal_toggled)
         self.external_data_panel.source_action_requested.connect(self._on_external_source_action)
         self.external_data_panel.reload_requested.connect(self.reload_external_source)
+        self.external_data_panel.merge_requested.connect(self._on_external_merge_requested)
+        self.external_data_panel.split_requested.connect(self.split_external_source)
+        self.external_data_panel.remove_segment_requested.connect(self.remove_merged_segment)
         self.external_data_panel.count_changed.connect(self._on_external_source_count_changed)
         self.external_data_panel.expansion_changed.connect(self._on_external_expansion_changed)
         self.btn_external_expand.clicked.connect(self._toggle_external_all_expanded)
@@ -6708,18 +6712,7 @@ class MainWindow(QMainWindow):
             "selected": self.build_selection(),
             "export": self.current_export_policy(),
             "preview": self._collect_full_preview_settings(),
-            "external_sources": [
-                {
-                    "source_id": r.source_id,
-                    "path": r.path,
-                    "recipe": r.recipe,
-                    "file_sha256": r.file_sha256,
-                    "sheet_name": r.sheet_name,
-                    "origin_unix_s": r.origin_unix_s,
-                    "time_offset_s": r.time_offset_s,
-                }
-                for r in self.external_sources.list_sources()
-            ],
+            "external_sources": [r.to_dict() for r in self.external_sources.list_sources()],
         }
         return preset_store.save_last_workspace(payload)
 
@@ -10783,6 +10776,14 @@ class MainWindow(QMainWindow):
         try:
             if sess is not None:
                 self.external_sources.load_into_session(str(source_id), sess)
+            elif rec.is_merged:
+                # 合并组需要真实会话（无会话预解析只支持单文件）
+                self._ensure_external_plot_session()
+                sess = self._active_plot_session()
+                if sess is not None:
+                    self.external_sources.load_into_session(str(source_id), sess)
+                else:
+                    rec.status = "pending"
             else:
                 res = external_source_preflight.refresh_record_without_session(rec)
                 if not res.get("ok"):
@@ -10795,6 +10796,80 @@ class MainWindow(QMainWindow):
                 f"重新解析外部数据 {Path(rec.path).name} 失败：{exc}",
                 level="error", toast=True,
             )
+        self._refresh_external_view()
+        return True
+
+    # ------------------------------------------- 第5项：手动多文件按时间合并
+    def _on_external_merge_requested(self, source_ids) -> None:
+        ids = [str(sid) for sid in (source_ids or [])]
+        recs = [r for r in (self.external_sources.get(sid) for sid in ids) if r is not None]
+        if len(recs) < 2:
+            self._notify(
+                "请先多选 2 个及以上外部数据文件（Ctrl/⌘/Shift 点击卡片）",
+                level="warning", toast=True,
+            )
+            return
+        en = i18n.current_language() == "en"
+        res = external_merge.run_merge_dialog(self, recs, en=en)
+        if not res:
+            return
+        self.merge_external_sources(
+            res["source_ids"],
+            policy=res["policy"],
+            gap_threshold_s=res["gap_threshold_s"],
+        )
+
+    def merge_external_sources(
+        self,
+        source_ids: list[str],
+        *,
+        policy: str = "prefer_later",
+        gap_threshold_s: float = 1.0,
+    ) -> bool:
+        """把多选的外部文件按时间拼接为一个主条目（对话框确认后走这里）。"""
+        sess = self._active_plot_session()
+        try:
+            rec = self.external_sources.merge_sources(
+                [str(s) for s in source_ids], sess,
+                policy=str(policy), gap_threshold_s=float(gap_threshold_s),
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._notify(f"按时间合并失败：{exc}", level="error", toast=True)
+            self._refresh_external_view()
+            return False
+        try:
+            self.external_data_panel.clear_selection()
+        except Exception:  # noqa: BLE001
+            pass
+        self._refresh_external_view()
+        self._notify(
+            f"已按时间合并 {len(rec.merged_from)} 段为「{rec.title()}」",
+            level="success", toast=True,
+        )
+        return True
+
+    def split_external_source(self, source_id: str) -> list[str]:
+        """右键「拆分回独立文件」：恢复各段独立条目并重新载入会话。"""
+        sess = self._active_plot_session()
+        try:
+            ids = self.external_sources.split_merged(str(source_id), sess)
+        except Exception as exc:  # noqa: BLE001
+            self._notify(f"拆分失败：{exc}", level="error", toast=True)
+            return []
+        self._refresh_external_view()
+        self._notify(f"已拆分为 {len(ids)} 个独立文件", level="success", toast=True)
+        return ids
+
+    def remove_merged_segment(self, source_id: str, seg_source_id: str) -> bool:
+        """右键「移除单段」：从合并组里剔除一段并重算合并结果。"""
+        sess = self._active_plot_session()
+        try:
+            self.external_sources.remove_merged_segment(
+                str(source_id), str(seg_source_id), sess
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._notify(f"移除分段失败：{exc}", level="error", toast=True)
+            return False
         self._refresh_external_view()
         return True
 
@@ -10982,18 +11057,7 @@ class MainWindow(QMainWindow):
         computed_dicts = [s.to_dict() for s in ws.computed_specs()] if ws is not None else []
         view_state = ws.plot_settings() if ws is not None else {}
         view_state["selected_order"] = list(getattr(self, "_selected_order", []))
-        ext_list = [
-            {
-                "source_id": r.source_id,
-                "path": r.path,
-                "file_sha256": r.file_sha256,
-                "sheet_name": r.sheet_name,
-                "origin_unix_s": r.origin_unix_s,
-                "time_offset_s": r.time_offset_s,
-                "recipe": r.recipe,
-            }
-            for r in self.external_sources.list_sources()
-        ]
+        ext_list = [r.to_dict() for r in self.external_sources.list_sources()]
         payload = project_session.build_fbc_project(
             project_path=target,
             blf_paths=[e.path for e in self.entries],
@@ -11025,6 +11089,16 @@ class MainWindow(QMainWindow):
             try:
                 path = str(ex.get("resolved_path") or ex.get("path") or "")
                 exists = os.path.isfile(path)
+                merged_from: list[dict] = []
+                for snap in (ex.get("merged_from") or []):
+                    if not isinstance(snap, dict):
+                        continue
+                    snap_copy = dict(snap)
+                    try:
+                        snap_copy["recipe"] = external_recipes.validate_recipe(snap.get("recipe"))
+                    except Exception:  # noqa: BLE001
+                        continue
+                    merged_from.append(snap_copy)
                 rec = external_data_panel.ExternalSourceRecord(
                     source_id=str(ex["source_id"]),
                     path=path,
@@ -11034,6 +11108,14 @@ class MainWindow(QMainWindow):
                     origin_unix_s=ex.get("origin_unix_s"),
                     time_offset_s=float(ex.get("time_offset_s", 0.0)),
                     status="ready" if exists else "missing",
+                    display_name=str(ex.get("display_name") or ""),
+                    merged_from=merged_from,
+                    merge_policy=str(ex.get("merge_policy") or "prefer_later"),
+                    gap_threshold_s=float(ex.get("gap_threshold_s") or 1.0),
+                    gaps=[list(g) for g in (ex.get("gaps") or [])],
+                    segments_info=[dict(seg) for seg in (ex.get("segments_info") or []) if isinstance(seg, dict)],
+                    start_s=(float(ex["start_s"]) if ex.get("start_s") is not None else None),
+                    end_s=(float(ex["end_s"]) if ex.get("end_s") is not None else None),
                 )
                 self.external_sources.add_or_update(rec, session=sess)
             except Exception as exc:  # noqa: BLE001 - one bad source must not break project load

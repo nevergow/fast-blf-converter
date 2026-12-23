@@ -49,6 +49,19 @@ pub fn load_external_source_standalone(
             })
         })
         .collect();
+    let (mut start_s, mut end_s) = (f64::INFINITY, f64::NEG_INFINITY);
+    for c in &loaded.columns {
+        if let (Some(&a), Some(&b)) = (c.raw_times.first(), c.raw_times.last()) {
+            let (a, b) = if a <= b { (a, b) } else { (b, a) };
+            start_s = start_s.min(a);
+            end_s = end_s.max(b);
+        }
+    }
+    let (start_s, end_s) = if start_s.is_finite() && end_s.is_finite() {
+        (Some(start_s), Some(end_s))
+    } else {
+        (None, None)
+    };
     Ok(serde_json::json!({
         "source_id": loaded.source_id,
         "file_path": loaded.file_path,
@@ -61,6 +74,8 @@ pub fn load_external_source_standalone(
         "origin_unix_s": loaded.origin_unix_s,
         "time_offset_s": loaded.time_offset_s,
         "signals": signals,
+        "start_s": start_s,
+        "end_s": end_s,
     }))
 }
 
