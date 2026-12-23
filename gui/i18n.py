@@ -503,6 +503,19 @@ ZH_TO_EN: dict[str, str] = {
     "删除": "Delete",
     "清空": "Clear",
 
+    # 左侧栏「其他数据」分组
+    "其他数据": "Other Data",
+    "点击折叠或展开「其他数据」栏": "Click to collapse or expand the Other Data section",
+    "清空全部其他数据": "Clear All Other Data",
+    "添加 Excel (.xlsx) 或 CSV 数据文件": "Add Excel (.xlsx) or CSV data files",
+    "移除此外部数据文件": "Remove this external data file",
+    "可拖入 .xlsx / .csv 数据文件": "Drop .xlsx / .csv data files here",
+    "改配方…": "Edit Recipe…",
+    "调偏移 Δt…": "Adjust Offset Δt…",
+    "移除": "Remove",
+    "添加其他数据文件（Excel / CSV）": "Add Other Data Files (Excel / CSV)",
+    "其他数据 (*.xlsx *.csv *.tsv)": "Other Data (*.xlsx *.csv *.tsv)",
+
     # Y 轴范围编辑 / 右侧栏弹出与固定 / 自定义 HUD / 信号综合菜单
     "Y 轴范围": "Y-Axis Range",
     "自动": "Auto",

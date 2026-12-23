@@ -4,7 +4,7 @@ Provides:
 - `ExternalSourceRecord` + `ExternalSourceManager`: manages `.xlsx`/`.csv` sources,
   canonical signal keys (`ext/<source_id>/<col_slug>`), Rust PlotSession loading,
   in-memory O(N) `Δt` offset shifting without re-decoding disk/BLF, and unified signal catalog entries.
-- `ExternalDataPanel`: collapsible left-sidebar `"台架 / 外部数据"` widget displaying
+- `ExternalDataPanel`: body of the left-sidebar `"其他数据"` group displaying
   loaded/pending files, selected sheet, signal count, current `Δt`, and `"改配方"` / `"调偏移 Δt"` buttons.
 """
 from __future__ import annotations
@@ -16,11 +16,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QToolButton,
     QVBoxLayout,
@@ -29,9 +30,11 @@ from PySide6.QtWidgets import (
 
 try:
     from gui import i18n, theme_tokens
+    from gui import icons as ui_icons
 except ImportError:
     import i18n
     import theme_tokens
+    import icons as ui_icons
 
 EXTERNAL_EXTENSIONS = {".xlsx", ".csv", ".tsv"}
 
@@ -233,43 +236,30 @@ class ExternalSourceManager:
 
 
 class ExternalDataPanel(QFrame):
-    """Collapsible left-sidebar group '台架 / 外部数据' (Roadmap C1)."""
+    """Left-sidebar body listing "其他数据" (other / bench data) sources.
+
+    The group title, collapse chevron, count badge and add button live in
+    ``MainWindow``'s sidebar header (same widgets as the BLF / DBC groups);
+    this panel only renders the source cards.
+    """
 
     edit_recipe_requested = Signal(str)  # source_id
     adjust_offset_requested = Signal(str)  # source_id
     remove_source_requested = Signal(str)  # source_id
     add_external_requested = Signal()
+    count_changed = Signal(int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("externalDataPanel")
-        self._expanded = True
         self._last_sources: list[ExternalSourceRecord] = []
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 4, 0, 4)
-        root.setSpacing(4)
-
-        hdr = QHBoxLayout()
-        hdr.setContentsMargins(6, 2, 6, 2)
-        hdr.setSpacing(6)
-        self.btn_toggle = QPushButton("", self)
-        self.btn_toggle.setObjectName("externalGroupHeader")
-        self.btn_toggle.setFlat(True)
-        self.btn_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_toggle.clicked.connect(self._toggle)
-        hdr.addWidget(self.btn_toggle, 1)
-
-        self.btn_add = QToolButton(self)
-        self.btn_add.setText("+")
-        self.btn_add.setFixedSize(22, 22)
-        self.btn_add.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_add.clicked.connect(self.add_external_requested.emit)
-        hdr.addWidget(self.btn_add, 0)
-        root.addLayout(hdr)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
         self._body = QWidget(self)
         self._body_lay = QVBoxLayout(self._body)
-        self._body_lay.setContentsMargins(6, 2, 6, 4)
+        self._body_lay.setContentsMargins(6, 4, 6, 4)
         self._body_lay.setSpacing(4)
         root.addWidget(self._body)
 
@@ -278,22 +268,24 @@ class ExternalDataPanel(QFrame):
     def apply_language(self) -> None:
         self.refresh(list(self._last_sources))
 
-    def _toggle(self) -> None:
-        self._expanded = not self._expanded
-        self._body.setVisible(self._expanded)
-        txt = self.btn_toggle.text()
-        if txt.startswith("⌄") or txt.startswith("›"):
-            self.btn_toggle.setText(("⌄" if self._expanded else "›") + txt[1:])
+    def _show_context_menu(self, card: QWidget, rec: ExternalSourceRecord, pos) -> None:
+        en = i18n.current_language() == "en"
+        menu = QMenu(card)
+        act_recipe = menu.addAction("Edit Recipe…" if en else "改配方…")
+        act_offset = menu.addAction("Adjust Offset Δt…" if en else "调偏移 Δt…")
+        menu.addSeparator()
+        act_remove = menu.addAction("Remove" if en else "移除")
+        chosen = menu.exec(card.mapToGlobal(pos))
+        if chosen is act_recipe:
+            self.edit_recipe_requested.emit(rec.source_id)
+        elif chosen is act_offset:
+            self.adjust_offset_requested.emit(rec.source_id)
+        elif chosen is act_remove:
+            self.remove_source_requested.emit(rec.source_id)
 
     def refresh(self, sources: list[ExternalSourceRecord]) -> None:
         self._last_sources = list(sources)
         en = i18n.current_language() == "en"
-        arrow = "⌄" if self._expanded else "›"
-        title = "Bench / External Data" if en else "台架 / 外部数据"
-        self.btn_toggle.setText(f"{arrow}  {title} ({len(sources)})")
-        self.btn_add.setToolTip(
-            "Add Excel (.xlsx) or CSV bench data" if en else "添加 Excel (.xlsx) 或 CSV 台架数据"
-        )
         while self._body_lay.count():
             item = self._body_lay.takeAt(0)
             w = item.widget()
@@ -302,12 +294,14 @@ class ExternalDataPanel(QFrame):
                 w.setParent(None)
                 w.deleteLater()
 
+        self.count_changed.emit(len(sources))
         pal = theme_tokens.current()
         if not sources:
             empty = QLabel(
-                "Drop .xlsx / .csv bench data files here" if en else "可拖入 .xlsx / .csv 台架数据文件",
+                "Drop .xlsx / .csv data files here" if en else "可拖入 .xlsx / .csv 数据文件",
                 self._body,
             )
+            empty.setWordWrap(True)
             empty.setStyleSheet(f"color: {pal.text_muted}; font-size: 11px; padding: 2px 4px;")
             self._body_lay.addWidget(empty)
             return
@@ -319,6 +313,8 @@ class ExternalDataPanel(QFrame):
                 f"QFrame#externalSourceCard {{ background: {pal.surface_header}; "
                 f"border: 1px solid {pal.border}; border-radius: 6px; }}"
             )
+            card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+
             cv = QVBoxLayout(card)
             cv.setContentsMargins(8, 6, 8, 6)
             cv.setSpacing(3)
@@ -327,6 +323,7 @@ class ExternalDataPanel(QFrame):
             fname = Path(rec.path).name
             lbl_name = QLabel(fname, card)
             lbl_name.setStyleSheet(f"color: {pal.text_primary}; font-weight: 600; font-size: 12px;")
+            lbl_name.setToolTip(rec.path)
             top.addWidget(lbl_name, 1)
 
             status_map = {
@@ -371,16 +368,23 @@ class ExternalDataPanel(QFrame):
             b_off.setFixedHeight(22)
             b_off.clicked.connect(lambda _c=False, sid=rec.source_id: self.adjust_offset_requested.emit(sid))
             b_del = QToolButton(card)
-            b_del.setText("×")
+            b_del.setObjectName("externalMiniRemoveBtn")
+            b_del.setIcon(ui_icons.icon("x", size=11))
+            b_del.setIconSize(QSize(11, 11))
             b_del.setToolTip("Remove this external file" if en else "移除此外部数据文件")
-            b_del.setFixedSize(22, 22)
+            b_del.setFixedSize(20, 20)
             b_del.setCursor(Qt.CursorShape.PointingHandCursor)
-            b_del.clicked.connect(lambda _c=False, sid=rec.source_id: self.remove_source_requested.emit(sid))
+            b_del.clicked.connect(
+                lambda _c=False, sid=rec.source_id: self.remove_source_requested.emit(sid)
+            )
             btns.addWidget(b_rcp)
             btns.addWidget(b_off)
             btns.addStretch(1)
             btns.addWidget(b_del)
             cv.addLayout(btns)
+            card.customContextMenuRequested.connect(
+                lambda pos, c=card, r=rec: self._show_context_menu(c, r, pos)
+            )
             self._body_lay.addWidget(card)
 
 

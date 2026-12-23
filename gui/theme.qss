@@ -2120,6 +2120,7 @@ QSplitter#previewSidebarSplitter::handle:vertical:pressed {
 }
 
 QFrame#previewBlfPanel,
+QFrame#previewExternalPanel,
 QFrame#previewDbcPanel,
 QFrame#selectedSignalsPanel,
 QFrame#axisViewPanel {
@@ -2129,6 +2130,12 @@ QFrame#axisViewPanel {
 
 QScrollArea#axisViewScroll,
 QWidget#axisViewBody {
+    background-color: #1E1E1C;
+    border: none;
+}
+
+QScrollArea#externalDataScroll,
+QFrame#externalDataPanel {
     background-color: #1E1E1C;
     border: none;
 }

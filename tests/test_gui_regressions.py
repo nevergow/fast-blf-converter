@@ -597,7 +597,7 @@ def test_bug1_curve_stays_visible_when_zoomed_between_samples(qapp) -> None:
 def test_bug2_and_bug6_preview_splitters_and_blf_panel_prominent(
     qapp, tmp_path: Path, monkeypatch
 ) -> None:
-    """Bug #2 & #6 回归：预览左侧栏仅保留 BLF + DBC 两栏，右侧图例栏支持拖拽缩放。"""
+    """Bug #2 & #6 回归：预览左侧栏含 BLF / 其他数据 / DBC 三栏，右侧图例栏支持拖拽缩放。"""
     theme_tokens.set_reduce_motion(True)
     win = _make_window(tmp_path, monkeypatch)
     try:
@@ -607,8 +607,9 @@ def test_bug2_and_bug6_preview_splitters_and_blf_panel_prominent(
         qapp.processEvents()
 
         assert win.preview_splitter.count() == 2
-        assert win.preview_sidebar_splitter.count() == 2
+        assert win.preview_sidebar_splitter.count() == 3
         assert win.blf_panel.isVisible() is True
+        assert win.external_side_panel.isVisible() is True
         assert win.dbc_side_panel.isVisible() is True
         # v1.0 默认隐藏右侧图例栏以提供全宽画布；显式展开时右栏仍正常挂载
         assert win.preview_workspace.is_legend_visible() is False
@@ -623,9 +624,10 @@ def test_bug2_and_bug6_preview_splitters_and_blf_panel_prominent(
         qapp.processEvents()
         assert win.preview_sidebar.width() >= 340
 
-        win.preview_sidebar_splitter.setSizes([180, 480])
+        win.preview_sidebar_splitter.setSizes([180, 110, 370])
         qapp.processEvents()
         assert win.blf_panel.height() >= 140
+        assert win.external_side_panel.height() >= 80
         assert win.dbc_side_panel.height() >= 300
     finally:
         win.close()
@@ -841,7 +843,7 @@ def test_bug8_selected_signals_panel_more_than_3_double_click_and_drag(
 def test_ux_collapsible_sidebar_sections_and_ergonomics(
     qapp, tmp_path: Path, monkeypatch
 ) -> None:
-    """交互顺手性回归：BLF / DBC / 已选信号三栏均可折叠展开、Ctrl+F 自动展开 DBC、+DBC 选通道、画布 Shift+滚轮平移。"""
+    """交互顺手性回归：BLF / 其他数据 / DBC / 已选信号均可折叠展开、Ctrl+F 自动展开 DBC、+DBC 选通道、画布 Shift+滚轮平移。"""
     theme_tokens.set_reduce_motion(True)
     win = _make_window(tmp_path, monkeypatch)
     try:
@@ -852,6 +854,7 @@ def test_ux_collapsible_sidebar_sections_and_ergonomics(
 
         # 默认左侧两栏展开；v1.0 默认收起右侧常驻栏，支持一键展开与收起
         assert win.is_sidebar_section_collapsed("blf") is False
+        assert win.is_sidebar_section_collapsed("other") is False
         assert win.is_sidebar_section_collapsed("dbc") is False
         assert win.preview_workspace.is_legend_visible() is False
 
@@ -990,7 +993,7 @@ def test_ux_manual_parse_buttons_and_single_dbc_parse(
 def test_bug1_collapse_all_three_sidebar_sections_stays_pinned_top(
     qapp, tmp_path: Path, monkeypatch
 ) -> None:
-    """Bug 1：同时折叠左侧 BLF 与 DBC 两栏时，标题栏紧贴顶部（y≈0）不下移，且展开后正常恢复。"""
+    """Bug 1：同时折叠 BLF / 其他数据 / DBC 三栏时，标题栏紧贴顶部（y≈0）不下移，且展开后正常恢复。"""
     theme_tokens.set_reduce_motion(True)
     win = _make_window(tmp_path, monkeypatch)
     try:
@@ -1000,14 +1003,17 @@ def test_bug1_collapse_all_three_sidebar_sections_stays_pinned_top(
         qapp.processEvents()
 
         win.set_sidebar_section_collapsed("blf", True)
+        win.set_sidebar_section_collapsed("other", True)
         win.set_sidebar_section_collapsed("dbc", True)
         qapp.processEvents()
 
         assert win.blf_panel.y() <= 4
         assert win.blf_panel.height() <= 36
+        assert win.external_side_panel.height() <= 36
+        assert win.external_scroll.isVisible() is False
         assert win.dbc_side_panel.height() <= 36
         assert win.preview_sidebar_splitter.y() <= 4
-        assert win.preview_sidebar_splitter.height() <= 96
+        assert win.preview_sidebar_splitter.height() <= 120
 
         # 重新展开任一栏：底部占位隐藏，分栏恢复占满侧栏高度
         win.set_sidebar_section_collapsed("dbc", False)
@@ -2094,7 +2100,6 @@ def test_v0102_unit_lanes_clicking_first_signal_pill_selects_it(qapp) -> None:
         assert hit2 == second_key
     finally:
         ws.close()
-
 
 
 

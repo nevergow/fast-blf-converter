@@ -665,9 +665,9 @@ class MainWindow(QMainWindow):
         self._plot_maximized: bool = False
         self._pre_max_state: tuple[bool, bool, str | None] = (True, True, None)
         self._blf_accordion_open: bool = True
-        self._sidebar_collapsed: dict[str, bool] = {"blf": False, "dbc": False}
-        self._sidebar_saved_heights: dict[str, int] = {"blf": 160, "dbc": 520}
-        self._sidebar_min_heights: dict[str, int] = {"blf": 92, "dbc": 160}
+        self._sidebar_collapsed: dict[str, bool] = {"blf": False, "other": False, "dbc": False}
+        self._sidebar_saved_heights: dict[str, int] = {"blf": 160, "other": 150, "dbc": 520}
+        self._sidebar_min_heights: dict[str, int] = {"blf": 92, "other": 80, "dbc": 160}
         self._selected_order: list[str] = []
         self._pre_load_visible: dict[str, bool] = {}
         self._view_tabs: list[view_tabs.ViewTabState] = [view_tabs.ViewTabState(title="视图 1")]
@@ -2220,18 +2220,86 @@ class MainWindow(QMainWindow):
         self._blf_side_stack.addWidget(self.blf_side_list)
         self._blf_side_stack.setCurrentIndex(0)
         blf_v.addWidget(self._blf_side_stack, 1)
-        # Stage C (C1): 左侧栏可折叠「台架 / 外部数据」分组（Excel / CSV）
+        self.preview_sidebar_splitter.addWidget(self.blf_panel)
+
+        # ---- 栏 2：其他数据（Excel / CSV 外部数据；与 BLF 文件、DBC 信号完全同级的可折叠分组） ----
         self.external_sources = external_data_panel.ExternalSourceManager()
         self.current_fbc_path: str | None = None
-        self.external_data_panel = external_data_panel.ExternalDataPanel(self.blf_panel)
+        self.external_side_panel = QFrame(self.preview_sidebar_splitter)
+        self.external_side_panel.setObjectName("previewExternalPanel")
+        self.external_side_panel.setMinimumHeight(self._sidebar_min_heights["other"])
+        ext_v = QVBoxLayout(self.external_side_panel)
+        ext_v.setContentsMargins(0, 0, 0, 0)
+        ext_v.setSpacing(0)
+
+        ext_head = QFrame(self.external_side_panel)
+        ext_head.setObjectName("sidebarSectionHeader")
+        ext_head.setFixedHeight(34)
+        eh_row = QHBoxLayout(ext_head)
+        eh_row.setContentsMargins(6, 0, 6, 0)
+        eh_row.setSpacing(4)
+
+        self.btn_external_collapse = QToolButton(ext_head)
+        self.btn_external_collapse.setObjectName("sectionCollapseBtn")
+        self.btn_external_collapse.setText("其他数据")
+        self.btn_external_collapse.setIcon(ui_icons.icon("chevron-down", size=15))
+        self.btn_external_collapse.setIconSize(QSize(15, 15))
+        self.btn_external_collapse.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_external_collapse.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_external_collapse.setToolTip("点击折叠或展开「其他数据」栏")
+        eh_row.addWidget(self.btn_external_collapse, 0)
+
+        self.lbl_external_side_badge = QLabel("0", ext_head)
+        self.lbl_external_side_badge.setObjectName("panelSubtleBadge")
+        eh_row.addWidget(self.lbl_external_side_badge, 0)
+
+        eh_row.addStretch(1)
+
+        self.btn_external_add = QPushButton("+ 添加", ext_head)
+        self.btn_external_add.setObjectName("blfPrimaryAddBtn")
+        self.btn_external_add.setIcon(ui_icons.icon("folder-plus", size=13))
+        self.btn_external_add.setIconSize(QSize(13, 13))
+        self.btn_external_add.setFixedHeight(26)
+        self.btn_external_add.setMinimumWidth(0)
+        self.btn_external_add.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.btn_external_add.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_external_add.setToolTip("添加 Excel (.xlsx) 或 CSV 数据文件")
+        eh_row.addWidget(self.btn_external_add, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.btn_external_more = QToolButton(ext_head)
+        self.btn_external_more.setObjectName("panelActionBtn")
+        self.btn_external_more.setIcon(ui_icons.icon("more", size=14))
+        self.btn_external_more.setIconSize(QSize(14, 14))
+        self.btn_external_more.setFixedSize(26, 26)
+        self.btn_external_more.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_external_more.setToolTip("清空全部其他数据")
+        eh_row.addWidget(self.btn_external_more, 0)
+        self._external_more_menu = QMenu(self)
+        self._act_external_clear = self._external_more_menu.addAction(
+            ui_icons.icon("trash", size=13), "清空全部其他数据"
+        )
+        self._act_external_clear.triggered.connect(self.clear_external_sources)
+        self.btn_external_more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.btn_external_more.setMenu(self._external_more_menu)
+        ext_v.addWidget(ext_head, 0)
+
+        self.external_scroll = QScrollArea(self.external_side_panel)
+        self.external_scroll.setObjectName("externalDataScroll")
+        self.external_scroll.setWidgetResizable(True)
+        self.external_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.external_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.external_scroll.viewport().setAutoFillBackground(False)
+        self.external_data_panel = external_data_panel.ExternalDataPanel(self.external_scroll)
+        self.external_scroll.setWidget(self.external_data_panel)
         self.external_data_panel.add_external_requested.connect(self.add_external_data_dialog)
         self.external_data_panel.edit_recipe_requested.connect(self.edit_external_recipe)
         self.external_data_panel.adjust_offset_requested.connect(self.adjust_external_offset)
         self.external_data_panel.remove_source_requested.connect(self.remove_external_source)
-        blf_v.addWidget(self.external_data_panel, 0)
-        self.preview_sidebar_splitter.addWidget(self.blf_panel)
+        self.external_data_panel.count_changed.connect(self._on_external_source_count_changed)
+        ext_v.addWidget(self.external_scroll, 1)
+        self.preview_sidebar_splitter.addWidget(self.external_side_panel)
 
-        # ---- 栏 2：DBC 信号树（与 BLF 文件栏平级，支持折叠、+DBC 快捷绑定、悬停通道拖入、双击/拖出信号） ----
+        # ---- 栏 3：DBC 信号树（与 BLF 文件、其他数据栏平级，支持折叠、+DBC 快捷绑定、悬停通道拖入、双击/拖出信号） ----
         self.dbc_side_panel = QFrame(self.preview_sidebar_splitter)
         self.dbc_side_panel.setObjectName("previewDbcPanel")
         self.dbc_side_panel.setMinimumHeight(self._sidebar_min_heights["dbc"])
@@ -2369,10 +2437,11 @@ class MainWindow(QMainWindow):
 
         self.preview_sidebar_splitter.setStretchFactor(0, 0)
         self.preview_sidebar_splitter.setStretchFactor(1, 1)
-        self.preview_sidebar_splitter.setSizes([160, 520])
+        self.preview_sidebar_splitter.setStretchFactor(2, 1)
+        self.preview_sidebar_splitter.setSizes([160, 150, 520])
 
         side_outer.addWidget(self.preview_sidebar_splitter, 1)
-        # 底部弹性占位：两栏全部折叠时显身，保证两栏标题栏紧贴顶部不整体下移。
+        # 底部弹性占位：三栏全部折叠时显身，保证标题栏紧贴顶部不整体下移。
         self._preview_sidebar_bottom_fill = QWidget(self.preview_sidebar)
         self._preview_sidebar_bottom_fill.setObjectName("previewSidebarBottomFill")
         self._preview_sidebar_bottom_fill.setStyleSheet("background: transparent;")
@@ -3834,6 +3903,7 @@ class MainWindow(QMainWindow):
     def _sidebar_section_widgets(self) -> dict[str, tuple[QFrame, QWidget | None, QToolButton]]:
         return {
             "blf": (self.blf_panel, self._blf_side_stack, self.btn_blf_collapse),
+            "other": (self.external_side_panel, self.external_scroll, self.btn_external_collapse),
             "dbc": (self.dbc_side_panel, self.dbc_side_body, self.btn_dbc_collapse),
         }
 
@@ -3843,7 +3913,7 @@ class MainWindow(QMainWindow):
         return bool(self._sidebar_collapsed.get(section, False))
 
     def set_sidebar_section_collapsed(self, section: str, collapsed: bool) -> None:
-        """折叠或展开预览左侧栏中的指定分区（blf / dbc），智能重分配垂直分栏高度。"""
+        """折叠或展开预览左侧栏中的指定分区（blf / other / dbc），智能重分配垂直分栏高度。"""
         if section == "selected":
             self.selected_panel.set_collapsed(bool(collapsed), emit=True)
             return
@@ -3851,7 +3921,7 @@ class MainWindow(QMainWindow):
             return
         flag = bool(collapsed)
         widgets = self._sidebar_section_widgets()
-        order = ("blf", "dbc")
+        order = ("blf", "other", "dbc")
         cur_sizes = list(self.preview_sidebar_splitter.sizes())
         if len(cur_sizes) == len(order):
             for idx, name in enumerate(order):
@@ -3876,10 +3946,10 @@ class MainWindow(QMainWindow):
         bottom_fill = getattr(self, "_preview_sidebar_bottom_fill", None)
         side_lay = getattr(self, "_preview_sidebar_layout", None)
         if not expanded:
-            # 两栏全部折叠：锁定分栏器高度并展开底部占位，保证两栏标题栏紧贴顶部不整体下移。
+            # 三栏全部折叠：锁定分栏器高度并展开底部占位，保证标题栏紧贴顶部不整体下移。
             collapsed_h = header_h * len(order) + self.preview_sidebar_splitter.handleWidth() * (len(order) - 1)
             self.preview_sidebar_splitter.setMaximumHeight(collapsed_h)
-            self.preview_sidebar_splitter.setSizes([header_h, header_h])
+            self.preview_sidebar_splitter.setSizes([header_h] * len(order))
             if bottom_fill is not None and side_lay is not None:
                 bottom_fill.setVisible(True)
                 side_lay.setStretchFactor(self.preview_sidebar_splitter, 0)
@@ -4140,6 +4210,15 @@ class MainWindow(QMainWindow):
         self.btn_dbc_collapse.setIcon(
             ui_icons.icon("chevron-right" if self._sidebar_collapsed.get("dbc") else "chevron-down", size=15)
         )
+        if hasattr(self, "btn_external_collapse"):
+            self.btn_external_collapse.setIcon(
+                ui_icons.icon(
+                    "chevron-right" if self._sidebar_collapsed.get("other") else "chevron-down",
+                    size=15,
+                )
+            )
+            self.btn_external_add.setIcon(ui_icons.icon("folder-plus", size=13))
+            self.btn_external_more.setIcon(ui_icons.icon("more", size=14))
         self.preview_btn_add_dbc.setIcon(ui_icons.icon("file-dbc", size=14))
         self._sync_parse_toggle_buttons()
         self.preview_btn_tree_more.setIcon(ui_icons.icon("more", size=15))
@@ -4228,7 +4307,9 @@ class MainWindow(QMainWindow):
 
         # 预览左侧栏（双栏可拖拽/可折叠分栏：BLF 文件 / DBC 信号） + 嵌入 PreviewWorkspace（含右侧图例）
         self.btn_blf_collapse.clicked.connect(lambda: self._toggle_sidebar_section("blf"))
+        self.btn_external_collapse.clicked.connect(lambda: self._toggle_sidebar_section("other"))
         self.btn_dbc_collapse.clicked.connect(lambda: self._toggle_sidebar_section("dbc"))
+        self.btn_external_add.clicked.connect(self.add_external_data_dialog)
         self.btn_blf_accordion_add.clicked.connect(self.add_blf_dialog)
         self.btn_blf_empty_add.clicked.connect(self.add_blf_dialog)
         self.btn_blf_parse_toggle.clicked.connect(self._toggle_parse_blf)
@@ -4512,15 +4593,19 @@ class MainWindow(QMainWindow):
             self._preview_sidebar_width = int(p_sizes[0])
             self.preview_splitter.setSizes([int(p_sizes[0]), int(p_sizes[1])])
         ps_sizes = prefs.get("preview_sidebar_splitter")
-        if (isinstance(ps_sizes, list) and len(ps_sizes) == 2
+        if (isinstance(ps_sizes, list) and len(ps_sizes) in (2, 3)
                 and all(isinstance(v, (int, float)) and v >= 34 for v in ps_sizes)):
-            for name, val in zip(("blf", "dbc"), ps_sizes):
+            names = ("blf", "dbc") if len(ps_sizes) == 2 else ("blf", "other", "dbc")
+            for name, val in zip(names, ps_sizes):
                 if int(val) >= 76:
                     self._sidebar_saved_heights[name] = int(val)
+            if len(ps_sizes) == 2:
+                # 旧版仅保存 BLF / DBC 两栏高度，为新增的「其他数据」栏补默认值
+                ps_sizes = [ps_sizes[0], self._sidebar_saved_heights["other"], ps_sizes[1]]
             self.preview_sidebar_splitter.setSizes([int(v) for v in ps_sizes])
         ps_collapsed = prefs.get("preview_sidebar_collapsed")
         if isinstance(ps_collapsed, dict):
-            for name in ("blf", "dbc"):
+            for name in ("blf", "other", "dbc"):
                 if ps_collapsed.get(name) is True:
                     self.set_sidebar_section_collapsed(name, True)
 
@@ -4536,7 +4621,7 @@ class MainWindow(QMainWindow):
                 if len(p_sizes) == 2 and p_sizes[0] >= 220:
                     patch["preview_splitter"] = p_sizes
             ps_sizes = [int(v) for v in self.preview_sidebar_splitter.sizes()]
-            if len(ps_sizes) == 2 and all(v >= 34 for v in ps_sizes):
+            if len(ps_sizes) == 3 and all(v >= 34 for v in ps_sizes):
                 patch["preview_sidebar_splitter"] = ps_sizes
             self._ui_prefs.update(patch)
             theme_tokens.save_ui_prefs(patch)
@@ -10430,9 +10515,9 @@ class MainWindow(QMainWindow):
         start_dir = self._pref_dir("last_blf_dir", "")
         paths, _f = QFileDialog.getOpenFileNames(
             self,
-            "添加台架 / 外部数据文件（Excel / CSV）",
+            "添加其他数据文件（Excel / CSV）",
             start_dir,
-            "台架数据 (*.xlsx *.csv *.tsv);;Excel (*.xlsx);;CSV (*.csv *.tsv);;所有文件 (*)",
+            "其他数据 (*.xlsx *.csv *.tsv);;Excel (*.xlsx);;CSV (*.csv *.tsv);;所有文件 (*)",
         )
         if paths:
             self._remember_dir("last_blf_dir", paths[0])
@@ -10533,7 +10618,9 @@ class MainWindow(QMainWindow):
             self._ensure_external_plot_session()
         self.external_data_panel.refresh(self.external_sources.list_sources())
         if imported_ids:
-            self._notify(f"已导入 {len(imported_ids)} 份外部台架数据", level="success", toast=True)
+            if self._workspace_mode == "preview" and self._sidebar_collapsed.get("other"):
+                self.set_sidebar_section_collapsed("other", False)
+            self._notify(f"已导入 {len(imported_ids)} 份其他数据", level="success", toast=True)
         return imported_ids
 
     def edit_external_recipe(self, source_id: str) -> bool:
@@ -10584,6 +10671,30 @@ class MainWindow(QMainWindow):
         ok = self.external_sources.remove(source_id, session=self._active_plot_session())
         self.external_data_panel.refresh(self.external_sources.list_sources())
         return ok
+
+    def clear_external_sources(self) -> bool:
+        """清空全部其他数据源（标题栏「···」菜单）。"""
+        sources = self.external_sources.list_sources()
+        if not sources:
+            return False
+        self.external_sources.clear(session=self._active_plot_session())
+        self.external_data_panel.refresh(self.external_sources.list_sources())
+        self._notify(f"已清空 {len(sources)} 份其他数据", level="info", toast=True)
+        return True
+
+    def _on_external_source_count_changed(self, count: int) -> None:
+        """「其他数据」标题栏计数角标，与 BLF / DBC 分组的角标样式保持一致。"""
+        badge = getattr(self, "lbl_external_side_badge", None)
+        if badge is None:
+            return
+        badge.setText(str(count))
+        if count:
+            badge.setToolTip(f"已加载 {count} 份其他数据")
+        else:
+            badge.setToolTip("尚未添加其他数据")
+        badge.setObjectName("panelBadge" if count else "panelSubtleBadge")
+        badge.style().unpolish(badge)
+        badge.style().polish(badge)
 
     def save_fbc_project(
         self, path: str | None = None, *, force_dialog: bool = False
