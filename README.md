@@ -44,7 +44,7 @@ Download the package for your platform from [GitHub Releases](https://github.com
 > xattr -cr /Applications/FastBLFConverter.app
 > ```
 
-**Release notes:** See [V2.0.3 release notes](docs/releases/v2.0.3.md) (and [V2.0.2](docs/releases/v2.0.2.md), [V2.0.1](docs/releases/v2.0.1.md), [V2.0.0](docs/releases/v2.0.0.md)) for full changes, upgrade notes, and limitations.
+**Release notes:** See [V2.0.4 release notes](docs/releases/v2.0.4.md) (and [V2.0.3](docs/releases/v2.0.3.md), [V2.0.2](docs/releases/v2.0.2.md), [V2.0.1](docs/releases/v2.0.1.md), [V2.0.0](docs/releases/v2.0.0.md)) for full changes, upgrade notes, and limitations.
 
 ## Quick start
 
@@ -100,6 +100,17 @@ INCA `.dat` and ASAM MDF 3.x / 4.x (`.mdf`, `.mf4`) files carry their own channe
 | **Offline HTML** | Sharing interactive waveforms and statistics in a browser | Single self-contained `.html` file with embedded ECharts | Works completely offline; uses min/max bucketed series (default 1,200 buckets via CLI) rather than raw multi-million-row tables. |
 
 Wide-table resampling enforces a `20,000,000` grid-point cap and a configurable memory budget (default `1536 MB`) to avoid out-of-memory crashes on long high-frequency logs.
+
+## What is new in V2.0.4
+
+Key improvements in **V2.0.4** ([full release notes](docs/releases/v2.0.4.md)):
+
+- **External data drop targets:** drag-and-drop highlighting is routed by file suffix — CSV / TSV / XLSX / XLS highlight **Other Data** (auto-expanding it if collapsed), BLF/DAT/MF4 highlight the BLF group, DBC highlights DBC signals, and `.fbc` shows a whole-window project-open hint. Legacy `.xls` files are now supported.
+- **Preview = import:** the 50-row preview is computed by the Rust core with the same cleaning and timestamp parsing as the real import, so a green preview means the import succeeds. Trailing `s` / `sec` unit suffixes are stripped automatically, Excel-like custom time formats with presets are supported, and confirming a recipe immediately refreshes the pending state.
+- **Selectable Other-Data signals:** each CSV / Excel source expands to list its signals with checkboxes, and the same signals appear in the bottom signal tree (searchable, eye toggle, usable in formulas) and stay visible after importing a BLF. Cards are compact (actions moved to the right-click menu), and empty-column recipes show an explicit hint.
+- **Collapse all / expand all:** both the **Other Data** and **DBC Signals** header bars gain a compact button that collapses or expands all child items, with the icon following the current state.
+- **Manual multi-file concatenation:** select two or more same-structure files and choose **Merge by time into one source…** from the right-click menu. The dialog shows each segment's time range and overlap/gap estimate, supports reordering and an overlap policy (default: keep the later segment); the merged source deduplicates timestamps, fills missing columns with NaN, records gaps so the canvas does not draw straight lines across them, can be split back into independent files or have single segments removed, and the merged group is saved in `.fbc` projects.
+- **MDF robustness:** MDF4 version routing is tightened to 4.xx, MDF4 `start_time_ns` is used for the file start time, and a new L439-like MDF 4.10 fixture covers non-byte-aligned signals and tricky names.
 
 ## What is new in V2.0.3
 
