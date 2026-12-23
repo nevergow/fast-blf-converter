@@ -61,7 +61,7 @@
 ## 5. Rust 依赖清单（`crates/fast_blf_core`）
 
 <!-- BEGIN RUST CRATES -->
-以下清单由 `scripts/gen_third_party_notices.py` 基于 `cargo metadata --format-version 1 --locked --offline` 自动生成（不含开发/测试专用依赖），共 **360** 个 crate 条目（**352** 个不同 crate 名称）。
+以下清单由 `scripts/gen_third_party_notices.py` 基于 `cargo metadata --format-version 1 --locked --offline` 自动生成（不含开发/测试专用依赖），共 **370** 个 crate 条目（**358** 个不同 crate 名称）。
 
 - 全部运行时与构建期 Rust 依赖均采用宽松开源许可（`MIT`、`Apache-2.0`、`Apache-2.0 WITH LLVM-exception`、`BSD-2-Clause`、`BSD-3-Clause`、`Zlib`、`Unicode-3.0`、`ISC`、`BSL-1.0`、`Unlicense`、`0BSD`、`CC0-1.0`、`MIT-0`）。
 - 注：`r-efi` 为三选一许可 `MIT OR Apache-2.0 OR LGPL-2.1-or-later`，本项目按 `MIT` / `Apache-2.0` 选用。
@@ -99,21 +99,26 @@
 | `bumpalo` | `3.20.3` | `MIT OR Apache-2.0` | https://github.com/fitzgen/bumpalo |
 | `bytemuck` | `1.25.2` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/Lokathor/bytemuck |
 | `bytemuck_derive` | `1.12.1` | `Zlib OR Apache-2.0 OR MIT` | https://github.com/Lokathor/bytemuck |
+| `byteorder` | `1.5.1` | `Unlicense OR MIT` | https://github.com/BurntSushi/byteorder |
 | `bytes` | `1.12.1` | `MIT` | https://github.com/tokio-rs/bytes |
+| `calamine` | `0.40.0` | `MIT` | https://github.com/tafia/calamine |
 | `can-dbc` | `10.0.0` | `MIT OR Apache-2.0` | https://github.com/oxibus/can-dbc |
 | `can-dbc-pest` | `0.8.1` | `MIT OR Apache-2.0` | https://github.com/oxibus/can-dbc-pest |
 | `castaway` | `0.2.4` | `MIT` | https://github.com/sagebind/castaway |
 | `cc` | `1.8.0` | `MIT OR Apache-2.0` | https://github.com/rust-lang/cc-rs |
+| `cfb` | `0.17.0` | `MIT` | https://github.com/mdsteele/rust-cfb |
 | `cfg-if` | `1.0.5` | `MIT OR Apache-2.0` | https://github.com/rust-lang/cfg-if |
 | `cfg_aliases` | `0.2.2` | `MIT` | https://github.com/katharostech/cfg_aliases |
 | `chacha20` | `0.10.2` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/stream-ciphers |
 | `chrono` | `0.4.45` | `MIT OR Apache-2.0` | https://github.com/chronotope/chrono |
 | `chrono-tz` | `0.10.4` | `MIT OR Apache-2.0` | https://github.com/chronotope/chrono-tz |
+| `codepage` | `0.1.3` | `Apache-2.0 OR MIT` | https://github.com/hsivonen/codepage |
 | `comfy-table` | `7.2.2` | `MIT` | https://github.com/nukesor/comfy-table |
 | `compact_str` | `0.9.1` | `MIT` | https://github.com/ParkMyCar/compact_str |
 | `concurrent-queue` | `2.5.0` | `Apache-2.0 OR MIT` | https://github.com/smol-rs/concurrent-queue |
 | `const-oid` | `0.10.2` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats |
 | `constant_time_eq` | `0.4.2` | `CC0-1.0 OR MIT-0 OR Apache-2.0` | https://github.com/cesarb/constant_time_eq |
+| `constant_time_eq` | `0.6.2` | `CC0-1.0 OR MIT-0 OR Apache-2.0` | https://codeberg.org/cesarb/constant_time_eq |
 | `core-foundation` | `0.10.1` | `MIT OR Apache-2.0` | https://github.com/servo/core-foundation-rs |
 | `core-foundation-sys` | `0.8.7` | `MIT OR Apache-2.0` | https://github.com/servo/core-foundation-rs |
 | `core_detect` | `1.0.0` | `MIT/Apache-2.0` | https://github.com/thomcc/core_detect |
@@ -211,6 +216,7 @@
 | `miniz_oxide` | `0.9.1` | `MIT OR Zlib OR Apache-2.0` | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | `mio` | `1.2.4` | `MIT` | https://github.com/tokio-rs/mio |
 | `multiversion_no_op` | `1.0.0` | `Apache-2.0 OR MIT` | https://github.com/hsivonen/multiversion_no_op |
+| `nix` | `0.32.0` | `MIT` | https://github.com/nix-rust/nix |
 | `now` | `0.1.3` | `MIT` | https://github.com/Kilerd/now |
 | `ntapi` | `0.4.3` | `Apache-2.0 OR MIT` | https://github.com/MSxDOS/ntapi |
 | `num-derive` | `0.4.2` | `MIT OR Apache-2.0` | https://github.com/rust-num/num-derive |
@@ -268,6 +274,7 @@
 | `pyo3-macros` | `0.30.1` | `MIT OR Apache-2.0` | https://github.com/pyo3/pyo3 |
 | `pyo3-macros-backend` | `0.30.1` | `MIT OR Apache-2.0` | https://github.com/pyo3/pyo3 |
 | `quick-xml` | `0.39.4` | `MIT` | https://github.com/tafia/quick-xml |
+| `quick-xml` | `0.42.0` | `MIT` | https://github.com/tafia/quick-xml |
 | `quinn` | `0.11.12` | `MIT OR Apache-2.0` | https://github.com/quinn-rs/quinn |
 | `quinn-proto` | `0.11.19` | `MIT OR Apache-2.0` | https://github.com/quinn-rs/quinn |
 | `quinn-udp` | `0.5.16` | `MIT OR Apache-2.0` | https://github.com/quinn-rs/quinn |
@@ -357,6 +364,7 @@
 | `tracing-core` | `0.1.36` | `MIT` | https://github.com/tokio-rs/tracing |
 | `try-lock` | `0.2.5` | `MIT` | https://github.com/seanmonstar/try-lock |
 | `typed-path` | `0.12.3` | `MIT OR Apache-2.0` | https://github.com/chipsenkbeil/typed-path |
+| `typed-path` | `0.13.0` | `MIT OR Apache-2.0` | https://github.com/chipsenkbeil/typed-path |
 | `typenum` | `1.20.1` | `MIT OR Apache-2.0` | https://github.com/paholg/typenum |
 | `ucd-trie` | `0.1.7` | `MIT OR Apache-2.0` | https://github.com/BurntSushi/ucd-generate |
 | `unicode-ident` | `1.0.27` | `(MIT OR Apache-2.0) AND Unicode-3.0` | https://github.com/dtolnay/unicode-ident |
@@ -417,10 +425,12 @@
 | `zerofrom` | `0.1.8` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
 | `zerofrom-derive` | `0.1.8` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
 | `zeroize` | `1.9.1` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/utils |
+| `zeroize_derive` | `1.5.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/utils |
 | `zerotrie` | `0.2.5` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
 | `zerovec` | `0.11.8` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
 | `zerovec-derive` | `0.11.6` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
 | `zip` | `8.6.0` | `MIT` | https://github.com/zip-rs/zip2 |
+| `zip` | `9.10.1` | `MIT` | https://github.com/zip-rs/zip2 |
 | `zlib-rs` | `0.6.8` | `Zlib` | https://github.com/trifectatechfoundation/zlib-rs |
 | `zmij` | `1.0.23` | `MIT` | https://github.com/dtolnay/zmij |
 | `zopfli` | `0.8.4` | `Apache-2.0` | https://github.com/zopfli-rs/zopfli |
