@@ -33,7 +33,11 @@ const DT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// 单个 `##DZ` 块解压后的安全上限（256 MiB），防畸形文件 OOM。
 const MAX_DZ_UNCOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 
-/// 判断 64 字节 `IDBLOCK` 是否为 ASAM MDF 4.x（版本号 ≥ 400）。
+/// 判断 64 字节 `IDBLOCK` 是否为 ASAM MDF 4.x（版本号 400..=499）。
+///
+/// 路由只看文件头，不看 `.mdf` / `.mf4` / `.dat` 扩展名。版本号必须严格落在
+/// 4.xx；不能只写 `>= 400`：大端 MDF 3.30 的版本字段按小端读成 18945，会被
+/// 误判成 MDF 4 而送进 4.x 解析器。
 #[inline]
 pub fn is_mdf4_header(id_buf: &[u8; 64]) -> bool {
     let magic_ok = &id_buf[0..8] == b"MDF     " || &id_buf[0..8] == b"UnFinMF ";
@@ -41,7 +45,7 @@ pub fn is_mdf4_header(id_buf: &[u8; 64]) -> bool {
         return false;
     }
     let version_num = u16::from_le_bytes([id_buf[28], id_buf[29]]);
-    version_num >= 400
+    (400..500).contains(&version_num)
 }
 
 #[derive(Debug)]
@@ -1581,5 +1585,40 @@ mod tests {
         })
         .unwrap();
         assert_eq!(modes, vec![Some(0.0), Some(1.0)]);
+    }
+
+    #[test]
+    fn mdf4_header_version_gate_is_4xx_only() {
+        let mut id = [0u8; 64];
+        id[0..8].copy_from_slice(b"MDF     ");
+        for (version, expected) in [
+            (300u16, false),
+            (320, false),
+            (330, false),
+            (399, false),
+            (400, true),
+            (410, true),
+            (420, true),
+            (499, true),
+            (500, false),
+            (600, false),
+        ] {
+            id[28..30].copy_from_slice(&version.to_le_bytes());
+            assert_eq!(is_mdf4_header(&id), expected, "LE version {version}");
+        }
+
+        // Big-endian MDF 3.30 stores 0x014A; little-endian readers see 18945.
+        // The upper bound must reject it instead of routing to the MDF 4 parser.
+        let mut be_mdf3 = [0u8; 64];
+        be_mdf3[0..8].copy_from_slice(b"MDF     ");
+        be_mdf3[8..16].copy_from_slice(b"3.30    ");
+        be_mdf3[28..30].copy_from_slice(&330u16.to_be_bytes());
+        assert_eq!(u16::from_le_bytes([be_mdf3[28], be_mdf3[29]]), 18945);
+        assert!(!is_mdf4_header(&be_mdf3));
+
+        // Wrong file identifier is never MDF 4, whatever the version field says.
+        id[28..30].copy_from_slice(&410u16.to_le_bytes());
+        id[0..8].copy_from_slice(b"LOGG    ");
+        assert!(!is_mdf4_header(&id));
     }
 }
