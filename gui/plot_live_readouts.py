@@ -18,7 +18,7 @@ except ImportError:
 
 
 class LiveReadoutModel(QAbstractTableModel):
-    HEADERS = ("信号", "单位", "当前值", "C", "A", "B", "ΔY")
+    HEADERS = ("", "信号", "单位", "当前值", "C", "A", "B", "ΔY")
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -33,7 +33,7 @@ class LiveReadoutModel(QAbstractTableModel):
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):  # noqa: N802
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
-            return i18n.tr(self.HEADERS[section])
+            return i18n.tr(self.HEADERS[section]) if section > 0 else ""
         return None
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
@@ -41,23 +41,34 @@ class LiveReadoutModel(QAbstractTableModel):
             return None
         row = self._rows[index.row()]
         col = index.column()
-        if role == Qt.ItemDataRole.DecorationRole and col == 0:
-            return QColor(str(row.get("color") or theme_tokens.current().accent))
+        visible = bool(row.get("visible", True))
+        if role == Qt.ItemDataRole.DecorationRole:
+            if col == 0:
+                return ui_icons.icon("eye" if visible else "eye-off", size=14)
+            if col == 1:
+                return QColor(str(row.get("color") or theme_tokens.current().accent))
         if role == Qt.ItemDataRole.TextAlignmentRole:
-            return int((Qt.AlignmentFlag.AlignLeft if col < 2 else Qt.AlignmentFlag.AlignRight)
+            if col == 0:
+                return int(Qt.AlignmentFlag.AlignCenter)
+            return int((Qt.AlignmentFlag.AlignLeft if col < 3 else Qt.AlignmentFlag.AlignRight)
                        | Qt.AlignmentFlag.AlignVCenter)
         if role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
             return None
         if col == 0:
+            text = i18n.tr("隐藏此曲线") if visible else i18n.tr("显示此曲线")
+            if role == Qt.ItemDataRole.DisplayRole:
+                return ""
+            return plot_enum.tooltip_text(text)
+        if col == 1:
             text = str(row.get("name") or row.get("key") or "")
             if role == Qt.ItemDataRole.ToolTipRole:
                 text = str(row.get("key") or text)
-        elif col == 1:
+        elif col == 2:
             text = str(row.get("unit") or "")
-        elif col == 6:
+        elif col == 7:
             text = _fmt_legend_val(row.get("delta"), signed=True, decimals=row.get("decimals"))
         else:
-            tag = ("hover", "c", "a", "b")[col - 2]
+            tag = ("hover", "c", "a", "b")[col - 3]
             text = plot_enum.payload_reading(row, tag).legend(row.get("decimals"))
         return plot_enum.tooltip_text(text) if role == Qt.ItemDataRole.ToolTipRole else text
 
@@ -65,6 +76,11 @@ class LiveReadoutModel(QAbstractTableModel):
         if 0 <= row_index < len(self._rows):
             return str(self._rows[row_index].get("key") or "")
         return ""
+
+    def row_visible(self, row_index: int) -> bool:
+        if 0 <= row_index < len(self._rows):
+            return bool(self._rows[row_index].get("visible", True))
+        return True
 
     def update_rows(self, rows):
         keys = tuple(row.get("key") for row in rows)
@@ -81,8 +97,9 @@ class LiveReadoutModel(QAbstractTableModel):
 class LiveReadoutPanel(QFrame):
     """A collapsible readout table that can also pop out into a resizable floating window."""
 
-    DEFAULT_COLUMN_WIDTHS = (180, 68, 135, 118, 118, 118, 102)
+    DEFAULT_COLUMN_WIDTHS = (30, 180, 68, 135, 118, 118, 118, 102)
     MIN_COLUMN_WIDTH = 44
+    EYE_COLUMN_MIN_WIDTH = 22
     DOCKED_TABLE_HEIGHT = 126
     PREF_KEY_COL_WIDTHS = "live_readout_col_widths"
 
@@ -93,6 +110,7 @@ class LiveReadoutPanel(QFrame):
     menu_requested = Signal(str, QPoint)
     computed_edit_requested = Signal(str)
     computed_delete_requested = Signal(str)
+    visibility_toggled = Signal(str, bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -144,12 +162,13 @@ class LiveReadoutPanel(QFrame):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setWordWrap(False)
         self.table.setAlternatingRowColors(True)
+        self.table.setIconSize(QSize(14, 14))
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setDefaultSectionSize(23)
         h_hdr = self.table.horizontalHeader()
         h_hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         h_hdr.setStretchLastSection(False)
-        h_hdr.setMinimumSectionSize(self.MIN_COLUMN_WIDTH)
+        h_hdr.setMinimumSectionSize(self.EYE_COLUMN_MIN_WIDTH)
         h_hdr.setCascadingSectionResizes(False)
         h_hdr.sectionResized.connect(self._on_section_resized)
         h_hdr.sectionHandleDoubleClicked.connect(self.table.resizeColumnToContents)
@@ -169,10 +188,15 @@ class LiveReadoutPanel(QFrame):
         try:
             saved = theme_tokens.load_ui_prefs().get(self.PREF_KEY_COL_WIDTHS)
             if isinstance(saved, list) and len(saved) == len(self.DEFAULT_COLUMN_WIDTHS):
-                widths = [max(self.MIN_COLUMN_WIDTH, min(900, int(w))) for w in saved]
+                widths = [self._clamp_width(col, w) for col, w in enumerate(saved)]
         except Exception:
             widths = list(self.DEFAULT_COLUMN_WIDTHS)
         self.set_column_widths(widths, persist=False)
+
+    @classmethod
+    def _clamp_width(cls, col: int, width) -> int:
+        low = cls.EYE_COLUMN_MIN_WIDTH if col == 0 else cls.MIN_COLUMN_WIDTH
+        return max(low, min(900, int(width)))
 
     def column_widths(self) -> list[int]:
         return [int(self.table.columnWidth(c)) for c in range(len(self.model.HEADERS))]
@@ -183,7 +207,7 @@ class LiveReadoutPanel(QFrame):
             for col, w in enumerate(widths):
                 if col >= len(self.model.HEADERS):
                     break
-                clamped = max(self.MIN_COLUMN_WIDTH, min(900, int(w)))
+                clamped = self._clamp_width(col, w)
                 self.table.setColumnWidth(col, clamped)
         finally:
             self._restoring_widths = False
@@ -203,6 +227,14 @@ class LiveReadoutPanel(QFrame):
 
     def _on_section_resized(self, _logical_index: int, _old_size: int, _new_size: int) -> None:
         if self._restoring_widths:
+            return
+        low = self.EYE_COLUMN_MIN_WIDTH if _logical_index == 0 else self.MIN_COLUMN_WIDTH
+        if _new_size < low:
+            self._restoring_widths = True
+            try:
+                self.table.setColumnWidth(_logical_index, low)
+            finally:
+                self._restoring_widths = False
             return
         self._persist_column_widths()
 
@@ -241,8 +273,14 @@ class LiveReadoutPanel(QFrame):
         self.capture_a.setVisible(expanded)
         self.capture_b.setVisible(expanded)
         if expanded:
-            self.model.update_rows(self._payload.get("rows") or [])
+            self.model.update_rows(self._display_rows())
         self.expanded_changed.emit(expanded)
+
+    def _display_rows(self):
+        rows = self._payload.get("live_rows")
+        if rows is None:
+            rows = self._payload.get("rows") or []
+        return rows
 
     def _capture(self, tag: str) -> None:
         time = self._payload.get("hover_t")
@@ -250,10 +288,15 @@ class LiveReadoutPanel(QFrame):
             self.capture_requested.emit(tag, float(time))
 
     def _on_table_clicked(self, index: QModelIndex) -> None:
-        if not index.isValid() or index.column() != 0:
+        if not index.isValid():
             return
         key = self.model.row_key(index.row())
         if not key:
+            return
+        if index.column() == 0:
+            self.visibility_toggled.emit(key, not self.model.row_visible(index.row()))
+            return
+        if index.column() != 1:
             return
         cell_rect = self.table.visualRect(index)
         local_pos = self.table.viewport().mapFromGlobal(QCursor.pos())
@@ -261,7 +304,7 @@ class LiveReadoutPanel(QFrame):
             self.color_requested.emit(key)
 
     def _on_table_double_clicked(self, index: QModelIndex) -> None:
-        if not index.isValid() or index.column() != 0:
+        if not index.isValid() or index.column() != 1:
             return
         key = self.model.row_key(index.row())
         if key:
@@ -315,7 +358,7 @@ class LiveReadoutPanel(QFrame):
         self.capture_a.setEnabled(can_capture)
         self.capture_b.setEnabled(can_capture)
         if self.is_expanded():
-            self.model.update_rows(self._payload.get("rows") or [])
+            self.model.update_rows(self._display_rows())
 
     def apply_theme(self) -> None:
         pal = theme_tokens.current()

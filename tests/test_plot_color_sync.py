@@ -25,7 +25,8 @@ def _assert_synced_color(ws, key: str, expected_hex: str) -> None:
     model = ws.live_readouts.model
     for r in range(model.rowCount()):
         if model.row_key(r) == key:
-            col = model.data(model.index(r, 0), Qt.ItemDataRole.DecorationRole)
+            # 第 0 列是眼睛显隐按钮，第 1 列才是信号色块装饰
+            col = model.data(model.index(r, 1), Qt.ItemDataRole.DecorationRole)
             assert isinstance(col, QColor) and col.name().upper() == expected
             break
     else:

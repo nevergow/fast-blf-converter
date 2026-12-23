@@ -4501,19 +4501,43 @@ class PlotCanvas(QWidget):
                 freq_hz = 1.0 / abs(dt)
         hover_t = self._readout_t
         rows: list[dict] = []
+        row_by_key: dict[str, dict] = {}
         for key in self.readout_keys():
             meta = self._signal_meta.get(key, {})
             style = self.style(key)
-            rows.append({
+            row = {
                 "key": key,
                 "name": str(meta.get("signal") or key),
                 "unit": self.effective_unit(key),
                 "decimals": self.effective_decimals(key),
                 "color": style.color,
+                "visible": bool(self._visible.get(key, False)),
                 **plot_enum.payload_values(self._hover_reading(key), self._reading(key, cc),
                                            self._reading(key, ca), self._reading(key, cb),
                                            enumerated=plot_enum.has_enum(meta)),
-            })
+            }
+            rows.append(row)
+            row_by_key[key] = row
+        # 实时读数表列出全部已选信号（含已隐藏的）：隐藏信号保留一个眼睛关闭的行，
+        # 方便在表内再次点眼睛显示；其数值列留空，不参与读数查询。
+        live_rows: list[dict] = []
+        for key in self._keys:
+            row = row_by_key.get(key)
+            if row is None:
+                meta = self._signal_meta.get(key, {})
+                style = self.style(key)
+                row = {
+                    "key": key,
+                    "name": str(meta.get("signal") or key),
+                    "unit": self.effective_unit(key),
+                    "decimals": self.effective_decimals(key),
+                    "color": style.color,
+                    "visible": bool(self._visible.get(key, False)),
+                    **plot_enum.payload_values(
+                        plot_enum.EMPTY, plot_enum.EMPTY, plot_enum.EMPTY, plot_enum.EMPTY,
+                        enumerated=plot_enum.has_enum(meta)),
+                }
+            live_rows.append(row)
         return {
             "single_enabled": bool(self._single_cursor_enabled),
             "cursor_c": cc,
@@ -4528,6 +4552,7 @@ class PlotCanvas(QWidget):
             "raw_min": float(self._raw_min),
             "cross_day": self._view_is_cross_day(),
             "rows": rows,
+            "live_rows": live_rows,
         }
 
     def _publish_readout(self) -> None:
@@ -6896,6 +6921,7 @@ class PreviewWorkspace(QWidget):
         self.live_readouts.menu_requested.connect(self._show_signal_action_menu)
         self.live_readouts.computed_edit_requested.connect(self.computed_edit_requested.emit)
         self.live_readouts.computed_delete_requested.connect(self.computed_delete_requested.emit)
+        self.live_readouts.visibility_toggled.connect(self.set_signal_visible)
         main_v.addWidget(self.live_readouts, 0)
 
         # ---- 悬浮控件 1：顶部居中游标实时读数条（开启游尺/游标时显身） ----
@@ -7567,6 +7593,7 @@ class PreviewWorkspace(QWidget):
         popup.computed_delete_requested.connect(self.computed_delete_requested.emit)
         popup.y_range_requested.connect(self._open_y_range_for_key)
         popup.color_requested.connect(self._on_lane_color_requested)
+        popup.visibility_toggled.connect(self.set_signal_visible)
         self._lane_popups.append(popup)
         popup.show()
         popup.raise_()

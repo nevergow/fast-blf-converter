@@ -548,6 +548,8 @@ ZH_TO_EN: dict[str, str] = {
     "快速修改颜色…": "Change Color…",
     "隐藏信号": "Hide Signal",
     "显示信号": "Show Signal",
+    "隐藏此曲线": "Hide This Curve",
+    "显示此曲线": "Show This Curve",
     "仅看此曲线（独奏）": "Solo Signal",
     "编辑计算公式 (ƒ)…": "Edit Formula (ƒ)…",
     "删除计算信号": "Delete Computed Signal",

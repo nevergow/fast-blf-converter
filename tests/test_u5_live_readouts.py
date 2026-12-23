@@ -41,8 +41,8 @@ def test_live_readout_all_columns_resizable_and_persisted(monkeypatch):
     for col in range(len(panel.model.HEADERS)):
         assert hdr.sectionResizeMode(col) == QHeaderView.ResizeMode.Interactive
 
-    # 调整每一列宽度（含第 0 列信号名与最后一列 ΔY）
-    target_widths = [240, 82, 160, 130, 140, 145, 155]
+    # 调整每一列宽度（含第 0 列眼睛按钮、第 1 列信号名与最后一列 ΔY）
+    target_widths = [30, 240, 82, 160, 130, 140, 145, 155]
     for col, w in enumerate(target_widths):
         panel.table.setColumnWidth(col, w)
     assert panel.column_widths() == target_widths

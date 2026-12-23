@@ -7,6 +7,7 @@ from pathlib import Path
 import fast_blf_core as core
 import pytest
 from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
 
 from gui import i18n
@@ -31,7 +32,7 @@ def _table_rows(panel) -> dict[str, list[str]]:
     for r in range(model.rowCount()):
         vals = [str(model.data(model.index(r, c), Qt.ItemDataRole.DisplayRole) or "") for c in range(model.columnCount())]
         key = str(model._rows[r].get("key") or "")
-        out[vals[0]] = vals
+        out[vals[1]] = vals
         if key:
             out[key] = vals
     return out
@@ -72,10 +73,10 @@ def test_live_readouts_across_all_time_views_and_xy_with_enums(app, recording, t
         _until(
             app,
             lambda: (
-                "Neg" in _table_rows(panel).get(STANDARD, [""] * 7)[2]
-                and "Two" in _table_rows(panel).get(STANDARD, [""] * 7)[3]
-                and "Two" in _table_rows(panel).get(STANDARD, [""] * 7)[4]
-                and "RealOne" in _table_rows(panel).get(STANDARD, [""] * 7)[5]
+                "Neg" in _table_rows(panel).get(STANDARD, [""] * 8)[3]
+                and "Two" in _table_rows(panel).get(STANDARD, [""] * 8)[4]
+                and "Two" in _table_rows(panel).get(STANDARD, [""] * 8)[5]
+                and "RealOne" in _table_rows(panel).get(STANDARD, [""] * 8)[6]
                 and "Δt" in panel.summary.text()
             ),
         )
@@ -89,18 +90,18 @@ def test_live_readouts_across_all_time_views_and_xy_with_enums(app, recording, t
                 lambda: (
                     panel.isVisible()
                     and panel.is_expanded()
-                    and "Neg" in _table_rows(panel).get(STANDARD, [""] * 7)[2]
+                    and "Neg" in _table_rows(panel).get(STANDARD, [""] * 8)[3]
                 ),
             )
             rows = _table_rows(panel)
             std_row = rows[STANDARD]
             plain_row = rows[PLAIN]
-            assert "Neg" in std_row[2], f"mode={mode} hover enum missing: {std_row}"
-            assert "Two" in std_row[3], f"mode={mode} cursor C enum missing: {std_row}"
-            assert "Two" in std_row[4], f"mode={mode} cursor A enum missing: {std_row}"
-            assert "RealOne" in std_row[5], f"mode={mode} cursor B enum missing: {std_row}"
-            assert std_row[6].startswith("-") or std_row[6].startswith("+"), f"mode={mode} ΔY missing: {std_row}"
-            assert plain_row[4] != "" and plain_row[5] != "", f"mode={mode} numeric A/B missing: {plain_row}"
+            assert "Neg" in std_row[3], f"mode={mode} hover enum missing: {std_row}"
+            assert "Two" in std_row[4], f"mode={mode} cursor C enum missing: {std_row}"
+            assert "Two" in std_row[5], f"mode={mode} cursor A enum missing: {std_row}"
+            assert "RealOne" in std_row[6], f"mode={mode} cursor B enum missing: {std_row}"
+            assert std_row[7].startswith("-") or std_row[7].startswith("+"), f"mode={mode} ΔY missing: {std_row}"
+            assert plain_row[5] != "" and plain_row[6] != "", f"mode={mode} numeric A/B missing: {plain_row}"
             assert "Δt" in panel.summary.text()
 
         # Switch to X-Y view: hover sample, capture A and B, verify ΔY, Δt, enum text, and sync back
@@ -128,19 +129,19 @@ def test_live_readouts_across_all_time_views_and_xy_with_enums(app, recording, t
         assert idx_a != idx_b
 
         QTest.mouseMove(ws.xy_canvas, xy_point_px(idx_a))
-        _until(app, lambda: "Zero" in _table_rows(panel).get(STANDARD, [""] * 7)[2])
+        _until(app, lambda: "Zero" in _table_rows(panel).get(STANDARD, [""] * 8)[3])
         assert panel.capture_a.isEnabled()
         QTest.mouseClick(panel.capture_a, Qt.MouseButton.LeftButton)
 
         QTest.mouseMove(ws.xy_canvas, xy_point_px(idx_b))
-        _until(app, lambda: "Two" in _table_rows(panel).get(STANDARD, [""] * 7)[2])
+        _until(app, lambda: "Two" in _table_rows(panel).get(STANDARD, [""] * 8)[3])
         QTest.mouseClick(panel.capture_b, Qt.MouseButton.LeftButton)
 
         _until(
             app,
             lambda: (
-                "Zero" in _table_rows(panel).get(STANDARD, [""] * 7)[4]
-                and "Two" in _table_rows(panel).get(STANDARD, [""] * 7)[5]
+                "Zero" in _table_rows(panel).get(STANDARD, [""] * 8)[5]
+                and "Two" in _table_rows(panel).get(STANDARD, [""] * 8)[6]
                 and "Δt" in panel.summary.text()
             ),
         )
@@ -168,3 +169,54 @@ def test_live_readouts_across_all_time_views_and_xy_with_enums(app, recording, t
         app.processEvents()
         assert not panel.isVisible()
         assert panel.model.rowCount() == 0
+
+
+def test_live_readout_eye_button_toggles_visibility_and_stays_in_sync(app, recording, tmp_path: Path):
+    """实时读数表最左侧眼睛按钮：隐藏后保留行、可再次显示，并与画布/左侧树状态双向同步。"""
+    cfg = dict(recording, cache_dir=str(tmp_path / "cache"), time_format="relative_s")
+    with _workspace(app) as ws:
+        session = core.open_plot_session(cfg)
+        _mount(ws, app, session=session, cfg=cfg, keys=KEYS)
+        panel = ws.live_readouts
+        panel.set_expanded(True)
+        app.processEvents()
+        assert panel.is_expanded()
+
+        model = panel.model
+        assert model.HEADERS[0] == ""
+        assert model.columnCount() == 8
+        rows = {model.row_key(r): r for r in range(model.rowCount())}
+        assert set(rows) == set(KEYS)
+        row = rows[STANDARD]
+        assert model.row_visible(row) == (STANDARD in ws.canvas.visible_keys())
+        icon_visible = model.data(model.index(row, 0), Qt.ItemDataRole.DecorationRole)
+        assert icon_visible is not None
+        assert isinstance(model.data(model.index(row, 1), Qt.ItemDataRole.DecorationRole), QColor)
+
+        state: list[set[str]] = []
+        ws.plot_state_changed.connect(lambda keys, _colors: state.append(set(keys)))
+
+        # 点击最左侧眼睛列 → 隐藏曲线；行仍留在表内，眼睛图标切到关闭态，树状态信号同步
+        panel.table.clicked.emit(model.index(row, 0))
+        _until(app, lambda: STANDARD not in ws.canvas.visible_keys() and not model.row_visible(row))
+        assert model.rowCount() == len(KEYS)
+        assert state and STANDARD not in state[-1]
+        icon_hidden = model.data(model.index(row, 0), Qt.ItemDataRole.DecorationRole)
+        assert icon_hidden is not None and icon_hidden.cacheKey() != icon_visible.cacheKey()
+
+        # 再次点击眼睛（此时为关闭态）→ 重新显示，表内眼睛状态实时回到可见
+        panel.table.clicked.emit(model.index(row, 0))
+        _until(app, lambda: STANDARD in ws.canvas.visible_keys() and model.row_visible(row))
+        _until(app, lambda: not ws._loading_keys)
+        assert model.rowCount() == len(KEYS)
+        assert state and STANDARD in state[-1]
+        assert model.data(model.index(row, 0), Qt.ItemDataRole.DecorationRole).cacheKey() == icon_visible.cacheKey()
+
+        # 左侧信号树 / 已选栏调用 set_signal_visible 隐藏 → 表内眼睛实时同步为关闭态
+        ws.set_signal_visible(STANDARD, False)
+        _until(app, lambda: STANDARD not in ws.canvas.visible_keys() and not model.row_visible(row))
+        assert state and STANDARD not in state[-1]
+        # 再由左侧链路显示 → 表内眼睛同步回可见
+        ws.set_signal_visible(STANDARD, True)
+        _until(app, lambda: STANDARD in ws.canvas.visible_keys() and model.row_visible(row))
+        _until(app, lambda: not ws._loading_keys)

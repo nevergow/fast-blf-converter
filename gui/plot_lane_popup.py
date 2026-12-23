@@ -51,6 +51,7 @@ class LanePopupWindow(QDialog):
     computed_edit_requested = Signal(str)
     computed_delete_requested = Signal(str)
     color_requested = Signal(str)
+    visibility_toggled = Signal(str, bool)
     y_range_requested = Signal(list)
 
     def __init__(
@@ -147,6 +148,7 @@ class LanePopupWindow(QDialog):
         self.live_readouts.menu_requested.connect(self._on_signal_menu_requested)
         self.live_readouts.computed_edit_requested.connect(self.computed_edit_requested.emit)
         self.live_readouts.computed_delete_requested.connect(self.computed_delete_requested.emit)
+        self.live_readouts.visibility_toggled.connect(self._on_readout_visibility_toggled)
         self.canvas.cursor_data_changed.connect(self.live_readouts.update_payload)
         outer.addWidget(self.live_readouts, 0)
         self.readout_popover = ViewRefFloatingWindow(
@@ -312,6 +314,11 @@ class LanePopupWindow(QDialog):
             self.canvas.fit_all()
         elif chosen is act_ab:
             self.btn_ab.setChecked(not self.canvas._ab_enabled)  # noqa: SLF001
+
+    def _on_readout_visibility_toggled(self, key: str, visible: bool) -> None:
+        self.canvas.set_series_visible(key, bool(visible))
+        self.canvas.update()
+        self.visibility_toggled.emit(key, bool(visible))
 
     def _attach_shared_data(self) -> None:
         """Bind directly to the main canvas's PlotSession / pyramid cache (or shallow static refs) with zero re-decode."""
