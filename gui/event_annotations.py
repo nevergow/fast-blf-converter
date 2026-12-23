@@ -322,6 +322,29 @@ class AnnotationOverlay(QWidget):
                 return annotation
         return None
 
+    def annotation_near(self, point: Any, tolerance: float = 8.0) -> Annotation | None:
+        """右键命中：徽章矩形（含容差）或标注时间带本体。"""
+        hit = self.annotation_at(point)
+        if hit is not None:
+            return hit
+        try:
+            pos = QPointF(point) if not isinstance(point, QPointF) else point
+        except (TypeError, ValueError):
+            return None
+        for rect, annotation in reversed(self._hit_rects):
+            if rect.adjusted(-tolerance, -tolerance, tolerance, tolerance).contains(pos):
+                return annotation
+        plot = self._plot_rect()
+        if plot is not None and plot.contains(pos):
+            for annotation in reversed(self._store.sorted_annotations()):
+                x0 = self._time_to_x(annotation.start, plot)
+                x1 = self._time_to_x(annotation.end, plot)
+                if x0 is None or x1 is None:
+                    continue
+                if min(x0, x1) - tolerance <= pos.x() <= max(x0, x1) + tolerance:
+                    return annotation
+        return None
+
     # ---- 事件 ----
     def _on_view_changed(self, *_args: Any) -> None:
         self.update()
@@ -650,8 +673,9 @@ class AnnotationManagerDialog(QDialog):
         self.delete_btn = QPushButton(i18n.tr("删除"))
         self.jump_btn = QPushButton(i18n.tr("跳转并高亮"))
         self.jump_btn.setDefault(True)
+        self.clear_btn = QPushButton(i18n.tr("清空全部"))
         close_btn = QPushButton(i18n.tr("关闭"))
-        for button in (self.add_btn, self.edit_btn, self.delete_btn, self.jump_btn):
+        for button in (self.add_btn, self.edit_btn, self.delete_btn, self.jump_btn, self.clear_btn):
             buttons.addWidget(button)
         buttons.addStretch(1)
         buttons.addWidget(close_btn)
@@ -661,6 +685,7 @@ class AnnotationManagerDialog(QDialog):
         self.edit_btn.clicked.connect(self.edit_selected)
         self.delete_btn.clicked.connect(self.delete_selected)
         self.jump_btn.clicked.connect(self.accept_selected)
+        self.clear_btn.clicked.connect(self.clear_all)
         close_btn.clicked.connect(self.reject)
         self._store.subscribe(self._rebuild)
         self._rebuild()
@@ -677,9 +702,12 @@ class AnnotationManagerDialog(QDialog):
         self.list_widget.clear()
         for annotation in self._store.sorted_annotations():
             duration = annotation.duration
-            text = annotation.display_label
+            kind = i18n.tr("点") if duration <= 0.0 else i18n.tr("区间")
+            text = f"{annotation.display_label}   [{i18n.tr('类型')}: {kind}]"
             text += "\n" + format_annotation_span(annotation.start, annotation.end)
             text += f"   ({duration:.3f} s)"
+            if annotation.note:
+                text += "\n" + annotation.note[:120]
             if annotation.peak is not None:
                 text += f"   · {i18n.tr('峰值')} {annotation.peak:.6g}"
             item = QListWidgetItem(text)
@@ -700,6 +728,7 @@ class AnnotationManagerDialog(QDialog):
         has_selection = self._selected() is not None
         for button in (self.edit_btn, self.delete_btn, self.jump_btn):
             button.setEnabled(has_selection)
+        self.clear_btn.setEnabled(self._store.count() > 0)
 
     def add_annotation(self) -> None:
         dialog = AnnotationEditDialog(
@@ -744,6 +773,21 @@ class AnnotationManagerDialog(QDialog):
             if answer != QMessageBox.StandardButton.Yes:
                 return
         self._store.remove(annotation.id)
+
+    def clear_all(self) -> None:
+        if self._store.count() == 0:
+            return
+        if not self._quiet_dialogs:
+            answer = QMessageBox.question(
+                self,
+                self.windowTitle(),
+                i18n.tr("确定清空全部事件标注吗？此操作不可撤销。"),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self._store.clear()
 
     def accept_selected(self) -> None:
         annotation = self._selected()

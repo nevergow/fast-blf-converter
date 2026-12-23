@@ -6266,6 +6266,7 @@ class PreviewWorkspace(QWidget):
         self._format_meta: dict = {}
         self._static_data: dict | None = None
         self._on_refetch = None
+        self._annotation_menu_hook = None
         self._cache_budget_mb = int(cache_budget_mb or 200)
         self._cache_bytes = 0
         self._cache_hit = False
@@ -8510,6 +8511,10 @@ class PreviewWorkspace(QWidget):
             li = self.selected_panel._items_by_key[key]  # noqa: SLF001
             self.selected_panel.list.setCurrentItem(li)
 
+    def set_annotation_menu_hook(self, hook) -> None:
+        """主窗口注入：在画布右键菜单中插入事件标注管理/编辑/删除入口。"""
+        self._annotation_menu_hook = hook
+
     def _on_canvas_context_menu(self, global_pos: QPoint) -> None:
         """画布右键单击快捷菜单（右键拖拽 >=4px 仍执行框选放大，互不冲突）。"""
         if not self.has_data():
@@ -8617,6 +8622,15 @@ class PreviewWorkspace(QWidget):
             else "添加平行参考线…"
         )
         act_add_ref = menu.addAction(ui_icons.icon("ruler", size=14), ref_label)
+        annotation_actions: dict = {}
+        hook = getattr(self, "_annotation_menu_hook", None)
+        if callable(hook):
+            try:
+                annotation_actions = hook(menu, self.canvas._last_context_pos) or {}  # noqa: SLF001
+            except Exception:  # noqa: BLE001 - 标注入口失败不应影响右键菜单
+                annotation_actions = {}
+            if annotation_actions:
+                menu.addSeparator()
         menu.addSeparator()
         act_copy_img = menu.addAction(ui_icons.icon("image", size=14), i18n.tr("复制截图") + " (Ctrl+Shift+C)")
         act_png = menu.addAction(ui_icons.icon("image", size=14), "保存波形截图 (PNG)…")
@@ -8644,6 +8658,10 @@ class PreviewWorkspace(QWidget):
             self.computed_delete_requested.emit(comp_del_actions[chosen])
         elif chosen in color_actions:
             self._on_lane_color_requested(color_actions[chosen])
+        elif chosen in annotation_actions:
+            callback = annotation_actions[chosen]
+            if callable(callback):
+                callback()
         elif chosen is act_fit_all:
             self.canvas.fit_all()
         elif chosen is act_fit_x:

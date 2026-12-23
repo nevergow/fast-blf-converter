@@ -23,9 +23,9 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QMouseEvent
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication, QDialog, QMenu
 
 import fast_blf_core as core
 from gui import event_annotations as ea
@@ -398,3 +398,79 @@ def test_report_html_renders_annotations(tmp_path: Path):
     assert "事件标注" in html_text
     assert "&lt;b&gt;欠压&lt;/b&gt;" in html_text
     assert "复查 &amp; 记录" in html_text
+
+
+def test_annotation_manager_lists_type_note_and_clears(app) -> None:
+    store = ea.AnnotationStore()
+    store.add(ea.Annotation(start=0.2, end=0.2, label="点事件", note="备注文本"))
+    store.add(ea.Annotation(start=0.0, end=1.0, label="区间事件"))
+    dlg = ea.AnnotationManagerDialog(store, quiet_dialogs=True)
+    texts = [dlg.list_widget.item(i).text() for i in range(dlg.list_widget.count())]
+    assert any("点事件" in t and ("点" in t) for t in texts)
+    assert any("区间事件" in t and ("区间" in t) for t in texts)
+    assert any("备注文本" in t for t in texts)
+    assert dlg.clear_btn.isEnabled()
+    dlg.clear_all()
+    assert store.count() == 0
+    assert dlg.list_widget.count() == 0
+    assert not dlg.clear_btn.isEnabled()
+    dlg.deleteLater()
+
+
+def test_canvas_context_menu_annotation_entries_and_delete(
+    app, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    (tmp_path / "fixture").mkdir()
+    rec = recording.__wrapped__(tmp_path / "fixture")
+    cfg = dict(rec, cache_dir=str(tmp_path / "cache"))
+    sess = core.open_plot_session(cfg)
+    assert sess.add_signals(KEYS)["pending"] == 0
+    win = main_mod.MainWindow()
+    win.quiet_dialogs = True
+    win._restore_last_workspace_enabled = False
+    win._suppress_workspace_save = True
+    win.show()
+    app.processEvents()
+    try:
+        _mount(win.preview_workspace, app, session=sess, cfg=cfg, keys=KEYS)
+        annotation = ea.Annotation(start=0.25, end=0.5, label="欠压", note="复查 BMS")
+        win.annotation_store.add(annotation)
+        ws = win.preview_workspace
+        ws.canvas.set_view_window(0.0, 1.0, coarse=False)
+        app.processEvents()
+        rects = [pair for pair in win.annotation_overlay.marker_rects() if pair[1].id == annotation.id]
+        assert rects, "标注徽章应已绘制"
+        center = rects[0][0].center().toPoint()
+
+        from gui import plot_view
+
+        captured: dict = {}
+        state = {"pick": "none"}
+
+        class FakeMenu(QMenu):
+            def exec(self, *args, **kwargs):  # noqa: A003
+                actions = [a for a in self.actions() if not a.isSeparator()]
+                captured["texts"] = [a.text() for a in actions]
+                if state["pick"] == "delete":
+                    return next((a for a in actions if "删除此标注" in a.text()), None)
+                return None
+
+        monkeypatch.setattr(plot_view, "QMenu", FakeMenu)
+        ws.canvas._last_context_pos = center  # noqa: SLF001
+        ws._on_canvas_context_menu(QPoint(0, 0))
+        assert any("管理标注" in t for t in captured["texts"])
+        assert any("编辑此标注" in t for t in captured["texts"])
+        assert any("删除此标注" in t for t in captured["texts"])
+
+        state["pick"] = "delete"
+        ws.canvas._last_context_pos = center  # noqa: SLF001
+        ws._on_canvas_context_menu(QPoint(0, 0))
+        assert win.annotation_store.get(annotation.id) is None
+        assert win.annotation_store.count() == 0
+    finally:
+        try:
+            sess.close()
+        except Exception:
+            pass
+        win.close()
+        app.processEvents()

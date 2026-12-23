@@ -864,6 +864,7 @@ class MainWindow(QMainWindow):
             self.preview_workspace.canvas, self.annotation_store
         )
         self.annotation_overlay.annotation_activated.connect(self._on_annotation_activated)
+        self.preview_workspace.set_annotation_menu_hook(self._populate_annotation_menu)
         self._init_event_search()
 
     def _on_annotation_activated(self, annotation) -> None:
@@ -1054,6 +1055,61 @@ class MainWindow(QMainWindow):
                 self._focus_time_range(annotation.start, annotation.end, highlight=True)
         finally:
             dlg.deleteLater()
+
+    def _populate_annotation_menu(self, menu, canvas_pos) -> dict:
+        """画布右键菜单：靠近标注时提供编辑/删除，任何位置都可打开标注管理。"""
+        actions: dict = {}
+        overlay = getattr(self, "annotation_overlay", None)
+        hit = None
+        if overlay is not None and canvas_pos is not None:
+            try:
+                hit = overlay.annotation_near(canvas_pos)
+            except Exception:  # noqa: BLE001
+                hit = None
+        if hit is not None:
+            act_edit = menu.addAction(i18n.tr("编辑此标注…"))
+            actions[act_edit] = lambda aid=hit.id: self.edit_annotation_by_id(aid)
+            act_delete = menu.addAction(i18n.tr("删除此标注"))
+            actions[act_delete] = lambda aid=hit.id: self.delete_annotation_by_id(aid)
+            menu.addSeparator()
+        act_manage = menu.addAction(i18n.tr("管理标注…"))
+        actions[act_manage] = self.open_annotations_dialog
+        act_add = menu.addAction(i18n.tr("添加事件标注…"))
+        actions[act_add] = self.add_annotation_dialog
+        return actions
+
+    def edit_annotation_by_id(self, annotation_id: str) -> None:
+        annotation = self.annotation_store.get(annotation_id)
+        if annotation is None or self.quiet_dialogs:
+            return
+        dlg = event_annotations.AnnotationEditDialog(self, annotation=annotation)
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            updated = dlg.annotation()
+            if updated is not None and not self.annotation_store.replace(updated):
+                self._notify(
+                    i18n.tr("该事件标注已不存在（可能已被删除）"),
+                    level="warning", toast=True,
+                )
+        finally:
+            dlg.deleteLater()
+
+    def delete_annotation_by_id(self, annotation_id: str) -> None:
+        if self.annotation_store.get(annotation_id) is None:
+            return
+        if not self.quiet_dialogs:
+            answer = QMessageBox.question(
+                self,
+                i18n.tr("删除事件标注"),
+                i18n.tr("确定删除这条事件标注吗？"),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        if self.annotation_store.remove(annotation_id):
+            self._notify(i18n.tr("已删除事件标注"), level="info", toast=True)
 
     def add_annotation_dialog(self) -> None:
         ws = getattr(self, "preview_workspace", None)
