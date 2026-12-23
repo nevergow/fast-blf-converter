@@ -114,11 +114,14 @@ class ExternalImportDialog(QDialog):
             (initial_recipe or {}).get("sheet_name"),
             MAX_PREVIEW_ROWS,
         )
-        self._recipe = (
-            external_recipes.validate_recipe(initial_recipe)
-            if initial_recipe is not None
-            else external_recipes.make_default_recipe_from_inspect(self._inspect)
-        )
+        if initial_recipe is not None:
+            # Editing a saved recipe: keep the user's explicit choices.
+            self._recipe = external_recipes.validate_recipe(initial_recipe)
+        else:
+            self._recipe = external_recipes.make_default_recipe_from_inspect(self._inspect)
+            # New imports always open in "auto" mode; the 50-row probe/preview
+            # runs immediately at the end of __init__.
+            self._recipe["time_config"]["format"] = "auto"
         self._header_row = int(self._recipe["header_row"])
         self._selected_cols: dict[int, tuple[str, str]] = {
             int(c["index"]): (str(c["name"]), str(c.get("unit") or ""))
@@ -292,6 +295,7 @@ class ExternalImportDialog(QDialog):
             return
         self._inspect = core.inspect_external_table(self._file_path, sheet, MAX_PREVIEW_ROWS)
         self._recipe = external_recipes.make_default_recipe_from_inspect(self._inspect)
+        self._recipe["time_config"]["format"] = "auto"
         self._header_row = int(self._recipe["header_row"])
         self.spin_header.blockSignals(True)
         self.spin_header.setValue(self._header_row)

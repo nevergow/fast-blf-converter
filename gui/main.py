@@ -6485,6 +6485,18 @@ class MainWindow(QMainWindow):
             "selected": self.build_selection(),
             "export": self.current_export_policy(),
             "preview": self._collect_full_preview_settings(),
+            "external_sources": [
+                {
+                    "source_id": r.source_id,
+                    "path": r.path,
+                    "recipe": r.recipe,
+                    "file_sha256": r.file_sha256,
+                    "sheet_name": r.sheet_name,
+                    "origin_unix_s": r.origin_unix_s,
+                    "time_offset_s": r.time_offset_s,
+                }
+                for r in self.external_sources.list_sources()
+            ],
         }
         return preset_store.save_last_workspace(payload)
 
@@ -6506,7 +6518,9 @@ class MainWindow(QMainWindow):
         preview_settings = snap.get("preview") if isinstance(snap.get("preview"), dict) else {}
         selected = snap.get("selected") if isinstance(snap.get("selected"), dict) else {}
         export = snap.get("export") if isinstance(snap.get("export"), dict) else None
-        if not blf_paths and not dbc_map and not preview_settings:
+        raw_ext = snap.get("external_sources")
+        ext_items = [e for e in raw_ext if isinstance(e, dict)] if isinstance(raw_ext, list) else []
+        if not blf_paths and not dbc_map and not preview_settings and not ext_items:
             return False
         if snap.get("preset_name"):
             self.current_preset_name = str(snap["preset_name"])
@@ -6519,6 +6533,8 @@ class MainWindow(QMainWindow):
             self.add_blf_paths(blf_paths)
         if dbc_map:
             self.apply_dbc_map(dbc_map)
+        if ext_items:
+            self._restore_external_sources_from_snapshot(ext_items)
         self.refresh_export_formula_panel()
         if KERNEL_READY and (self.entries or self.dbc_by_channel):
             self._pending_restore = {
@@ -10370,6 +10386,41 @@ class MainWindow(QMainWindow):
         ws = getattr(self, "preview_workspace", None)
         return getattr(ws, "_session", None) if ws is not None else None
 
+    def _ensure_external_plot_session(self):
+        """仅外部数据（尚无 BLF / DBC）时，建一个空 PlotSession 承载它。
+
+        否则数据源会停在“待加载”，既看不到信号也画不出曲线。
+        BLF / DBC 已存在时交由后续预览会话统一装载，这里不抢建。
+        """
+        sess = self._active_plot_session()
+        if sess is not None:
+            return sess
+        if not KERNEL_READY or self.entries or self._merged_dbc_map():
+            return None
+        try:
+            cache_dir = (Path(self.preview_cache_dir).expanduser() if self.preview_cache_dir
+                         else Path(tempfile.gettempdir()) / "fblf_preview_cache")
+            session = core.open_empty_plot_session(str(cache_dir))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[GUI] 创建外部数据空会话失败：%s", exc)
+            return None
+        try:
+            # 先把外部数据灌进会话，再取 info，这样 set_session 允许的外部 key 才完整。
+            self.external_sources.sync_all_to_session(session)
+            config = self._preview_session_config(self._plot_selection or {}, self._plot_time_format
+                                                 or self._current_time_format())
+            self._open_preview_session({
+                "session": session,
+                "info": session.info(),
+                "stats": [],
+                "initial_keys": [],
+                "config": config,
+                "format_meta": {},
+            })
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[GUI] 外部数据空会话初始化失败：%s", exc)
+        return self._active_plot_session()
+
     def import_external_data_paths(
         self,
         paths: list[str],
@@ -10394,6 +10445,7 @@ class MainWindow(QMainWindow):
             if recipe is None:
                 if self.quiet_dialogs:
                     recipe = external_recipes.make_default_recipe_from_inspect(insp)
+                    recipe["time_config"]["format"] = "auto"
                 else:
                     dlg = external_import_dialog.ExternalImportDialog(file_path=p, parent=self)
                     try:
@@ -10421,6 +10473,8 @@ class MainWindow(QMainWindow):
                 self._notify(f"加载外部数据 {Path(p).name} 失败：{exc}", level="error", toast=True)
                 continue
             imported_ids.append(sid)
+        if imported_ids and self._active_plot_session() is None:
+            self._ensure_external_plot_session()
         self.external_data_panel.refresh(self.external_sources.list_sources())
         if imported_ids:
             self._notify(f"已导入 {len(imported_ids)} 份外部台架数据", level="success", toast=True)
@@ -10526,6 +10580,36 @@ class MainWindow(QMainWindow):
         self._notify(f"工程已保存：{saved.name}", level="success", toast=True)
         return saved
 
+    def _restore_external_sources_from_snapshot(self, items: list[dict]) -> None:
+        """Rebuild external sources from a saved project / workspace snapshot.
+
+        Restoring must never abort the whole project load when one external
+        file fails: keep the record (with its concrete error message) and let
+        the next session attach retry it.
+        """
+        sess = self._active_plot_session()
+        for ex in items:
+            try:
+                path = str(ex.get("resolved_path") or ex.get("path") or "")
+                exists = os.path.isfile(path)
+                rec = external_data_panel.ExternalSourceRecord(
+                    source_id=str(ex["source_id"]),
+                    path=path,
+                    recipe=external_recipes.validate_recipe(ex.get("recipe")),
+                    file_sha256=str(ex.get("sha256") or ex.get("file_sha256") or ""),
+                    sheet_name=ex.get("sheet_name"),
+                    origin_unix_s=ex.get("origin_unix_s"),
+                    time_offset_s=float(ex.get("time_offset_s", 0.0)),
+                    status="ready" if exists else "missing",
+                )
+                self.external_sources.add_or_update(rec, session=sess)
+            except Exception as exc:  # noqa: BLE001 - one bad source must not break project load
+                logger.warning("[GUI] 恢复外部数据源失败：%s", exc)
+                self._notify(f"恢复外部数据源失败：{exc}", level="warning", toast=True)
+        if items and self._active_plot_session() is None:
+            self._ensure_external_plot_session()
+        self.external_data_panel.refresh(self.external_sources.list_sources())
+
     def open_fbc_project(self, path: str) -> dict | None:
         try:
             loaded = project_session.load_fbc_project(path)
@@ -10541,19 +10625,9 @@ class MainWindow(QMainWindow):
         if valid_dbcs:
             self.apply_dbc_map(valid_dbcs)
         self.external_sources.clear(session=self._active_plot_session())
-        for ex in loaded["resolved_externals"]:
-            rec = external_data_panel.ExternalSourceRecord(
-                source_id=ex["source_id"],
-                path=ex["resolved_path"],
-                recipe=ex["recipe"],
-                file_sha256=str(ex.get("sha256") or ""),
-                sheet_name=ex.get("sheet_name"),
-                origin_unix_s=ex.get("origin_unix_s"),
-                time_offset_s=float(ex.get("time_offset_s", 0.0)),
-                status="ready" if ex["exists"] else "missing",
-            )
-            self.external_sources.add_or_update(rec, session=self._active_plot_session())
-        self.external_data_panel.refresh(self.external_sources.list_sources())
+        self._restore_external_sources_from_snapshot(
+            [{**ex, "exists": bool(ex.get("exists"))} for ex in loaded["resolved_externals"]]
+        )
         self.annotation_store.load_payload(
             list(loaded["project"].get("annotations") or [])
         )

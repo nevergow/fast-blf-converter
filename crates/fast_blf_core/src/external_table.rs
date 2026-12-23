@@ -909,6 +909,10 @@ pub(crate) fn parse_timestamp_cell(
                         let base = if date1904 { 24107.0 } else { 25569.0 };
                         return Some(((v - base) * 86400.0 - tz_offset_s as f64, ParsedTimeKind::AbsoluteUnixS));
                     }
+                    // Not an absolute (Unix / Excel) timestamp: treat as a relative
+                    // second offset, exactly like the explicit "relative_s" format.
+                    // Bench logs commonly start at 0.000; auto must not reject them.
+                    return Some((v, ParsedTimeKind::RelativeS));
                 }
             }
             None
@@ -1691,5 +1695,36 @@ mod tests {
         assert_eq!(insp.sheets.len(), 2);
         assert!(!insp.time_candidates.is_empty());
         assert_eq!(insp.time_candidates[0].format, "excel_serial_1900");
+    }
+
+    #[test]
+    fn external_csv_auto_time_format_accepts_small_relative_seconds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("bench_rel.csv");
+        std::fs::write(&p, "Time(s),Voltage\n0.000,4.00\n0.001,4.01\n0.002,4.02\n").unwrap();
+
+        let spec = ExternalLoadSpec {
+            source_id: "bench_auto".to_string(),
+            path: p.to_string_lossy().to_string(),
+            sheet_name: None,
+            encoding: "auto".to_string(),
+            delimiter: "auto".to_string(),
+            header_row: 0,
+            data_start_row: Some(1),
+            cleaning: CleaningConfig::default(),
+            time_col_index: 0,
+            date_col_index: None,
+            time_format: "auto".to_string(),
+            timezone_offset_s: 0,
+            origin_unix_s: None,
+            time_offset_s: 0.0,
+            columns: vec![
+                ExternalColumnSpec { index: 1, key: "ext/bench_auto/Voltage".to_string(), name: "Voltage".to_string(), unit: "V".to_string() },
+            ],
+        };
+        let loaded = load_external_table_impl(&spec, None, None).unwrap();
+        assert_eq!(loaded.parsed_rows, 3);
+        assert!(loaded.is_relative);
+        assert_eq!(loaded.columns[0].values, vec![4.0, 4.01, 4.02]);
     }
 }

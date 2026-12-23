@@ -120,16 +120,25 @@ class ExternalSourceManager:
         self._sources[rec.source_id] = rec
         if session is not None and rec.status != "missing":
             return self.load_into_session(rec.source_id, session)
+        if rec.status == "ready":
+            # Not loaded into a live session yet: never report "Loaded" with
+            # an empty signal list. A later session attach retries loading.
+            rec.status = "pending"
         return None
 
     def load_into_session(self, source_id: str, session: Any) -> dict[str, Any]:
         rec = self._sources[source_id]
-        spec = rec.build_load_spec()
         try:
+            spec = rec.build_load_spec()
             res = session.load_external_source(json.dumps(spec, ensure_ascii=False))
         except Exception as exc:  # noqa: BLE001
             rec.status = "error"
             rec.error_message = str(exc)
+            # Drop any stale signals from a previous successful load, so the
+            # UI never shows old signal entries for a source that failed.
+            rec.signals = []
+            rec.parsed_rows = 0
+            rec.failed_time_rows = 0
             raise
         rec.file_sha256 = str(res.get("file_sha256") or rec.file_sha256)
         rec.sheet_name = res.get("sheet_name") or rec.sheet_name
@@ -147,7 +156,10 @@ class ExternalSourceManager:
         """Load every ready external source into a newly created PlotSession."""
         errors: list[str] = []
         for rec in self.list_sources():
-            if rec.status in ("missing", "pending"):
+            # "pending" (restored from a project without a live session yet) and
+            # "error" (failed against an older time axis / stale format) must be
+            # retried against the new session; only missing files are skipped.
+            if rec.status == "missing":
                 continue
             try:
                 self.load_into_session(rec.source_id, session)
@@ -326,6 +338,8 @@ class ExternalDataPanel(QFrame):
             st_txt, st_col = status_map.get(rec.status, (rec.status, pal.text_muted))
             lbl_st = QLabel(st_txt, card)
             lbl_st.setStyleSheet(f"color: {st_col}; font-size: 11px; font-weight: 600;")
+            if rec.error_message:
+                lbl_st.setToolTip(rec.error_message)
             top.addWidget(lbl_st, 0)
             cv.addLayout(top)
 
@@ -339,6 +353,12 @@ class ExternalDataPanel(QFrame):
             lbl_info = QLabel(" · ".join(info_parts), card)
             lbl_info.setStyleSheet(f"color: {pal.text_muted}; font-size: 11px;")
             cv.addWidget(lbl_info)
+            if rec.status == "error" and rec.error_message:
+                lbl_err = QLabel(rec.error_message, card)
+                lbl_err.setWordWrap(True)
+                lbl_err.setStyleSheet(f"color: {pal.error}; font-size: 11px;")
+                lbl_err.setToolTip(rec.error_message)
+                cv.addWidget(lbl_err)
 
             btns = QHBoxLayout()
             btns.setSpacing(6)
