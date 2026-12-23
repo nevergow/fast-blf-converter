@@ -51,6 +51,37 @@ def with_label(number, label):
     return f"{number} ({label})" if label else number
 
 
+def enum_tick_values(meta, lo, hi):
+    """返回物理值落在 [lo, hi] 内的 VAL_ 枚举取值（升序、去重）。"""
+    if not has_enum(meta):
+        return []
+    try:
+        factor = float(meta.get("factor", 1.0) if meta.get("factor") is not None else 1.0)
+        offset = float(meta.get("offset", 0.0) if meta.get("offset") is not None else 0.0)
+    except (TypeError, ValueError):
+        return []
+    if not math.isfinite(factor) or factor == 0.0 or not math.isfinite(offset):
+        return []
+    values = []
+    for raw in (meta.get("enum_values") or {}):
+        try:
+            raw_i = int(str(raw))
+        except (TypeError, ValueError):
+            continue
+        value = raw_i * factor + offset
+        if math.isfinite(value) and lo - 1e-9 <= value <= hi + 1e-9 and value not in values:
+            values.append(float(value))
+    return sorted(values)
+
+
+def tick_decimals(values):
+    """为枚举刻度值选择足够但不冗余的小数位数。"""
+    for digits in (0, 1, 2, 3):
+        if all(abs(v - round(v, digits)) < 1e-6 for v in values):
+            return digits
+    return 3
+
+
 def real_reading(value, meta):
     return Reading(float(value), _lookup_enum_label(value, meta)) if _finite(value) else EMPTY
 

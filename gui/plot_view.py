@@ -3206,7 +3206,15 @@ class PlotCanvas(QWidget):
         painter.fillRect(rect, QColor(pal.plot_lane_even))
         self._draw_grid(painter, rect)
         self._draw_time_grid(painter, rect)
-        self._draw_axes(painter, rect, axes)
+        axis_keys: list[list[str]] = []
+        if self._mode == "multi_axis":
+            axis_keys = [[] for _ in axes]
+            for key, axis_index in mapping.items():
+                if 0 <= axis_index < len(axis_keys):
+                    axis_keys[axis_index].append(key)
+        elif self._mode == "single_axis":
+            axis_keys = [list(self.visible_keys())]
+        self._draw_axes(painter, rect, axes, axis_keys=axis_keys)
         self._draw_time_axis(painter, rect, at_top=False)
         painter.save()
         painter.setClipRect(rect)
@@ -3434,7 +3442,10 @@ class PlotCanvas(QWidget):
         painter.setFont(tick_font)
         tick_pen = QPen(QColor(pal.plot_border), 1.0)
         text_color = QColor(pal.plot_axis_text)
-        ticks, decimals = _nice_ticks(lo, hi, 4 if rect.height() >= 110 else 3)
+        enum_meta = self._single_enum_meta(keys)
+        ticks, decimals = self._axis_tick_choices(
+            enum_meta, lo, hi, 4 if rect.height() >= 110 else 3
+        )
         last_y = -1e9
         label_w = max(24.0, LANE_LEFT - 10.0)
         for value in sorted(ticks, reverse=True):
@@ -3449,7 +3460,8 @@ class PlotCanvas(QWidget):
             painter.setPen(text_color)
             painter.drawText(QRectF(2.0, clamped_y - 8.0, label_w, 16.0),
                              int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                             _fmt_num(value, decimals))
+                             self._axis_tick_label(enum_meta, value, decimals,
+                                                   label_w - 4.0, tick_font))
 
     def _unit_lane_pill_layout(
         self, unit: str, keys: list[str], rect: QRectF
@@ -3873,10 +3885,46 @@ class PlotCanvas(QWidget):
             y = rect.bottom() - fraction * rect.height()
             painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
 
-    def _draw_axes(self, painter: QPainter, rect: QRectF, axes: list[dict]) -> None:
+    def _single_enum_meta(self, keys: list[str]) -> dict | None:
+        """仅当一条轴/泳道只含一个带 VAL_ 枚举的信号时返回其元数据。"""
+        if not keys or len(keys) != 1:
+            return None
+        meta = self._signal_meta.get(keys[0])
+        return meta if plot_enum.has_enum(meta) else None
+
+    def _axis_tick_choices(self, meta: dict | None, lo: float, hi: float, count: int):
+        """枚举信号优先用真实枚举值作刻度；否则回退常规 nice ticks。"""
+        if meta is not None:
+            values = plot_enum.enum_tick_values(meta, lo, hi)
+            if len(values) >= 2:
+                return values, plot_enum.tick_decimals(values)
+        return _nice_ticks(lo, hi, count)
+
+    def _axis_tick_label(
+        self, meta: dict | None, value: float, decimals: int,
+        width: float | None = None, font: QFont | None = None,
+    ) -> str:
+        text = _fmt_num(value, decimals)
+        label = _lookup_enum_label(value, meta) if meta is not None else None
+        if label:
+            text = f"{text} {label}"
+        if width is not None and text:
+            metrics = QFontMetrics(font or _scaled_font(self.font(), -2.0))
+            if metrics.horizontalAdvance(text) > width:
+                elided = metrics.elidedText(
+                    text, Qt.TextElideMode.ElideRight, max(8, int(width))
+                )
+                text = elided or text[:1]
+        return text
+
+    def _draw_axes(
+        self, painter: QPainter, rect: QRectF, axes: list[dict],
+        *, axis_keys: list[list[str]] | None = None,
+    ) -> None:
         pal = theme_tokens.current()
         font = _scaled_font(self.font(), -2.0)
         painter.setFont(font)
+        label_width = float(AXIS_WIDTH - 12)
         for axis_index, axis in enumerate(axes):
             x = rect.left() - axis_index * AXIS_WIDTH
             color = QColor(axis.get("color") or pal.plot_axis_text)
@@ -3885,18 +3933,30 @@ class PlotCanvas(QWidget):
             painter.setPen(pen)
             painter.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()))
             lo, hi = _safe_range(axis["vmin"], axis["vmax"])
+            keys = (
+                axis_keys[axis_index]
+                if axis_keys is not None and axis_index < len(axis_keys)
+                else []
+            )
+            enum_meta = None if axis.get("normalized") else self._single_enum_meta(keys)
             if axis.get("normalized"):
                 ticks = [lo + (hi - lo) * tick / (TICK_COUNT - 1)
                          for tick in range(TICK_COUNT)]
                 decimals = 0
             else:
-                ticks, decimals = _nice_ticks(lo, hi, TICK_COUNT)
+                ticks, decimals = self._axis_tick_choices(enum_meta, lo, hi, TICK_COUNT)
+            last_y = -1e9
             for value in ticks:
                 y = rect.bottom() - (value - lo) / (hi - lo) * rect.height()
-                painter.drawLine(QPointF(x - 4, y), QPointF(x + 2, y))
-                label = (f"{value:.0f}%" if axis.get("normalized")
-                         else _fmt_num(value, decimals))
                 clamped_y = max(rect.top() + 8.0, min(rect.bottom() - 8.0, y))
+                if abs(clamped_y - last_y) < 14.0:
+                    continue
+                last_y = clamped_y
+                painter.drawLine(QPointF(x - 4, y), QPointF(x + 2, y))
+                label = (
+                    f"{value:.0f}%" if axis.get("normalized")
+                    else self._axis_tick_label(enum_meta, value, decimals, label_width, font)
+                )
                 painter.drawText(QRectF(x - AXIS_WIDTH + 2, clamped_y - 8, AXIS_WIDTH - 10, 16),
                                  int(Qt.AlignmentFlag.AlignRight
                                      | Qt.AlignmentFlag.AlignVCenter), label)
@@ -3913,7 +3973,8 @@ class PlotCanvas(QWidget):
         painter.setFont(tick_font)
         tick_pen = QPen(QColor(pal.plot_border), 1.0)
         text_color = QColor(pal.plot_axis_text)
-        ticks, decimals = _nice_ticks(lo, hi, 3)
+        enum_meta = self._single_enum_meta([key])
+        ticks, decimals = self._axis_tick_choices(enum_meta, lo, hi, 3)
         last_y = -1e9
         label_w = max(24.0, LANE_LEFT - 10.0)
         for value in sorted(ticks, reverse=True):
@@ -3928,7 +3989,8 @@ class PlotCanvas(QWidget):
             painter.setPen(text_color)
             painter.drawText(QRectF(2.0, clamped_y - 8.0, label_w, 16.0),
                              int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
-                             _fmt_num(value, decimals))
+                             self._axis_tick_label(enum_meta, value, decimals,
+                                                   label_w - 4.0, tick_font))
 
     def _draw_time_axis(self, painter: QPainter, rect: QRectF, *, at_top: bool) -> None:
         pal = theme_tokens.current()

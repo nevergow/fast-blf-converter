@@ -334,3 +334,55 @@ def test_native_batches_include_every_visible_enum_and_skip_plain(app, tmp_path)
     finally:
         canvas.close_session()
         canvas.close()
+
+
+def test_enum_axis_tick_labels_only_for_single_enum_signal(app, recording, tmp_path, monkeypatch):
+    from PySide6.QtGui import QImage, QPainter
+
+    from gui import plot_enum
+
+    cfg = dict(recording, cache_dir=str(tmp_path / "cache"))
+    with _workspace(app) as ws:
+        _mount(ws, app, session=core.open_plot_session(cfg), cfg=cfg)
+        canvas = ws.canvas
+        meta = canvas._signal_meta[STANDARD]
+        assert plot_enum.enum_tick_values(meta, 9.5, 11.0) == pytest.approx([9.5, 10.0, 10.5, 11.0])
+        assert plot_enum.enum_tick_values(meta, 0.0, 1.0) == []
+        assert plot_enum.tick_decimals([9.5, 10.0, 10.5, 11.0]) == 1
+        assert canvas._single_enum_meta([STANDARD]) is not None
+        assert canvas._single_enum_meta([STANDARD, PLAIN]) is None
+        assert canvas._single_enum_meta([PLAIN]) is None
+        assert "Zero" in canvas._axis_tick_label(meta, 10.0, 1)
+        assert "…" in canvas._axis_tick_label(meta, 10.0, 1, width=24.0)
+        assert canvas._axis_tick_label(meta, 10.0, 1, width=8.0)
+        seen = []
+        original = canvas._draw_axes
+
+        def capturing(painter, rect, axes, *, axis_keys=None):
+            seen.append([list(keys) for keys in (axis_keys or [])])
+            return original(painter, rect, axes, axis_keys=axis_keys)
+
+        monkeypatch.setattr(canvas, "_draw_axes", capturing)
+        for key in KEYS:
+            canvas.set_key_visible(key, key == STANDARD)
+        image = QImage(800, 600, QImage.Format.Format_ARGB32_Premultiplied)
+        for mode in ("single_axis", "multi_axis", "lanes"):
+            seen.clear()
+            ws.apply_mode(mode)
+            painter = QPainter(image)
+            try:
+                canvas._paint_overlay(painter)
+            finally:
+                painter.end()
+            if mode in ("single_axis", "multi_axis"):
+                assert seen and seen[-1] == [[STANDARD]], (mode, seen)
+        # A second visible signal on the same axis withdraws the enum text (not a discrete enum axis).
+        canvas.set_key_visible(PLAIN, True)
+        seen.clear()
+        ws.apply_mode("single_axis")
+        painter = QPainter(image)
+        try:
+            canvas._paint_overlay(painter)
+        finally:
+            painter.end()
+        assert all(len(keys) != 1 for keys in seen[-1]), seen
