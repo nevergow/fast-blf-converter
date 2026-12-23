@@ -90,6 +90,7 @@ try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path �
     import external_source_preflight
     import external_signal_tree
     import external_recipes
+    import sidebar_tree_toggle
     import project_session
     import i18n
     import icons as ui_icons
@@ -231,6 +232,7 @@ except ImportError:  # 作为包导入（gui.main）时
     from gui import external_data_panel, external_source_preflight
     from gui import external_drop_routing
     from gui import external_signal_tree
+    from gui import sidebar_tree_toggle
     from gui import external_import_dialog
     from gui import external_recipes
     from gui import project_session
@@ -1875,6 +1877,11 @@ class MainWindow(QMainWindow):
         self.signal_view = SignalTreeView(self)
         self.signal_view.setObjectName("sharedSignalTree")
         self.signal_view.setModel(self.signal_proxy)
+        self.signal_view.expanded.connect(self._on_dbc_tree_expansion_changed)
+        self.signal_view.collapsed.connect(self._on_dbc_tree_expansion_changed)
+        self._dbc_expand_state_timer = QTimer(self)
+        self._dbc_expand_state_timer.setSingleShot(True)
+        self._dbc_expand_state_timer.timeout.connect(self._update_dbc_expand_button)
         self.signal_delegate = CheckStateDelegate(self.signal_view)
         self.signal_view.setItemDelegate(self.signal_delegate)
         self.signal_view.setHeaderHidden(True)
@@ -2273,6 +2280,10 @@ class MainWindow(QMainWindow):
         self.btn_external_add.setToolTip("添加 Excel (.xlsx) 或 CSV 数据文件")
         eh_row.addWidget(self.btn_external_add, 0, Qt.AlignmentFlag.AlignVCenter)
 
+        # 一键全部折叠 / 展开“子项”（各文件的信号清单）——与 DBC 栏同一工厂、同一尺寸与位置
+        self.btn_external_expand = sidebar_tree_toggle.make_expand_toggle(ext_head)
+        eh_row.addWidget(self.btn_external_expand, 0)
+
         self.btn_external_more = QToolButton(ext_head)
         self.btn_external_more.setObjectName("panelActionBtn")
         self.btn_external_more.setIcon(ui_icons.icon("more", size=14))
@@ -2306,6 +2317,8 @@ class MainWindow(QMainWindow):
         self.external_data_panel.source_action_requested.connect(self._on_external_source_action)
         self.external_data_panel.reload_requested.connect(self.reload_external_source)
         self.external_data_panel.count_changed.connect(self._on_external_source_count_changed)
+        self.external_data_panel.expansion_changed.connect(self._on_external_expansion_changed)
+        self.btn_external_expand.clicked.connect(self._toggle_external_all_expanded)
         ext_v.addWidget(self.external_scroll, 1)
         self.preview_sidebar_splitter.addWidget(self.external_side_panel)
 
@@ -2359,6 +2372,11 @@ class MainWindow(QMainWindow):
         self.preview_btn_rescan.setCursor(Qt.CursorShape.PointingHandCursor)
         self.preview_btn_rescan.setToolTip("开始解析全部 DBC 信号（右键单个 DBC 可单独解析）")
         dh_row.addWidget(self.preview_btn_rescan, 0)
+
+        # 一键全部折叠 / 展开“子项”（所有文件 / 报文节点）——与“其他数据”栏完全统一
+        self.btn_dbc_expand = sidebar_tree_toggle.make_expand_toggle(dbc_head)
+        dh_row.addWidget(self.btn_dbc_expand, 0)
+        self.btn_dbc_expand.clicked.connect(self._toggle_dbc_all_expanded)
 
         self.preview_btn_tree_more = QToolButton(dbc_head)
         self.preview_btn_tree_more.setObjectName("panelActionBtn")
@@ -4563,6 +4581,58 @@ class MainWindow(QMainWindow):
     def _collapse_to_channels(self) -> None:
         self.signal_view.collapseAll()
         self.signal_view.expandToDepth(0)
+        self._update_dbc_expand_button()
+
+    # ---- 标题栏「一键全部折叠 / 展开子项」按钮（其他数据 & DBC 信号共用） ----
+    def _update_external_expand_button(self) -> None:
+        panel = getattr(self, "external_data_panel", None)
+        btn = getattr(self, "btn_external_expand", None)
+        if panel is None or btn is None:
+            return
+        sidebar_tree_toggle.set_expand_toggle_state(
+            btn, panel.is_all_expanded(), enabled=panel.has_expandable_signals(),
+        )
+
+    def _on_external_expansion_changed(self, _all_expanded: bool = False) -> None:
+        self._update_external_expand_button()
+
+    def _toggle_external_all_expanded(self) -> None:
+        panel = getattr(self, "external_data_panel", None)
+        if panel is None or not panel.has_expandable_signals():
+            return
+        if panel.is_all_expanded():
+            panel.collapse_all()
+        else:
+            panel.expand_all()
+        self._update_external_expand_button()
+
+    def _update_dbc_expand_button(self) -> None:
+        btn = getattr(self, "btn_dbc_expand", None)
+        view = getattr(self, "signal_view", None)
+        if btn is None or view is None:
+            return
+        model = view.model()
+        has_rows = model is not None and model.rowCount() > 0
+        sidebar_tree_toggle.set_expand_toggle_state(
+            btn, sidebar_tree_toggle.proxy_tree_all_expanded(view), enabled=has_rows,
+        )
+
+    def _on_dbc_tree_expansion_changed(self, *_args) -> None:
+        timer = getattr(self, "_dbc_expand_state_timer", None)
+        if timer is not None:
+            timer.start(20)
+        else:
+            self._update_dbc_expand_button()
+
+    def _toggle_dbc_all_expanded(self) -> None:
+        view = getattr(self, "signal_view", None)
+        if view is None:
+            return
+        if sidebar_tree_toggle.proxy_tree_all_expanded(view):
+            self._collapse_to_channels()
+        else:
+            view.expandAll()
+        self._update_dbc_expand_button()
 
     def _pref_dir(self, key: str, fallback: str = "") -> str:
         raw = str(self._ui_prefs.get(key) or "").strip()
@@ -7639,6 +7709,8 @@ class MainWindow(QMainWindow):
         self._refresh_dbc_filter_view()
         self._sync_selected_panel()
         self._refresh_frequent_suggestions()
+        self._update_dbc_expand_button()
+        self._update_external_expand_button()
 
     def _on_search_changed(self, text: str) -> None:
         if not self._filter_sync_guard and hasattr(self, "preview_search_edit"):
@@ -7753,6 +7825,7 @@ class MainWindow(QMainWindow):
             self.signal_view.expandToDepth(0)
             for channel in sorted(self._collect_dbc_by_channel()):
                 self._reveal_dbc_node(channel)
+        self._update_dbc_expand_button()
         self._sync_select_all_checkbox()
         if (
             self.signal_proxy.filter_mode is DbcFilterMode.HAS_DATA
@@ -10887,6 +10960,7 @@ class MainWindow(QMainWindow):
         badge.setObjectName("panelBadge" if count else "panelSubtleBadge")
         badge.style().unpolish(badge)
         badge.style().polish(badge)
+        self._update_external_expand_button()
 
     def save_fbc_project(
         self, path: str | None = None, *, force_dialog: bool = False

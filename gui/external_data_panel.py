@@ -290,6 +290,10 @@ class ExternalDataPanel(QFrame):
         ids = self._signal_ids()
         return bool(ids) and ids <= self._expanded
 
+    def has_expandable_signals(self) -> bool:
+        """是否存在可展开的信号子项（标题栏一键折叠/展开按钮的启用条件）。"""
+        return bool(self._signal_ids())
+
     def any_expanded(self) -> bool:
         return bool(self._signal_ids() & self._expanded)
 

@@ -71,6 +71,7 @@ a = Analysis(
         "external_preview",
         "external_data_panel",
         "external_signal_tree",
+        "sidebar_tree_toggle",
         "external_source_preflight",
         "external_import_dialog",
         "external_align_dialog",
