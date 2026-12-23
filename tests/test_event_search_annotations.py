@@ -6,7 +6,7 @@
 * AnnotationStore 归一化、排序、序列化与去重；
 * AnnotationEditDialog 校验与回填；
 * AnnotationOverlay 徽章命中、点击激活与高亮；
-* EventSearchDialog 阈值/状态变化/限定时间窗（真实 Rust PlotSession）；
+* EventSearchPanel 阈值/状态变化/限定时间窗（真实 Rust PlotSession，后台线程）；
 * 阈值事件导出 CSV、状态变化事件一键转标注；
 * 主窗口保存 .fbc、重新打开后标注恢复、最近工程入口与 HTML 元数据；
 * report_html 渲染事件标注表。
@@ -17,6 +17,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import time
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -28,7 +29,7 @@ from PySide6.QtWidgets import QApplication, QDialog
 
 import fast_blf_core as core
 from gui import event_annotations as ea
-from gui import event_detect_dialog as esd
+from gui import event_search_logic as logic, event_search_panel as esp
 from gui import i18n, presets as preset_store, report_html, theme_tokens
 import gui.main as main_mod
 from test_dbc_enum_gui import KEYS, _mount, _workspace
@@ -171,16 +172,47 @@ def test_annotation_overlay_marker_click_and_highlight(app):
 
 # ---------------------------------------------------------------- 事件检索
 
-def test_event_search_threshold_jump_and_csv_export(app, session, tmp_path: Path):
-    sess, _cfg = session
-    store = ea.AnnotationStore()
-    dlg = esd.EventSearchDialog(sess, annotation_store=store)
-    dlg.signal_combo.setCurrentIndex(dlg.signal_combo.findData(STANDARD))
-    dlg.op_combo.setCurrentIndex(dlg.op_combo.findData("gt"))
-    dlg.threshold_spin.setValue(10.8)
-    dlg.duration_spin.setValue(0.2)
+def _search(panel, *, signal=STANDARD, **fields):
+    """驱动面板控件并同步等待后台检索完成，返回事件列表。"""
+    form = panel.form
+    form.signal_combo.setCurrentIndex(form.signal_combo.findData(signal))
+    if "mode" in fields:
+        form.mode_combo.setCurrentIndex(form.mode_combo.findData(fields["mode"]))
+    if "op" in fields:
+        form.op_combo.setCurrentIndex(form.op_combo.findData(fields["op"]))
+    if "threshold" in fields:
+        form.threshold_spin.setValue(fields["threshold"])
+    if "duration" in fields:
+        form.duration_spin.setValue(fields["duration"])
+    if "scope" in fields:
+        form.scope_combo.setCurrentIndex(form.scope_combo.findData(fields["scope"]))
+    assert panel.run_search() is True
+    app = QApplication.instance()
+    deadline = time.monotonic() + 5
+    while panel.is_running() and time.monotonic() < deadline:
+        app.processEvents()
+    assert not panel.is_running()
+    return panel.events()
 
-    events = dlg.run_search()
+
+def _panel(sess, store=None):
+    host = esp.EventSearchHost(
+        session=lambda: sess,
+        signals=lambda: list(sess.info()["signals"]),
+        time_bounds=lambda: (lambda b: (b["t_min"], b["t_max"]))(sess.time_bounds()),
+        view_window=lambda: None,
+        ab_range=lambda: None,
+        selected_signal=lambda: STANDARD,
+        annotation_store=lambda: store,
+        quiet_dialogs=lambda: True,
+    )
+    return esp.EventSearchPanel(host)
+
+
+def test_event_search_threshold_and_csv_export(app, session, tmp_path: Path):
+    sess, _cfg = session
+    panel = _panel(sess, ea.AnnotationStore())
+    events = _search(panel, op="gt", threshold=10.8, duration=0.2)
     assert len(events) == 1
     event = events[0]
     assert event["start"] == pytest.approx(0.25)
@@ -189,19 +221,12 @@ def test_event_search_threshold_jump_and_csv_export(app, session, tmp_path: Path
     assert event["peak"] == pytest.approx(11.0)
     assert event["mode"] == "threshold"
     assert event["samples"] == 2
-    assert dlg.result_table.rowCount() == 1
-    assert "1" in dlg.status_label.text()
-    assert dlg.export_btn.isEnabled()
-    assert dlg.selected_event() == event
-    assert dlg.result_table.item(0, 5).text() != ""
+    assert panel.model.rowCount() == 1
+    assert "1" in panel.summary.text()
+    assert panel.btn_export.isEnabled()
 
-    dlg.result_table.selectRow(0)
-    dlg._accept_selected()
-    assert dlg.chosen_action == "jump"
-    assert dlg.chosen_event == event
-
-    out = esd.write_events_csv(tmp_path / "events", events)
-    assert out.suffix == ".csv" and out.is_file()
+    out = panel.export_csv(str(tmp_path / "events"))
+    assert out is not None and out.suffix == ".csv" and out.is_file()
     with out.open(encoding="utf-8-sig", newline="") as handle:
         rows = list(csv.DictReader(handle))
     assert len(rows) == 1
@@ -209,25 +234,25 @@ def test_event_search_threshold_jump_and_csv_export(app, session, tmp_path: Path
     assert float(rows[0]["end_s"]) == pytest.approx(0.5)
     assert rows[0]["mode"] == "threshold"
     assert rows[0]["samples"] == "2"
+    assert tuple(rows[0]) == logic.EVENT_CSV_HEADER
 
 
 def test_event_search_state_change_adds_annotation(app, session, monkeypatch):
     sess, _cfg = session
     store = ea.AnnotationStore()
-    dlg = esd.EventSearchDialog(sess, annotation_store=store)
-    dlg.signal_combo.setCurrentIndex(dlg.signal_combo.findData(STANDARD))
-    dlg.mode_combo.setCurrentIndex(dlg.mode_combo.findData("state_change"))
-    dlg.duration_spin.setValue(0.0)
-
-    events = dlg.run_search()
+    panel = _panel(sess, store)
+    events = _search(panel, mode="state_change", duration=0.0)
     assert [round(e["start"], 3) for e in events] == [0.25, 0.75, 1.0, 1.25]
     assert all(e["mode"] == "state_change" for e in events)
-    assert dlg.result_table.item(0, 5).text() == "Zero → Two"
-    assert esd.event_detail_text(events[0]) == "Zero → Two"
+    index = panel.model.index(0, panel.model._columns.index("change"))
+    assert index.data() == "Zero → Two"
+    assert logic.event_detail_text(events[0]) == "Zero → Two"
 
     seen: dict = {}
 
     class _FakeEdit:
+        DialogCode = QDialog.DialogCode
+
         def __init__(self, parent=None, *, start=0.0, end=0.0, label="", peak=None):
             seen.update(start=start, end=end, label=label, peak=peak)
             self._annotation = ea.Annotation(start=start, end=end, label=label, peak=peak)
@@ -238,35 +263,34 @@ def test_event_search_state_change_adds_annotation(app, session, monkeypatch):
         def annotation(self):
             return self._annotation
 
-    monkeypatch.setattr(esd, "AnnotationEditDialog", _FakeEdit)
-    dlg.result_table.selectRow(0)
-    dlg._annotate_selected()
+    monkeypatch.setattr(esp, "AnnotationEditDialog", _FakeEdit)
+    panel._host.quiet_dialogs = lambda: False
+    panel.select_source_row(0)
+    assert panel.annotate_selected() is True
     assert seen["start"] == pytest.approx(0.25) and seen["end"] == pytest.approx(0.25)
     assert seen["label"] == "Zero → Two"
     assert seen["peak"] == pytest.approx(11.0)
-    assert len(store) == 1
     saved = store.annotations()[0]
     assert saved.label == "Zero → Two" and saved.peak == pytest.approx(11.0)
+    assert panel.is_annotated(events[0]) and not panel.is_annotated(events[1])
 
 
-def test_event_search_window_and_edge_spec(app, session):
+def test_event_search_scope_window_and_edge_spec(app, session):
     sess, _cfg = session
-    dlg = esd.EventSearchDialog(sess)
-    dlg.signal_combo.setCurrentIndex(dlg.signal_combo.findData(STANDARD))
-    dlg.op_combo.setCurrentIndex(dlg.op_combo.findData("gt"))
-    dlg.threshold_spin.setValue(10.8)
-    dlg.duration_spin.setValue(0.0)
-    dlg.window_check.setChecked(True)
-    dlg.window_start_spin.setValue(0.6)
-    dlg.window_end_spin.setValue(1.1)
-    events = dlg.run_search()
+    panel = _panel(sess)
+    form = panel.form
+    form.scope_combo.setCurrentIndex(form.scope_combo.findData(logic.SCOPE_CUSTOM))
+    form.start_spin.setValue(0.6)
+    form.end_spin.setValue(1.1)
+    events = _search(panel, op="gt", threshold=10.8, duration=0.0)
     assert len(events) == 1
     assert events[0]["start"] == pytest.approx(1.0)
+    assert panel.current_result().range == (pytest.approx(0.6), pytest.approx(1.1))
 
-    dlg.mode_combo.setCurrentIndex(dlg.mode_combo.findData("edge"))
-    dlg.direction_combo.setCurrentIndex(dlg.direction_combo.findData("fall"))
-    dlg.slope_spin.setValue(2.5)
-    spec = dlg.build_spec()
+    form.mode_combo.setCurrentIndex(form.mode_combo.findData("edge"))
+    form.direction_combo.setCurrentIndex(form.direction_combo.findData("fall"))
+    form.slope_spin.setValue(2.5)
+    spec = form.query().to_spec(origin=0.0)
     assert spec["mode"] == "edge"
     assert spec["direction"] == "fall"
     assert spec["slope_threshold"] == pytest.approx(2.5)
@@ -340,9 +364,10 @@ def test_main_window_annotation_roundtrip_and_report_meta(
         assert len(win.annotation_store) == 1
         assert win.annotation_store.annotations()[0].label == "欠压"
 
-        search_dialog = win.build_event_search_dialog()
-        assert search_dialog is not None
-        search_dialog.deleteLater()
+        assert win.event_search.panel() is None
+        panel = win.event_search.show_panel()
+        assert panel is not None and win.event_search.mode() == "dock"
+        win.event_search.hide_panel()
     finally:
         try:
             sess.close()

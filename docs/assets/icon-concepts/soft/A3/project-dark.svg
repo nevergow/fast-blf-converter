@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128">
+<defs><linearGradient id="paper" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#30302E"/>
+<stop offset="1" stop-color="#242629"/>
+</linearGradient></defs>
+<path fill="url(#paper)" d="M26 4H86L112 30V113Q112 124 101 124H26Q16 124 16 114V14Q16 4 26 4Z"/>
+<path fill="#797874" d="M86 4V22Q86 30 94 30H112Z"/>
+<path d="M26 4H86L112 30V113Q112 124 101 124H26Q16 124 16 114V14Q16 4 26 4Z" stroke="#969490" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2" fill="none"/>
+<path d="M34 95H94 M34 109H94" stroke="#84837F" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.3" fill="none"/>
+<rect x="44" y="89" width="9" height="12" rx="2.5" fill="#F2EFE8"/>
+<rect x="75" y="103" width="9" height="12" rx="2.5" fill="#F2EFE8"/>
+<g transform="translate(64 54) scale(0.716) translate(-64 -64)"><g transform="translate(64 19) scale(0.91) translate(-64 -21)">
+<path fill="#F27A4C" d="M51 21H77C80 21 81 24 79 26L67 40Q64 43.5 61 40L49 26C47 24 48 21 51 21Z"/>
+</g>
+<path d="M23 99C54 99 74 65 105 65" stroke="#80B2CF" stroke-linecap="round" stroke-linejoin="round" stroke-width="7.2" fill="none"/>
+<path d="M23 81C40 63 49 51 64 51C79 51 88 63 105 81" stroke="#F2EFE8" stroke-linecap="round" stroke-linejoin="round" stroke-width="9.7" fill="none"/>
+</g>
+</svg>

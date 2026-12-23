@@ -6248,6 +6248,7 @@ class PreviewWorkspace(QWidget):
     computed_delete_requested = Signal(str)
     remove_signals_requested = Signal(list)
     right_sidebar_pin_changed = Signal(bool)
+    session_changed = Signal()  # 数据源被替换或清空（事件检索等依赖会话的工具窗口据此失效）
 
     def __init__(self, *, time_format: str = "relative_s",
                  time_format_choices: list[tuple[str, str]] | None = None,
@@ -7211,7 +7212,9 @@ class PreviewWorkspace(QWidget):
             and self.live_readouts.parentWidget() is getattr(self, "_main_col", None)
             else 0
         )
-        bottom_y = max(12, h - mm_h - readout_h - 46)
+        dock = getattr(self, "_bottom_dock", None)
+        dock_h = dock.height() if dock is not None and dock.isVisible() else 0
+        bottom_y = max(12, h - mm_h - readout_h - dock_h - 46)
 
         qp_w = 0
         has_qp = hasattr(self, "floating_quick_pill")
@@ -7343,6 +7346,22 @@ class PreviewWorkspace(QWidget):
         self._return_selected_panel_to_right_pane()
         self._sync_right_pane_layout()
         self._sync_drawer_buttons()
+
+    def attach_bottom_dock(self, widget: QWidget) -> None:
+        """把一个工具面板（事件检索）停靠在波形 / 概览条之下、实时读数之上。"""
+        self._bottom_dock = widget
+        widget.setParent(self._main_col)
+        self._main_v.insertWidget(self._main_v.indexOf(self.live_readouts), widget, 0)
+
+    def bottom_dock_changed(self) -> None:
+        self._position_floating_overlays()
+
+    def ab_range(self) -> tuple[float, float] | None:
+        """A/B 游标均已放置时返回升序的 (起, 止)。"""
+        a, b = self.canvas._cursor_a, self.canvas._cursor_b  # noqa: SLF001
+        if a is None or b is None:
+            return None
+        return (float(min(a, b)), float(max(a, b)))
 
     def _return_live_readouts_to_bottom(self) -> None:
         self.live_readouts.set_floating_mode(False)
@@ -9342,6 +9361,7 @@ class PreviewWorkspace(QWidget):
         self.materialize_computed_signals()
         self._emit_plot_state()
         self._emit_settings()
+        self.session_changed.emit()
 
     def set_static_data(self, data: dict | None, *, time_format: str | None = None,
                         settings: dict | None = None, on_refetch=None) -> None:
@@ -9440,6 +9460,7 @@ class PreviewWorkspace(QWidget):
         self._set_toolbar_enabled(False)
         self._sync_style_drawer()
         self._emit_plot_state()
+        self.session_changed.emit()
 
     def shutdown(self) -> None:
         """安全释放所有会话与后台线程（主窗口关闭时调用，幂等）。"""

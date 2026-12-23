@@ -19,6 +19,8 @@
 | 第二阶段 | 性能基线 + 4 项优化 + 复测 | [x] 2.0–2.5 全部验收并提交 |
 | 第三阶段 | 9 项 UI 交互升级/新功能 | [x] 3.1–3.9 全部验收并提交 |
 | 第四阶段 | AI CLI / SKILL / MCP / 测试 | [x] 4.1–4.7 全部验收并提交 |
+| 事件检索专项 | 非模态事件检索窗口（Event Search）+ 打磨 | [x] 2026-12-23 验收通过（未提交工作区） |
+| 事件检索后续演进 | P0–P4 工程事件（多信号、时序、边界、规则库） | [ ] 未开始（仅设计，见下） |
 
 阶段总览：原需求共 **4 个阶段**；另加第 0 阶段临时修复（会话中 Neil 确认先修基线失败）。
 - 第一阶段：4 个 Bug
@@ -289,6 +291,36 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
   - 实现：`cli/mcp_server.py`、`cli/main.py`、`docs/AI_MCP_GUIDE.md`、`skills/fast-blf-analysis/SKILL.md`、`tests/test_ai_mcp_server.py`；commit `383b063`；
   - 测试：全量门禁 `sol-47-ai-mcp-final/run-p3wx7zvs`：Rust 201+4、Pytest 144/144、Acceptance 56/56、9 项离屏自检、Git guard 全部通过（exit 0）。
 
+## 专项：事件检索（Event Search，2026-12-23 验收通过，未提交）
+
+- [x] 非模态事件检索工具窗口：`gui/event_search_{logic,model,strings,form,chrome,style,panel,dock}.py` 8 个模块，删除旧模态 `gui/event_detect_dialog.py`；接入 `gui/plot_view.py`、`gui/main.py`（分析菜单 checkable 入口），登记 `packaging/FastBLFConverter.spec`。
+- [x] 交互打磨：底部共享区保留「事件检索 / 实时读数」垂直停靠（不做 QTabWidget，两者可同时可见、各自弹出 / 重停靠 / 关闭恢复）；菜单打开时已显示的浮窗先置前不误隐藏；`EventSearchForm` 及独立浮窗热切中英文；条件修改保留旧结果并提示「条件已修改，结果待更新」。
+- [x] 真实 GUI 截图验收（1500×900，自动触发真实菜单 QAction）：深 / 浅主题、中 / 英、停靠 / 紧凑 / 条件折叠 / 独立浮窗（拖动、缩放、置顶、重停靠、关闭重开）、高亮 / 双击定位 / A-B 范围；截图归档 `docs/assets/event-search-acceptance/`（8 张），完整 22 张在 `tmp/event-search-accept/after-fix5/`。
+- [x] 截图发现并修复：范围数值因 `NoButtons` 空白、范围提示挤压折行、默认高度过矮导致底栏被裁、英文表头 / 组合框被截、主题切换后 QSS 重置宽度限制、单数 `1 event`。
+- [x] 全量门禁：targeted 31 passed；Rust 212 passed + 4 ignored；Pytest 239 passed；i18n 零 CJK / 商业菜单 / N11 黄金门禁 12 passed；Acceptance 56/56；`--selftest` / `--selftest-plot` 通过；脚本 / 包模式双导入与 `git diff --check` 通过。详见 `docs/HANDOFF.md` 第 0 节。
+- [x] 演进设计评估（仅建议，未改代码）：`docs/EVENT_SEARCH_EVOLUTION.md` — 多信号 AND/OR 与有界时序、迟滞 / 最短持续 / 短暂中断合并、关联信号与上下文自动加载、多事件对比 / 分类 / 筛选 / 批量标注 / 规则复用（分阶段 P0–P4）。
+- [ ] 未验证 / 已知：真机 125% 缩放 + 768 逻辑高屏幕上主窗最小高超过可用高度，底部 dock 被整窗裁切（主窗全局小屏限制；1500×900 逻辑尺寸下 125/150/200% 离屏与真机 125% 浮窗正常）；未在 Windows / Linux 真机验证，未构建发布包；本轮未 commit / push。
+
+### 事件检索后续演进（P0–P4，未开始，设计见 `docs/EVENT_SEARCH_EVOLUTION.md`）
+
+> 2026-12-23 只完成设计评估和本轮既有单信号事件检索的打磨；以下均为**后续候选计划，尚未开始**，启动前需另行确认范围和验收指标。建议按 P0 → P4 顺序：先补 Rust 求值器与黄金测试，再扩 UI；每项独立提交并跑全量门禁。电池包验收例子见 `docs/EVENT_SEARCH_EVOLUTION.md` 第 5 节。
+
+- [ ] **P0 — `EventRule v1` 与 Rust 区间求值器（先不改 UI）**
+  - 交付：版本化规则 schema（依赖信号、布尔树、迟滞 / 持续、时序、锚点、上下文窗口、单位口径）；Rust 叶子求值器把条件求成区间并生成稳定 event id；现有单信号 `SearchQuery` 等价映射。
+  - 验收：阈值 / 状态 / 边沿 / 范围四类电池包检索结果逐项不变；边界采样、空区间、排序确定性黄金测试；后台取消与防旧结果覆盖沿用现有 runner 语义。
+- [ ] **P1 — 多信号 AND / OR 与事件边界**
+  - 交付：`all` / `any` / `not`；阈值迟滞（进入 / 退出）；最短持续时间；短暂中断合并（`gap_s`）；求值顺序固定为「迟滞 → 合并 → 最短持续」。
+  - 验收（电池包）：`BMS_ChargeState == Charging` 且 `PackCurrent > 10 A` 持续 1 s 后，电流 0.4 A / 320 ms → 15 A / 100 ms 间隔 → 0.2 A / 80 ms，应合并为 1 个 500 ms 事件；1 A 附近 0.8–1.4 A 抖动不反复触发；迟滞、间隔恰等 `gap_s`、最短持续边界有黄金测试。
+- [ ] **P2 — 有界时序条件 + 自动加载关联信号与上下文**
+  - 交付：`A → B（≤ Δt）`、`A 期间无 B` 等有界时序；从规则推导依赖信号，缺失 / 单位不匹配显式报错；默认 ±10 s 上下文、多事件窗口取并集、超内存预算按需加载；上下文不改变检测范围。
+  - 验收（电池包）：`Precharge → 3 s 内 PackVoltage ≥ 0.95 × ChargerOutputVoltage 保持 200 ms（90% 退出迟滞）→ 1 s 内 Charging 且 PackCurrent ≥ 10 A 保持 200 ms`，预充成功 / 超时各 1 个事件；只加载 4 个规则依赖信号及上下文角色信号，缺 `ChargerOutputVoltage` 或 V→mV 单位不匹配要明确提示。
+- [ ] **P3 — 多事件对比 / 分类 / 筛选 / 批量标注**
+  - 交付：2–4 个事件按锚点对齐叠放对比；规则自动标签与人工分类分开存；代理模型筛选（不丢底表）；多选预览 → 事务批量标注 / 撤销；同一份标注进 `.fbc`、HTML 报告和 CSV（全部 / 当前筛选）。
+  - 验收（电池包）：「快充电流中断」5 条结果 → 自动分类「BMS 保护 / 充电机输出中断」→ 筛选 2 条 → 并排对比时长 0.50 s vs 2.40 s → 批量备注写入并撤销；工程、报告、CSV 一致；按稳定 id 去重。
+- [ ] **P4 — 规则库版本、复用与迁移**
+  - 交付：`rule_id + revision` 命名规则库、JSON 导入导出、版本历史；新数据源复用时重新绑定信号 / 单位并提示差异；旧 `SearchQuery` 历史作为单叶子规则迁移；结果记录 revision。
+  - 验收（电池包）：保存「快充电流中断 v1」，新 DBC 将 `PackCurrent` 改名 / 改 mA 后重绑并确认换算为 v2；旧标注仍记 v1；导入导出往返一致。
+
 ---
 
 ## 原需求中的执行与验证铁律（必须继续遵守）
@@ -307,4 +339,4 @@ Rust 196/196 + ignored 4/4；pytest 98/98；acceptance 56/56；9 项离屏 selft
 
 ## 当前执行入口（给接手的 Agent）
 
-第 0–4 阶段、专项 UI 修复 U1–U5、以及下一版本 **阶段 A（N1–N7）**、**阶段 B（N8–N11、B1）**、**阶段 C（C1–C5 及阶段 C N11 全量门槛）** 已全部完成并通过全量验收。后续按需启动项：延后项 **R1**（`plot_view.py`/`main.py` 模块化瘦身）与阶段 D **D1**（电池包专业 Toolbox 二开，启动时另行细化业务指标规则与界面验收）。
+第 0–4 阶段、专项 UI 修复 U1–U5、以及下一版本 **阶段 A（N1–N7）**、**阶段 B（N8–N11、B1）**、**阶段 C（C1–C5 及阶段 C N11 全量门槛）** 已全部完成并通过全量验收。后续按需启动项：延后项 **R1**（`plot_view.py`/`main.py` 模块化瘦身）与阶段 D **D1**（电池包专业 Toolbox 二开，启动时另行细化业务指标规则与界面验收）。另：**事件检索（Event Search）专项**已于 2026-12-23 验收通过，改动仍在未提交工作区；其后续演进 **P0–P4 已列入本文件「事件检索后续演进」小节，当前均未开始**（设计见 `docs/EVENT_SEARCH_EVOLUTION.md`）。

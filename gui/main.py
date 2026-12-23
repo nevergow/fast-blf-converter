@@ -131,7 +131,9 @@ try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path �
     )
     import report_html as report_builder
     import event_annotations
-    import event_detect_dialog
+    import event_search_dock
+    import event_search_logic
+    import event_search_panel
     from selftest_convert import (
         _csv_first_cells,
         _linear_expected,
@@ -269,7 +271,9 @@ except ImportError:  # 作为包导入（gui.main）时
     )
     from gui import report_html as report_builder
     from gui import event_annotations
-    from gui import event_detect_dialog
+    from gui import event_search_dock
+    from gui import event_search_logic
+    from gui import event_search_panel
     from gui.selftest_convert import (
         _csv_first_cells,
         _linear_expected,
@@ -860,12 +864,14 @@ class MainWindow(QMainWindow):
             self.preview_workspace.canvas, self.annotation_store
         )
         self.annotation_overlay.annotation_activated.connect(self._on_annotation_activated)
+        self._init_event_search()
 
     def _on_annotation_activated(self, annotation) -> None:
         self._focus_time_range(annotation.start, annotation.end, highlight=True)
 
     def _focus_time_range(
-        self, start: float, end: float | None = None, *, highlight: bool = True
+        self, start: float, end: float | None = None, *, highlight: bool = True,
+        context_s: float | None = None,
     ) -> bool:
         """把时间窗缩放到可见范围，并可选地用覆盖层高亮该区间。"""
         ws = getattr(self, "preview_workspace", None)
@@ -891,6 +897,8 @@ class MainWindow(QMainWindow):
             t_min, t_max = a, max(b, a + 1e-9)
         span = max(t_max - t_min, 1e-12)
         margin = max((b - a) * 0.15, span * 0.003)
+        if context_s is not None:  # 事件检索：事件前后各保留固定秒数的上下文
+            margin = max(float(context_s), 0.0)
         lo = max(t_min, a - margin)
         hi = min(t_max, b + margin)
         if hi <= lo:
@@ -913,51 +921,94 @@ class MainWindow(QMainWindow):
                 overlay.clear_highlight()
         return True
 
-    def build_event_search_dialog(self):
-        """创建（但不显示）事件检索对话框；无活动会话时返回 None。"""
-        session = self._active_plot_session()
-        if session is None:
-            return None
+    # ---- 事件检索：非模态工具窗口（停靠 / 浮窗），逻辑见 gui/event_search_*.py ----
+    def _init_event_search(self) -> None:
         ws = self.preview_workspace
-        preferred = None
-        try:
-            keys = list(ws.canvas.keys())
-            preferred = str(keys[0]) if keys else None
-        except Exception:  # noqa: BLE001
-            pass
-        return event_detect_dialog.EventSearchDialog(
-            session,
-            self,
-            annotation_store=self.annotation_store,
-            current_window=ws.current_view_window(),
-            preferred_signal=preferred,
-            quiet_dialogs=self.quiet_dialogs,
+
+        def _session_info() -> dict:
+            session = self._active_plot_session()
+            try:
+                info = session.info() if session is not None else {}
+            except Exception:  # noqa: BLE001
+                info = {}
+            return info if isinstance(info, dict) else {}
+
+        def _bounds():
+            session = self._active_plot_session()
+            try:
+                raw = session.time_bounds() if session is not None else None
+                a, b = float(raw["t_min"]), float(raw["t_max"])
+            except Exception:  # noqa: BLE001
+                return None
+            return (a, b) if math.isfinite(a) and math.isfinite(b) and b >= a else None
+
+        def _selected_signal():
+            try:
+                keys = list(ws.canvas.keys())
+            except Exception:  # noqa: BLE001
+                return None
+            return str(keys[0]) if keys else None
+
+        host = event_search_panel.EventSearchHost(
+            session=self._active_plot_session,
+            signals=lambda: list(_session_info().get("signals") or []),
+            time_bounds=_bounds,
+            view_window=ws.current_view_window,
+            ab_range=ws.ab_range,
+            selected_signal=_selected_signal,
+            annotation_store=lambda: self.annotation_store,
+            quiet_dialogs=lambda: bool(self.quiet_dialogs),
         )
 
-    def open_event_search_dialog(self) -> None:
+        def _highlight(start, end) -> None:
+            overlay = getattr(self, "annotation_overlay", None)
+            if overlay is None:
+                return
+            if start is None or end is None:
+                overlay.clear_highlight()
+            else:
+                overlay.set_highlight(start, end)
+
+        def _locate(start: float, end: float, context_s: float) -> bool:
+            return self._focus_time_range(start, end, highlight=True, context_s=context_s)
+
+        self.event_search = event_search_dock.EventSearchController(
+            host, ws, ws, locate=_locate, highlight=_highlight, parent=self
+        )
+        ws.session_changed.connect(self.event_search.on_session_changed)
+
+    def open_event_search(self) -> None:
+        """打开 / 聚焦事件检索（非模态，不阻塞主界面）；再次触发则收起。"""
         ws = getattr(self, "preview_workspace", None)
-        if (
-            ws is None or not ws.has_data()
-            or self._active_plot_session() is None
-        ):
+        if ws is None or not ws.has_data() or self._active_plot_session() is None:
             self._notify(
                 i18n.tr("请先加载波形数据后再检索事件"),
                 level="warning", toast=True,
             )
             return
-        if self.quiet_dialogs:
+        if self._workspace_mode != "preview":
+            self.switch_workspace("preview", animate=False)
+        self.event_search.open_from_menu()
+        # 可勾选 QAction 在 trigger 时会自行翻转；置前（未隐藏）的浮窗必须保持勾选。
+        action = getattr(self, "_menu_event_search", None)
+        if action is not None:
+            action.setChecked(self.event_search.is_visible())
+
+    def _on_event_search_mode_changed(self, mode: str) -> None:
+        action = getattr(self, "_menu_event_search", None)
+        if action is not None:
+            action.setChecked(mode != event_search_dock.MODE_HIDDEN)
+
+    def navigate_event(self, step: int) -> None:
+        ws = getattr(self, "preview_workspace", None)
+        if ws is None or not ws.has_data() or self._active_plot_session() is None:
             return
-        dlg = self.build_event_search_dialog()
-        if dlg is None:
+        panel = self.event_search.panel()
+        if panel is None or panel.current_result() is None:
+            self._notify(i18n.tr("请先在事件检索中执行一次检索"), level="info", toast=True)
+            self.event_search.show_panel()
             return
-        try:
-            if dlg.exec() == QDialog.DialogCode.Accepted and dlg.chosen_event:
-                event = dlg.chosen_event
-                self._focus_time_range(
-                    float(event["start"]), float(event["end"]), highlight=True
-                )
-        finally:
-            dlg.deleteLater()
+        self.event_search.navigate(step)
 
     def _annotation_default_range(self) -> tuple[float, float]:
         """优先采用 A/B 游标区间，其次当前视口；没有数据时返回 (0, 0)。"""
@@ -1250,7 +1301,18 @@ class MainWindow(QMainWindow):
             analysis_menu, "信号统计分析…", self.open_signal_stats_dialog, icon_name="table"
         )
         self._menu_event_search = command(
-            analysis_menu, "事件检索…", self.open_event_search_dialog, icon_name="search"
+            analysis_menu, "事件检索", self.open_event_search,
+            ("Ctrl+Shift+F",), icon_name="search",
+        )
+        # 可勾选 + 跟随控制器状态，菜单打开/关闭与面板可见性始终一致。
+        self._menu_event_search.setCheckable(True)
+        self._menu_event_search.setChecked(self.event_search.is_visible())
+        self.event_search.mode_changed.connect(self._on_event_search_mode_changed)
+        self._menu_event_prev = command(
+            analysis_menu, "上一事件", lambda: self.navigate_event(-1), ("Shift+F3",),
+        )
+        self._menu_event_next = command(
+            analysis_menu, "下一事件", lambda: self.navigate_event(+1), ("F3",),
         )
         self._menu_annotations = analysis_menu.addMenu("事件标注")
         self._menu_annotation_add = command(
@@ -3921,6 +3983,8 @@ class MainWindow(QMainWindow):
             self._refresh_theme_visuals()
             if hasattr(self, "preview_workspace"):
                 self.preview_workspace.apply_theme()
+            if hasattr(self, "event_search"):
+                self.event_search.apply_theme()
             if hasattr(self, "mode_switch"):
                 self.mode_switch.apply_theme()
             if hasattr(self, "btn_convert"):
@@ -4548,6 +4612,8 @@ class MainWindow(QMainWindow):
             i18n.translate_widget_tree(self)
             if hasattr(self, "preview_workspace"):
                 self.preview_workspace.apply_language()
+            if hasattr(self, "event_search"):
+                self.event_search.apply_language()
             if hasattr(self, "export_formula_panel"):
                 self.export_formula_panel.apply_language()
             if hasattr(self, "external_data_panel"):
@@ -10553,6 +10619,8 @@ class MainWindow(QMainWindow):
             _reap_or_orphan_worker(worker, wait_ms=3000)
         if hasattr(self, "preview_workspace"):
             try:
+                if hasattr(self, "event_search"):
+                    self.event_search.shutdown()
                 self.preview_workspace.shutdown()
             except RuntimeError:
                 pass

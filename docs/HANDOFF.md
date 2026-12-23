@@ -1,6 +1,41 @@
-# Fast BLF Converter — 当前交接（2026-12-21 20:19 CST）
+# Fast BLF Converter — 当前交接（2026-12-23 11:07 CST）
 
 执行协议见 `docs/EXECUTION_PROTOCOL.md`，任务清单与验收标准见 `docs/ROADMAP.md`，编码规范见 `docs/CODING_AGENT.md`。历史切片 `docs/tasks/step*.md` 不作为本轮 TODO。
+
+## 0. 刚完成：事件检索（Event Search）专项打磨（2026-12-23 验收通过）
+
+- **工作区状态**：分支 `main`，HEAD `4141a2c`。本轮全部改动仍在**未提交工作区**（未 commit / 未 push）。未改 Rust 内核，未推进 D1/R1。
+- **实现（8 个独立模块，全部双模式导入并登记 `packaging/FastBLFConverter.spec`）**：
+  1. `gui/event_search_logic.py`（383 行）：`SearchQuery`（校验、`to_spec`、`condition_key`、摘要、序列化）、`resolve_scope`、`context_window`、`write_events_csv`（14 列 UTF-8-SIG）、`SearchStore`（20 条历史 + 50 条常用条件）。
+  2. `gui/event_search_model.py`（228 行）：`EventSearchRunner`（`QThreadPool` 后台调用 Rust `v2_detect`，token 丢弃过期 / 取消结果）、`EventResultModel` / `EventSortProxy`（虚拟化、无 500 条截断、按模式动态列、数值排序、标注列）。
+  3. `gui/event_search_strings.py`（96 行）：中英词条，导入时并入 `i18n.ZH_TO_EN`（含 `1 event` 单数）。
+  4. `gui/event_search_form.py`（487 行）：可搜索信号下拉 +「取自波形」、阈值 / 状态变化 / 边沿斜率、最短持续、全量 / 当前视窗 / A/B / 自定义范围（固化、刷新、漂移提醒）、历史 / 常用、检索 / 取消。
+  5. `gui/event_search_chrome.py`（156 行，新增拆分）：`EventSearchHeader` / `EventSearchFooter`，只负责显示与发信号，文案刷新参数由面板显式传入。
+  6. `gui/event_search_style.py`（56 行，新增拆分）：检索面板 QSS；panel 从 822 行瘦身到 745 行。
+  7. `gui/event_search_panel.py`（745 行）：结果表单击高亮 / 双击定位、列宽持久化、顶栏紧凑条、条件折叠、停靠 / 浮动、定位上下文 ±10 s、摘要、添加标注、完整 CSV；条件变更保留上轮结果并提示「条件已修改，结果待更新」；数据源变化失效；深浅主题 / 中英刷新。
+  8. `gui/event_search_dock.py`（437 行）：`EventSearchWindow`（复用 `ViewRefFloatingWindow`）、底部停靠容器 / 拖拽调高 / 32 px 紧凑条、`EventSearchController`（`hidden` / `dock` / `float` 形态、关闭保留条件与结果、多屏几何记忆、`ui_prefs["event_search"]` 持久化）。
+- **最小化集成**：`gui/plot_view.py`（`session_changed`、`attach_bottom_dock`、`bottom_dock_changed`、`ab_range`）；`gui/main.py`（`_init_event_search` / `open_event_search` / `navigate_event`、`_focus_time_range(context_s)`、分析菜单与 F3 / Shift+F3 / Ctrl+Shift+F、主题 / 语言 / closeEvent）；旧模态 `gui/event_detect_dialog.py` 已删除。`tests/test_event_search_annotations.py` 更新，新增 `tests/test_event_search_panel.py`。
+- **本轮交互与细节复核（2026-12-23）**：
+  - **底部共享区域形态**：保留底部**垂直停靠**——事件检索标题栏在「实时读数」上方，两者 chrome 一致、都可各自弹出 / 重新停靠 / 关闭且保留状态。**不做 QTabWidget**：切换标签会隐藏实时读数，破坏「检索结果与实时数值并排验证」；标签容器也会和两者各自独立的浮窗状态机互相牵扯。底部共享区域 + 两条独立标题栏是刻意权衡。
+  - **中英热切换**：新增 `EventSearchForm.retranslate()`，覆盖模式 / 范围 / 方向组合框条目、条件提示、单位、按钮文案与布局宽度；`EventSearchPanel.retranslate()` 刷新表格 / 表头 / chrome。`EventSearchController.apply_language()` 对已脱离 `MainWindow` 子树的浮窗同样生效（`EventSearchWindow` 独立刷新）。测试 `test_form_retranslates_from_english_start_without_touching_range`、`test_detached_float_window_retranslates_and_menu_refocuses` 覆盖。
+  - **菜单行为**：分析菜单「事件检索」为 checkable，随 `mode_changed` 同步；`open_from_menu()` 在浮窗已可见但不是活动窗时只 `present()` 置前，不误收起；已在前台 / 停靠时才是开关；`open_event_search()` 在 QAction.trigger 自动翻转勾选后按 `is_visible()` 重设。
+  - **真实截图发现并修复**：① `QDoubleSpinBox` 设 `NoButtons` 在全局 QSS 下不绘制数字 → 范围框改用上下箭头按钮，非自定义范围禁用而非只读（并补 disabled 文字色）；② `range_hint` 原来只占一列导致窄宽下折行重叠 / 挤出底栏 → 改为整行；③ 底栏默认 300 px 会裁掉底部按钮，改为 380 px 并增加可用的最小高度下限（恢复的 222 px 也会被钳到可用下限）；④ 英文「A/B Cursor Range」「Threshold / Compare」与表头被裁 → 组合框按 `fontMetrics` + 80 px 设最小宽，表头按 + 24 px 抬列宽；⑤ `apply_theme()` 重新 polish 会把 QSS `min-width` 写回，主题切换后需再次 `form.refit_widths()`；⑥ 单数 `1 event`。
+  - **核心交互**（`tests/test_event_search_panel.py` + `tests/test_event_search_annotations.py` 的 31 项测试覆盖）：非模态不阻塞主界面、单击高亮、双击上下文定位（默认 ±10 s）、条件改动保留旧结果并标「待更新」、后台进度 / 取消 / 防旧结果覆盖、A/B 范围固化、数据源变化失效、历史 / 常用复用、完整 CSV、排序不截断、标注 → `.fbc` 工程 → HTML 报告往返一致。
+- **真实 GUI 截图验收（cocoa，从真实 MainWindow 的分析菜单 QAction 打开）**：
+  - `tmp/es_visual.py` 使用隔离 HOME / 配置 / 日志 / TMPDIR，真实 `MainWindow` + `QTest`；流程覆盖停靠、紧凑、条件折叠、双击上下文、A/B 范围、浮窗拖动（QMouse）、缩放、置顶、重新停靠、关闭重开、深浅主题、中英切换、阈值 / 边沿模式。
+  - 本轮最终截图 22 张在 `tmp/event-search-accept/after-fix5/`（tmp 已忽略）。精选 8 张已复制到 [`docs/assets/event-search-acceptance/`](assets/event-search-acceptance/)：停靠深色中文、紧凑、条件折叠、浮窗、缩放并置顶、浅色中文 A/B、浅色英文、深色英文阈值。全流程 `events=4` 检索、A/B 范围值 0.100–0.500 s、阈值 1 event、边沿 2 events、浮窗关闭重开几何 `(990, 370, 1040, 620)` 一致。
+  - **DPI**：125% 真机 cocoa（本机可用屏 768 逻辑高）窗口被系统限制到约 708–746 逻辑高，而主窗口 `minimumSizeHint=921` → 底部 dock 被整个窗口裁切（`container.height()==380`、`minimumHeight()==380` 但主窗高度不够；不是面板内部折行）。同一 125% 下真实浮窗 1040×620（1300×775 像素）与 1500×900 逻辑尺寸的离屏 125% / 150% / 200% 渲染均完整、无裁切。该 DPI 小屏现象属于整窗高度不足，本轮未改全局主窗布局。
+- **全量验证（2026-12-23，全部真实执行，日志在 `tmp/event-search-accept/`）**：
+  - 针对性：`.venv/bin/python -m pytest tests/test_event_search_panel.py tests/test_event_search_annotations.py -q` → **31 passed in 3.38s**（`targeted-final.log`）。
+  - Rust：`DYLD_FALLBACK_LIBRARY_PATH=/opt/anaconda3/lib RUST_TEST_THREADS=1 cargo test` → **212 passed, 4 ignored, 0 failed**（112 + 96 + 4，`cargo-test.log`）。
+  - 全量 Pytest：`.venv/bin/python -m pytest tests/ -q` → **239 passed in 83.24s**（`full-pytest.log`）；单独复核 `test_commercial_menu_ui.py` + `test_n11_golden_gate.py` + `test_v100_ui_redesign.py` → **12 passed in 5.22s**（`gates-i18n-commercial-n11.log`，含 i18n 零 CJK 泄漏、商业菜单、N11 黄金门禁）。
+  - Acceptance：`.venv/bin/python tests/acceptance.py` → **通过 56/56**；`QT_QPA_PLATFORM=offscreen .venv/bin/python gui/main.py --selftest` → `SELFTEST_OK version=2.0.2 kernel=yes`；`--selftest-plot` → `PLOT_OK series=5 modes=3 time_formats=4 ... tri=96/96 ...`；退出码全 0（`acceptance-selftests.log`）。
+  - 双模式导入：`cd gui && python -c "import event_search_*"`（8 模块）与 `from gui import event_search_*` 都通过；`git diff --check` 退出 0；`compileall` 通过。
+- **未验证 / 已知问题**：
+  - 上述 125% 真机 + 768 逻辑高小屏的整窗底部裁切（工作区文件未删 / 窗口未最小化可复现）；1.5× / 2.0× 只做了离屏 1500×900，未在真机大屏复验。
+  - 仅 macOS cocoa + Qt offscreen；Windows / Linux 原生窗口管理器行为、Windows 打包未实机验证（spec 已登记全部 8 模块，双导入通过）。
+  - 本轮没有 commit / push，也没有构建发布包。
+- **未来演进设计评估（仅文档，未实施）**：[`docs/EVENT_SEARCH_EVOLUTION.md`](EVENT_SEARCH_EVOLUTION.md)。建议保留 `SearchQuery` 作单信号快速入口，新增版本化 `EventRule`：Rust 两阶段求值（叶子区间 → 布尔 / 有界时序）→ 迟滞 → 短暂中断合并 → 最短持续，再讨论自动依赖 / 上下文加载、对比 / 分类 / 筛选 / 批量标注与规则版本复用。本轮不扩大代码范围。后续 **P0–P4 已列入 [`docs/ROADMAP.md`](ROADMAP.md)「事件检索后续演进」小节，当前均未开始**。
 
 ## 1. 当前工作状态
 

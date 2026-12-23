@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128">
+<defs><linearGradient id="enamel" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#A4D9F6"/>
+<stop offset="1" stop-color="#75B7E1"/>
+</linearGradient></defs>
+<rect x="4" y="4" width="120" height="120" rx="30" fill="url(#enamel)"/>
+<path fill="#B03313" d="M49 20Q47 20 48 22L62 39Q64 41 66 39L80 22Q81 20 79 20Z"/>
+<path d="M21 92H57Q64 92 64 85V63Q64 56 71 56H107" stroke="#102F46" stroke-linecap="butt" stroke-linejoin="round" stroke-width="13" fill="none"/>
+</svg>

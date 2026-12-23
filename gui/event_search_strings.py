@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""事件检索工具窗口的英文词条（导入时并入 ``i18n.ZH_TO_EN``，不覆盖已有词条）。"""
+
+from __future__ import annotations
+
+try:
+    import i18n
+except ImportError:
+    from gui import i18n
+
+EN: dict[str, str] = {
+    "事件检索": "Event Search",
+    "上一事件": "Previous Event",
+    "下一事件": "Next Event",
+    "请先在事件检索中执行一次检索": "Run a search in Event Search first",
+    "未知的检索类型。": "Unknown search type.",
+    "A/B 游标尚未放置，无法确定检索范围。": "A/B cursors are not placed; the search range is undefined.",
+    "无法确定检索范围。": "The search range cannot be determined.",
+    "上升沿": "Rising",
+    "下降沿": "Falling",
+    "任一方向": "Either",
+    "取自波形": "From Plot",
+    "使用波形中当前第一条曲线对应的信号": "Use the signal of the first curve currently in the plot",
+    "信号": "Signal",
+    "类型": "Type",
+    "条件": "Condition",
+    "最短持续": "Min Duration",
+    "全量数据": "Full Data",
+    "当前波形视窗": "Current Plot View",
+    "A/B 游标区间": "A/B Cursor Range",
+    "自定义": "Custom",
+    "按当前视窗 / A/B 游标重新取检索范围": "Re-read the search range from the current view / A/B cursors",
+    "范围": "Range",
+    "历史 ▾": "History ▾",
+    "常用 ▾": "Saved ▾",
+    "检索": "Search",
+    "按当前条件检索（Enter）": "Search with the current conditions (Enter)",
+    "信号的值或枚举状态发生变化即记为事件": "Any change of the signal value or enum state counts as an event",
+    "取消": "Cancel",
+    "取消当前检索": "Cancel the running search",
+    "（暂无历史）": "(No history)",
+    "将当前条件存为常用…": "Save Current Conditions…",
+    "删除常用": "Delete Saved",
+    "保存常用条件": "Save Conditions",
+    "名称": "Name",
+    "定位上下文 ±": "Context ±",
+    "双击或上/下一事件定位时，事件前后各保留的时间": "Time kept before and after an event when locating it (double-click or previous/next)",
+    "添加标注…": "Add Annotation…",
+    "导出 CSV…": "Export CSV…",
+    "波形中还没有可取用的信号。": "No signal in the plot to pick.",
+    "数据全程": "Entire recording",
+    "已固定为当前视窗，移动波形不会改变": "Fixed to the view at selection; panning will not change it",
+    "尚未放置 A/B 游标": "A/B cursors not placed yet",
+    "已固定为 A/B 区间，移动游标不会改变": "Fixed to the A/B range; moving cursors will not change it",
+    "视窗已移动": "View moved",
+    "A/B 已移动": "A/B moved",
+    "点 ↻ 更新范围": "click ↻ to update range",
+    "视窗已移动 · 点 ↻ 更新范围": "View moved · click ↻ to update range",
+    "A/B 已移动 · 点 ↻ 更新范围": "A/B moved · click ↻ to update range",
+    "已保存常用条件：{name}": "Saved conditions: {name}",
+    "当前没有可用的波形数据会话。": "No active plot data session.",
+    "已取消检索，保留上一轮结果": "Search cancelled; previous results kept",
+    "数据源已变化，之前的检索结果已失效": "The data source changed; previous results are no longer valid",
+    "已经是最后一个事件": "Already at the last event",
+    "已经是第一个事件": "Already at the first event",
+    "正在检索… {s:.1f} s": "Searching… {s:.1f} s",
+    "条件已修改，结果待更新": "Conditions changed — results need refresh",
+    "共 {total} 个事件": "{total} events",
+    "共 1 个事件": "1 event",
+    "没有符合条件的事件": "No events match",
+    "当前 {a:.3f}–{b:.3f} s，持续 {d:.3f} s": "Current {a:.3f}–{b:.3f} s, duration {d:.3f} s",
+    "设置条件后点击「检索」": "Set conditions, then click “Search”",
+    "全量": "Full",
+    "视窗": "View",
+    "A/B": "A/B",
+    "结果范围：{name} {span} · {t:.2f}s": "Result range: {name} {span} · {t:.2f}s",
+    "折叠为紧凑模式 / 展开": "Collapse to compact mode / expand",
+    "上一事件 (Shift+F3)": "Previous event (Shift+F3)",
+    "下一事件 (F3)": "Next event (F3)",
+    "条件 ▴": "Conditions ▴",
+    "条件 ▾": "Conditions ▾",
+    "折叠 / 展开检索条件，给结果表更多空间": "Collapse / expand conditions to give the results more room",
+    "重新停靠到波形底部": "Dock back to the bottom of the plot",
+    "弹出为独立窗口": "Pop out to a separate window",
+    "关闭（保留条件与结果）": "Close (conditions and results are kept)",
+    "结束 (s)": "End (s)",
+    "峰值时刻 (s)": "Peak Time (s)",
+    "采样点": "Samples",
+    "标注": "Annotated",
+}
+
+for _zh, _en in EN.items():
+    i18n.ZH_TO_EN.setdefault(_zh, _en)
+
+__all__ = ["EN"]

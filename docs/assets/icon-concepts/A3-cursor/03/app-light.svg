@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128">
+<defs><linearGradient id="base" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#FFFFFF"/>
+<stop offset="1" stop-color="#F4F2ED"/>
+</linearGradient><linearGradient id="halo" gradientUnits="userSpaceOnUse" x1="0" y1="7.000000" x2="0" y2="121.000000"><stop stop-color="#FFFFFF"/>
+<stop offset="1" stop-color="#F4F2ED"/>
+</linearGradient></defs>
+<path fill="url(#base)" d="M64 7 C91 7 103 8 112 17 C120 25 121 37 121 64 C121 91 120 103 112 111 C103 120 91 121 64 121 C37 121 25 120 16 111 C8 103 7 91 7 64 C7 37 8 25 16 17 C25 8 37 7 64 7Z"/>
+<path d="M64 7 C91 7 103 8 112 17 C120 25 121 37 121 64 C121 91 120 103 112 111 C103 120 91 121 64 121 C37 121 25 120 16 111 C8 103 7 91 7 64 C7 37 8 25 16 17 C25 8 37 7 64 7Z" stroke="#C2BCB0" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.9" fill="none"/>
+<path fill="#D04D24" d="M53 20H75Q80 20 77 24L66.5 35Q64 37.5 61.5 35L51 24Q48 20 53 20Z"/>
+<path d="M23 99C56 99 71 60 105 60" stroke="#215F83" stroke-linecap="round" stroke-linejoin="round" stroke-width="7.4" fill="none"/>
+<path d="M23 80C37 72 46 53 64 53C82 53 91 72 105 80" stroke="#1C1B19" stroke-linecap="round" stroke-linejoin="round" stroke-width="9.8" fill="none"/>
+<circle cx="64" cy="53" r="11.1" fill="url(#halo)"/>
+<circle cx="64" cy="53" r="8.2" fill="#D04D24"/>
+<circle cx="64" cy="79.1985" r="9.7" fill="url(#halo)"/>
+<circle cx="64" cy="79.1985" r="6.8" fill="#215F83"/>
+</svg>
