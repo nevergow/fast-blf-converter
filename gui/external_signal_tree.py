@@ -81,19 +81,53 @@ def external_group_title(lang: str = "zh") -> str:
 
 
 def _checked_from_snapshot(key: str, snapshot: dict | None) -> bool:
+    """外部表格信号在重建信号树时的勾选态：**只恢复已勾选的 key，新信号默认不勾选**。
+
+    首次导入或新解析出的列不应自动加入当前视图 / 自动绘制波形；已经勾选的
+    外部信号（``ext/<source_id>/<slug>``）在重建树时仍保持勾选。旧版快照
+    （只有 ``(channel, msg, sig)`` 集合）按旧键名匹配已勾选信号，同样不默认
+    全选。时间列由配方单独映射，不在此叶节点集合内。
+    """
     snap = snapshot or {}
     checked_keys = snap.get("checked_keys")
-    known_keys = snap.get("known_keys")
-    if checked_keys is not None and known_keys is not None:
-        return key in checked_keys or key not in known_keys
-    # 兼容旧快照（仅有 (channel, msg, sig) 集合）：新信号默认全选。
+    if checked_keys is not None:
+        return key in checked_keys
     checked_signals = snap.get("checked_signals") or set()
-    known_signals = snap.get("known_signals") or set()
-    if not known_signals:
-        return True
-    return any(k[0] == EXTERNAL_GROUP_CHANNEL and k[2] and key.endswith(f"/{k[2]}") for k in checked_signals) or not any(
-        k[0] == EXTERNAL_GROUP_CHANNEL for k in known_signals
+    if not checked_signals:
+        return False
+    return any(
+        k[0] == EXTERNAL_GROUP_CHANNEL and k[2] and key.endswith(f"/{k[2]}")
+        for k in checked_signals
     )
+
+
+def external_source_labels(records: Iterable[Any]) -> list[str]:
+    """返回每个外部数据源的显示标签；同名文件追加父目录（仍冲突则用完整目录）。
+
+    同名文件（不同目录 / 不同来源的 bench.csv 等）必须在显示层可区分，
+    否则用户无法判断勾选的信号来自哪个文件。返回顺序与 ``records`` 一致。
+    """
+    recs = list(records or [])
+    base_names = [
+        str(getattr(rec, "display_name", "") or "") or Path(rec.path).name
+        for rec in recs
+    ]
+    name_counts: dict[str, int] = {}
+    for _name in base_names:
+        name_counts[_name] = name_counts.get(_name, 0) + 1
+    labels = list(base_names)
+    if any(c > 1 for c in name_counts.values()):
+        for _i, _rec in enumerate(recs):
+            if name_counts[base_names[_i]] > 1:
+                _parent = Path(_rec.path).parent
+                labels[_i] = f"{base_names[_i]} · {_parent.name or str(_parent)}"
+        _label_counts: dict[str, int] = {}
+        for _label in labels:
+            _label_counts[_label] = _label_counts.get(_label, 0) + 1
+        for _i, _rec in enumerate(recs):
+            if _label_counts[labels[_i]] > 1:
+                labels[_i] = f"{base_names[_i]} · {Path(_rec.path).parent}"
+    return labels
 
 
 def build_external_group(
@@ -123,8 +157,8 @@ def build_external_group(
         tristate=True,
         channel=EXTERNAL_GROUP_CHANNEL,
     )
-    for rec in records:
-        fname = Path(rec.path).name
+    labels = external_source_labels(records)
+    for rec, fname in zip(records, labels):
         signals = list(getattr(rec, "signals", None) or [])
         status = str(getattr(rec, "status", "ready") or "ready")
         err = str(getattr(rec, "error_message", "") or "")
@@ -205,6 +239,7 @@ __all__ = [
     "ZERO_COLUMNS_HINT_EN",
     "build_external_group",
     "external_group_title",
+    "external_source_labels",
     "is_external_key",
     "is_zero_columns_error",
     "zero_columns_hint",

@@ -151,21 +151,20 @@ def test_merge_split_policy_gap_and_persist(app, tmp_path):  # noqa: F811
         info = sess.info()
         info_keys = {s["key"] for s in (info.get("signals") or [])}
         assert set(sig_keys) <= info_keys
+        # 新默认：合并产生的新信号不会自动勾选/绘制，需用户主动在树中勾选
+        view, item = _view_by_key(sess, speed_key)
+        assert item is None, "合并后的信号不应自动出现在画布"
+        assert not win.preview_workspace.canvas.keys()
+        it = win._find_signal_item(speed_key)
+        assert it is not None
+        from PySide6.QtCore import Qt
+        it.setCheckState(Qt.CheckState.Checked)
+        app.processEvents()
         view, item = _view_by_key(sess, speed_key)
         times = [float(t) for t in view["t"]]
         assert len(times) == 60, len(times)
         assert all(a < b for a, b in zip(times, times[1:])), "时间轴必须严格单调、无重复"
         assert item is not None, "合并后信号应仍可出图"
-        if item is None:
-            # 若合并后新键未自动勾选，则通过树勾选让它可见
-            it = win._find_signal_item(speed_key)
-            assert it is not None
-            from PySide6.QtCore import Qt
-            it.setCheckState(Qt.CheckState.Checked)
-            app.processEvents()
-            view, item = _view_by_key(sess, speed_key)
-            times = [float(t) for t in view["t"]]
-        assert item is not None
         assert len(item.get("gaps") or []) == 1
         g0, g1 = item["gaps"][0]
         assert g0 == pytest.approx(19.0, abs=0.05) and g1 == pytest.approx(25.0, abs=0.05)

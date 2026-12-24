@@ -802,8 +802,9 @@ class ExternalDataPanel(QFrame):
             self._body_lay.addWidget(empty)
             return
 
-        for rec in sources:
-            self._add_card(rec, en, pal, previous_checks if had_checks else None)
+        labels = external_signal_tree.external_source_labels(sources)
+        for rec, label in zip(sources, labels):
+            self._add_card(rec, en, pal, previous_checks if had_checks else None, label)
 
     def _add_card(
         self,
@@ -811,6 +812,7 @@ class ExternalDataPanel(QFrame):
         en: bool,
         pal,
         previous_checks: set[str] | None,
+        display_label: str = "",
     ) -> None:
         card = QFrame(self._body)
         card.setObjectName("externalSourceCard")
@@ -834,7 +836,7 @@ class ExternalDataPanel(QFrame):
         top.setSpacing(3)
         expanded = rec.source_id in self._expanded
         signals = list(rec.signals or [])
-        fname = rec.title()
+        fname = display_label or rec.title()
         n_sig = len(signals)
         if rec.status == "pending":
             tag_txt = "Configure…" if en else "去配置…"

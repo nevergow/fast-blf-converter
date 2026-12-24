@@ -142,9 +142,12 @@ def run_selftest_deep() -> int:
         window._populate_signal_tree()
 
         channels = window.signal_model.rowCount()
-        # Step 13 B：通道集合并上常驻 channel_slots（Ch1~Ch8），故不再是 2 个通道。
-        if channels != len(CHANNEL_CHOICES):
-            print(f"DEEP_FAIL channels={channels} expected={len(CHANNEL_CHOICES)}")
+        # 不再预置 Ch1~Ch8 空通道：只显示已绑定 DBC / 扫描观测 / 手动添加的通道。
+        expected_channels = len(
+            {int(k) for k in window.channel_summary if str(k).isdigit()} | {int(k) for k in dbc_map}
+        )
+        if channels != expected_channels:
+            print(f"DEEP_FAIL channels={channels} expected={expected_channels}")
             return 2
         dbc_nodes = sum(
             1 for row in range(channels)
@@ -266,8 +269,8 @@ def run_selftest_parse() -> int:
             print(f"PARSE_FAIL too_few_values values={unique}")
             return 2
         channels = window.signal_model.rowCount()
-        if channels < len(CHANNEL_CHOICES):
-            print(f"PARSE_FAIL channels={channels} expected>={len(CHANNEL_CHOICES)}")
+        if channels < 1 or channels > len(CHANNEL_CHOICES):
+            print(f"PARSE_FAIL channels={channels} expected=1..{len(CHANNEL_CHOICES)}")
             return 2
         if window._channel_item(7) is None:
             print("PARSE_FAIL channel_7_missing")

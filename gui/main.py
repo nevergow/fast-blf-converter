@@ -633,9 +633,10 @@ class MainWindow(QMainWindow):
         #: Step 6c：当前配置名 / 缺失 DBC 的通道 / 加载后待恢复的勾选。
         self.current_preset_name: str | None = None
         self.missing_dbc_channels: set[int] = set()
-        #: Step 13：通道节点粘性 —— 已出现过的通道号集合（预置 / 手动添加 / 扫描观测），
-        #: 树重建时并集参与，只增不减；`_seed_channels()` 之后预置 Ch1~Ch8。
+        #: 通道节点粘性 —— 手动添加 / 已绑定 DBC / 扫描观测到的通道号；不再预置空通道。
         self.channel_slots: set[int] = set()
+        #: 用户通过「添加通道…」显式创建的空/手动通道（随工程/工作区保存恢复）。
+        self._manual_channels: set[int] = set()
         self._pending_restore: dict | None = None
         self._pending_scan_restore: dict | None = None
         self.last_restore: dict = {}
@@ -730,9 +731,9 @@ class MainWindow(QMainWindow):
         self._connect_signals()
         self._setup_shortcuts()
         self._restore_window_prefs()
-        self._seed_channels()
-        # Step 13 B1：预置 Ch1~Ch8 常驻通道槽位（保证"先绑 DBC 再统一解析"时通道节点永不消失）。
-        self.channel_slots = set(range(1, len(CHANNEL_CHOICES) + 1))
+        # 不再预置 Ch1~Ch8 空通道：通道按需出现（已绑定 DBC / 扫描观测到帧 / 用户显式添加），
+        # 空来源分类默认隐藏，只保留「添加通道」「添加 DBC」等清晰入口。
+        self.channel_slots = set()
         self.switch_workspace(self._workspace_mode, animate=False, persist=False)
         self._load_saved_export_defaults()
         self._sync_resample_hint()
@@ -5501,19 +5502,6 @@ class MainWindow(QMainWindow):
             entry.apply_status(status, error)
 
     # ------------------------------------------------- 通道节点 / DBC 绑定 ----
-    def _seed_channels(self) -> None:
-        """启动时预置 Ch1~Ch8 通道节点。
-
-        通道节点是「📄 添加 DBC…」右键菜单的唯一入口；没有预置节点时，用户必须
-        先加 BLF 并解析才能看到通道，无法完成"先加完所有 DBC 再统一解析"的流程。
-        """
-        self._checks_guard = True
-        try:
-            for channel in range(1, len(CHANNEL_CHOICES) + 1):
-                self._channel_item(channel)
-        finally:
-            self._checks_guard = False
-
     def _channel_item(self, channel: int) -> QStandardItem:
         """按通道号查找通道节点，不存在则按序插入一个。"""
         for row in range(self.signal_model.rowCount()):
@@ -5554,6 +5542,7 @@ class MainWindow(QMainWindow):
             self._notify(f"通道 Ch{channel} 已存在")
             return False
         self.channel_slots.add(channel)
+        self._manual_channels.add(channel)
         self._channel_item(channel)
         self.signal_view.expandToDepth(0)
         self._notify(f"已添加通道 Ch{channel}，可在其上右键添加 DBC")
@@ -5625,6 +5614,22 @@ class MainWindow(QMainWindow):
         if kind not in (NODE_CHANNEL, NODE_DBC):
             return
         channel = int(item.data(CH_ROLE) or 0)
+        if channel == external_signal_tree.EXTERNAL_GROUP_CHANNEL:
+            # 「其他数据」是独立来源分类，不是 CAN 通道：只提供批量勾选入口，
+            # 不显示添加/移除 DBC 等通道操作。时间列由配方单独映射，不在信号叶子里。
+            menu = QMenu(self.signal_view)
+            act_all = menu.addAction(ui_icons.icon("check-all"), "全选全部其他数据信号（批量选择）")
+            act_none = menu.addAction(ui_icons.icon("clear"), "全不选其他数据信号")
+            menu.addSeparator()
+            act_prev = menu.addAction(ui_icons.icon("waveform"), "刷新波形预览")
+            chosen = menu.exec(self.signal_view.viewport().mapToGlobal(pos))
+            if chosen is act_all:
+                item.setCheckState(Qt.CheckState.Checked)
+            elif chosen is act_none:
+                item.setCheckState(Qt.CheckState.Unchecked)
+            elif chosen is act_prev:
+                self.start_plot_preview()
+            return
         if channel == MDF_VIRTUAL_CHANNEL:
             menu = QMenu(self.signal_view)
             act_all = menu.addAction(ui_icons.icon("check-all"), "全选全部 INCA / MDF 信号")
@@ -5664,6 +5669,12 @@ class MainWindow(QMainWindow):
             act_remove.setEnabled(not locked)
             if dbc_path and os.path.exists(os.path.dirname(dbc_path)):
                 act_open_dir = menu.addAction(ui_icons.icon("folder-open"), "打开 DBC 所在目录")
+        menu.addSeparator()
+        act_del_channel = menu.addAction(
+            ui_icons.icon("trash", size=13), f"删除通道 Ch{channel}…"
+        )
+        act_del_channel.setEnabled(not locked)
+        act_del_channel.setToolTip("删除通道节点及其 DBC 绑定、已选信号与图例条目；不会删除原始数据文件")
         chosen = menu.exec(self.signal_view.viewport().mapToGlobal(pos))
         if act_parse_one is not None and chosen is act_parse_one:
             self.start_parse_dbc(channels=[channel])
@@ -5673,6 +5684,8 @@ class MainWindow(QMainWindow):
             self.remove_channel_dbc(channel)
         elif act_open_dir is not None and chosen is act_open_dir:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(dbc_path).parent)))
+        elif chosen is act_del_channel:
+            self.remove_channel(int(channel))
 
     def _next_unbound_channel(self) -> int:
         """返回首个未绑定 DBC 的通道号（1~64），全部已绑定时返回 1。"""
@@ -5759,6 +5772,104 @@ class MainWindow(QMainWindow):
         self._refresh_action_state()
         self._notify_preview_inputs_changed()
         self._notify(f"已移除 Ch{channel} 的 DBC 绑定")
+
+    def remove_channel(self, channel: int, *, confirm: bool = True) -> bool:
+        """按需删除一个 CAN 通道节点（不删除任何原始数据文件 / BLF / MDF / DBC 文件）。
+
+        - 同步清理 DBC 绑定、DBC 解析结果与通道摘要，通道不会在下次树重建时复活；
+        - 该通道下已选/已勾选的信号从选择、图例、标签、读数与画布中移除；
+        - 引用这些信号的计算信号定义保留，并在确认框/通知里提示缺失；
+        - 通道号显式存于 ``CH_ROLE``，删除中间通道不会给其他通道重新编号。
+        """
+        channel = int(channel)
+        if channel in (
+            external_signal_tree.EXTERNAL_GROUP_CHANNEL,
+            MDF_VIRTUAL_CHANNEL,
+        ):
+            return False
+        prefix = f"ch{channel}/"
+        keys = {
+            str(k) for k in (self._sig_item_by_key or {})
+            if str(k).startswith(prefix)
+        }
+        keys |= {
+            str(k) for k in (self._selected_order or [])
+            if str(k).startswith(prefix)
+        }
+        keys |= {
+            str(k) for k in (self._checked_keys_cache or set())
+            if str(k).startswith(prefix)
+        }
+        has_dbc = channel in self.dbc_by_channel
+        calcs = []
+        try:
+            for spec in self.preview_workspace.computed_specs():
+                expr = str(getattr(spec, "expression", "") or "")
+                if any(k in expr for k in keys) or f"ch{channel}/" in expr:
+                    calcs.append(str(getattr(spec, "name", "") or getattr(spec, "key", "")))
+        except Exception:  # noqa: BLE001
+            calcs = []
+        if confirm and not self.quiet_dialogs:
+            lines = [f"确定删除通道 Ch{channel}？"]
+            if has_dbc:
+                lines.append("• 将移除该通道的 DBC 绑定（DBC 文件不会被删除）")
+            if keys:
+                lines.append(f"• 将把该通道下 {len(keys)} 个已选/已勾选信号从图例、标签、读数与波形中移除")
+            if calcs:
+                lines.append("• 以下计算信号引用了该通道信号，删除后可能显示为缺失：" + "、".join(calcs[:6]))
+            lines.append("• 原始 BLF / MDF / 外部数据文件不会被删除")
+            answer = QMessageBox.question(
+                self, "删除通道", "\n".join(lines),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+        if keys:
+            self._on_selected_remove_requested(sorted(keys))
+        # 清理通道的观测/解析/DBC 数据，确保重建树时不会复活
+        self.dbc_by_channel.pop(channel, None)
+        self.missing_dbc_channels.discard(channel)
+        self._dbc_parse_channels.pop(channel, None)
+        self._blf_scan_channels.pop(channel, None)
+        self.channel_summary.pop(str(channel), None)
+        self.channel_summary.pop(channel, None)
+        self.channel_slots.discard(channel)
+        self._manual_channels.discard(channel)
+        removed = 0
+        for row in range(self.signal_model.rowCount() - 1, -1, -1):
+            it = self.signal_model.item(row)
+            if (
+                it is not None
+                and it.data(NODE_ROLE) == NODE_CHANNEL
+                and int(it.data(CH_ROLE) or 0) == channel
+            ):
+                self.signal_model.takeRow(row)
+                removed += 1
+        # 其他视图标签页里不应残留指向已删除通道的信号
+        drop = set(keys)
+        for tab in getattr(self, "_view_tabs", []) or []:
+            try:
+                tab.selected_keys = [k for k in tab.selected_keys if str(k) not in drop]
+                tab.pre_load_visible = {
+                    k: v for k, v in tab.pre_load_visible.items() if str(k) not in drop
+                }
+            except Exception:  # noqa: BLE001
+                pass
+        self._rebuild_sig_item_index()
+        self._cascade_checks()
+        self.signal_proxy.refresh_checked_rows()
+        self._sync_select_all_checkbox()
+        self._refresh_dbc_label()
+        self._refresh_action_state()
+        self._sync_plot_state_to_tree()
+        self._sync_selected_panel()
+        self._refresh_frequent_suggestions()
+        self._notify_preview_inputs_changed()
+        self._notify(
+            f"已删除通道 Ch{channel}（DBC 绑定 / 已选信号 / 图例已同步；原始数据文件保留）"
+        )
+        return bool(removed or keys or has_dbc)
 
     def _reveal_dbc_node(self, channel: int) -> None:
         """展开到 DBC 名称层级：展开通道节点并把它滚到视野中央。"""
@@ -6088,12 +6199,46 @@ class MainWindow(QMainWindow):
                 merged["visible"] = [
                     k for k in self._selected_order if self._pre_load_visible.get(k, True)
                 ]
+        # 手动添加但暂无数据的空通道（不随默认预置生成，仅用户显式添加的才保存）
+        try:
+            manual_channels = sorted(
+                int(c) for c in (getattr(self, "_manual_channels", set()) or set())
+                if isinstance(c, int) and 1 <= int(c) <= 64
+            )
+        except Exception:  # noqa: BLE001
+            manual_channels = []
+        if manual_channels:
+            merged["manual_channels"] = manual_channels
+        else:
+            merged.pop("manual_channels", None)
         # 快照全部多视图标签页（共享数据源，各自保存独立信号与视图设置）
         self._snapshot_active_tab()
         merged["tabs"] = [t.to_dict() for t in self._view_tabs]
         merged["active_tab_index"] = int(self._active_tab_index)
         merged["link_time_axis"] = bool(self._link_time_axis)
         return merged
+
+    def _apply_manual_channel_slots(self, channels) -> None:
+        """恢复工程/预设里保存的手动通道（仅显式添加的空通道；不预置任何默认通道）。"""
+        if not isinstance(channels, (list, tuple)):
+            return
+        model = getattr(self, "signal_model", None)
+        if model is None:
+            return
+        prev = self._checks_guard
+        self._checks_guard = True
+        try:
+            for raw in channels:
+                try:
+                    ch = int(raw)
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= ch <= 64:
+                    self.channel_slots.add(ch)
+                    self._manual_channels.add(ch)
+                    self._channel_item(ch)
+        finally:
+            self._checks_guard = prev
 
     def _apply_preview_settings_snapshot(self, preview_settings: dict | None) -> None:
         """恢复预设或工作区中的预览配置（含多标签页、已选顺序、显隐、参考线、配色与样式）。"""
@@ -6102,6 +6247,7 @@ class MainWindow(QMainWindow):
         self._preview_view_settings = dict(preview_settings)
         self._preview_settings_from_preset = True
         ws = getattr(self, "preview_workspace", None)
+        self._apply_manual_channel_slots(preview_settings.get("manual_channels"))
 
         raw_tabs = preview_settings.get("tabs")
         if isinstance(raw_tabs, list) and raw_tabs:
@@ -6910,6 +7056,39 @@ class MainWindow(QMainWindow):
         self.last_restore = {"restored": restored, "missed": missed}
         return restored, missed
 
+    def _restore_external_key_checks(self, keys: list[str]) -> int:
+        """按保存的 ``ext/`` key 精确勾选外部表格信号。
+
+        外部信号默认不勾选（见 ``external_signal_tree._checked_from_snapshot``），
+        工程/预设恢复时必须按已保存的 key 精确补勾，否则已选的外部曲线会丢失。
+        时间列不是信号叶子，不参与这里。
+        """
+        ext_keys = [
+            str(k) for k in (keys or [])
+            if external_signal_tree.is_external_key(k)
+        ]
+        if not ext_keys:
+            return 0
+        restored = 0
+        prev = self._checks_guard
+        self._checks_guard = True
+        try:
+            cache = self._checked_keys_cache
+            for key in ext_keys:
+                item = self._find_signal_item(key)
+                if item is None:
+                    continue
+                if item.checkState() != Qt.CheckState.Checked:
+                    item.setCheckState(Qt.CheckState.Checked)
+                restored += 1
+                if cache is not None:
+                    cache.add(key)
+        finally:
+            self._checks_guard = prev
+        self._cascade_checks()
+        self._sync_selected_panel()
+        return restored
+
     def _resolve_pending_restore_selection(
         self, pending: dict
     ) -> tuple[dict, list[str], dict[str, bool], dict]:
@@ -6961,8 +7140,15 @@ class MainWindow(QMainWindow):
         if saved_pre_vis:
             self._pre_load_visible = dict(saved_pre_vis)
         restored, missed = self._restore_selection(target_sel)
+        restored += self._restore_external_key_checks(saved_order)
         if effective_ps and hasattr(self, "preview_workspace"):
             self.preview_workspace.apply_plot_settings(effective_ps)
+        # 纯外部数据工程：恢复勾选的外部信号要重新增量载入空会话（默认不再全选）。
+        try:
+            if hasattr(self, "preview_workspace") and self.preview_workspace.has_data():
+                self._sync_external_session_signals()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[GUI] 恢复外部信号到预览会话失败：%s", exc)
         self.refresh_export_formula_panel()
         # 若 DBC 先完成而 BLF/MDF 扫描仍在进行且有未匹配信号（如 MDF ch9999），挂起待扫描结束二次补全
         if not from_scan and missed > 0 and (self._is_blf_scanning() or (self.entries and not self._blf_scan_channels)):
@@ -10304,7 +10490,7 @@ class MainWindow(QMainWindow):
             matchable = [k for k in canvas_plain_keys if k in self._sig_item_by_key]
             if matchable:
                 self._selected_order = list(dict.fromkeys([*matchable, *self._selected_order]))
-                self._apply_keys_to_signal_tree(matchable)
+                self._sync_tree_checks_to_keys(matchable)
         if self._workspace_mode != "preview":
             self.switch_workspace("preview", animate=True)
         if not self._sidebar_pinned and self._preview_sidebar_open:
@@ -10681,6 +10867,9 @@ class MainWindow(QMainWindow):
             # 避免首屏 _full、_raw_min 与 unix_s 显示坐标错位（仅外部数据时没有 Worker 探测）。
             snapshot = plot_session_range.snapshot_session_range(
                 session, str(config.get("time_format") or "relative_s"))
+            # 仅外部数据的空会话：首次导入不自动勾选/绘制任何信号，由用户主动勾选；
+            # 该标记让 PreviewWorkspace 不再用 "空 initial_keys 就全选 allowed" 的旧兜底。
+            config["external_only"] = True
             self._open_preview_session({
                 "session": session,
                 # snapshot 的 info 只是 time_bounds()（范围字段），set_session 还需要

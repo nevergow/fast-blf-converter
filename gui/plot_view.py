@@ -703,7 +703,8 @@ class PlotCanvas(QWidget):
         self._signal_meta = {str(item.get("key")): dict(item)
                              for item in (self._info.get("signals") or [])
                              if item.get("key")}
-        allowed = list(allowed_keys or self._signal_meta.keys())
+        # 注意：allowed_keys=[] 是显式“当前无允许信号”，不能当作缺省回退到全部信号。
+        allowed = list(self._signal_meta.keys()) if allowed_keys is None else list(allowed_keys)
         allowed_set = set(allowed)
         info_order = [key for key in self._signal_meta if key in allowed_set]
         first = [str(key) for key in (initial_keys or []) if str(key) in allowed_set]
@@ -9541,10 +9542,14 @@ class PreviewWorkspace(QWidget):
             if tab_filtered:
                 allowed = tab_filtered
         first = [key for key in self._initial_keys if key in set(allowed)]
-        if not first:
+        external_only_bootstrap = bool((self._config or {}).get("external_only"))
+        if not first and not external_only_bootstrap:
             first = allowed[:WORKSPACE_DEFAULT_MAX_VISIBLE]
+        # 仅外部数据且用户尚未勾选任何信号：画布保持空选择（不自动把全部 allowed 当作已选）。
+        # 之后用户在图例/树里勾选时由 sync_selected_keys_incremental 增量载入。
+        canvas_allowed = allowed if (first or not external_only_bootstrap) else []
         self.canvas.set_session(
-            session, self._info, self._stats, allowed_keys=allowed,
+            session, self._info, self._stats, allowed_keys=canvas_allowed,
             initial_keys=first, format_meta=self._format_meta,
             settings=settings or self._view_settings,
             max_initial=None)
