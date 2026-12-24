@@ -44,7 +44,7 @@ Download the package for your platform from [GitHub Releases](https://github.com
 > xattr -cr /Applications/FastBLFConverter.app
 > ```
 
-**Release notes:** See [V2.0.5 release notes](docs/releases/v2.0.5.md) (and [V2.0.4](docs/releases/v2.0.4.md), [V2.0.3](docs/releases/v2.0.3.md), [V2.0.2](docs/releases/v2.0.2.md), [V2.0.1](docs/releases/v2.0.1.md), [V2.0.0](docs/releases/v2.0.0.md)) for full changes, upgrade notes, and limitations.
+**Release notes:** See [V2.0.6 release notes](docs/releases/v2.0.6.md) (and [V2.0.5](docs/releases/v2.0.5.md), [V2.0.4](docs/releases/v2.0.4.md), [V2.0.3](docs/releases/v2.0.3.md), [V2.0.2](docs/releases/v2.0.2.md), [V2.0.1](docs/releases/v2.0.1.md), [V2.0.0](docs/releases/v2.0.0.md)) for full changes, upgrade notes, and limitations.
 
 ## Quick start
 
@@ -100,6 +100,15 @@ INCA `.dat` and ASAM MDF 3.x / 4.x (`.mdf`, `.mf4`) files carry their own channe
 | **Offline HTML** | Sharing interactive waveforms and statistics in a browser | Single self-contained `.html` file with embedded ECharts | Works completely offline; uses min/max bucketed series (default 1,200 buckets via CLI) rather than raw multi-million-row tables. |
 
 Wide-table resampling enforces a `20,000,000` grid-point cap and a configurable memory budget (default `1536 MB`) to avoid out-of-memory crashes on long high-frequency logs.
+
+## What is new in V2.0.6
+
+Key fixes in **V2.0.6** ([full release notes](docs/releases/v2.0.6.md)):
+
+- **Multi-sheet Excel recipes keep the real sheet:** the recipe no longer depends on dialog visibility; it always records the worksheet selected in the dialog. Preview and import use the same sheet, data start row, time column, time format, cleaning rules and date system, so an `iso` absolute time column shown green in the preview no longer fails during the actual import.
+- **Recipe paste is validated atomically:** pasting a recipe re-reads the named sheet and checks sheet existence, header fingerprint, column indices, time column and format mapping. An invalid recipe is rejected without partially changing the dialog; a valid recipe applies the sheet and refreshes the preview.
+- **Preview validates only selected numeric columns:** unselected string or duration columns (for example step type / `HH:mm:ss`) stay neutral and are not counted as abnormal values, while selected numeric columns with genuinely invalid numbers still report errors.
+- **Actionable import diagnostics:** a failed import reports the actual sheet, time column, format, succeeded and failed row counts and a few sample failed time values.
 
 ## What is new in V2.0.5
 
