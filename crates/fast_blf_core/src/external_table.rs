@@ -1555,10 +1555,18 @@ pub fn load_external_table_impl(
     let mut total_rows: u64 = 0;
     let mut parsed_rows: u64 = 0;
     let mut failed_time_rows: u64 = 0;
+    let mut failed_time_samples: Vec<String> = Vec::new();
+    let mut time_col_header: Option<String> = None;
     let mut detected_kind: Option<ParsedTimeKind> = None;
     let mut selected_sheet: Option<String> = None;
 
     let mut process_row = |row_idx: usize, row: Vec<String>, d1904: bool| {
+        if row_idx == spec.header_row {
+            time_col_header = row
+                .get(spec.time_col_index)
+                .map(|s| clean_cell(s, &spec.cleaning).trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
         if row_idx < data_start {
             return;
         }
@@ -1579,6 +1587,27 @@ pub fn load_external_table_impl(
             &spec.cleaning,
         ) else {
             failed_time_rows += 1;
+            if failed_time_samples.len() < 3 {
+                let t_clean = clean_cell(t_raw, &spec.cleaning);
+                let sample = match d_raw {
+                    Some(d) => {
+                        let d_clean = clean_cell(d, &spec.cleaning);
+                        if d_clean.is_empty() {
+                            t_clean
+                        } else {
+                            format!("{d_clean} {t_clean}")
+                        }
+                    }
+                    None => t_clean,
+                };
+                let sample = sample.trim().to_string();
+                let sample = if sample.chars().count() > 80 {
+                    format!("{}…", sample.chars().take(80).collect::<String>())
+                } else {
+                    sample
+                };
+                failed_time_samples.push(sample);
+            }
             return;
         };
         if detected_kind.is_none() {
@@ -1660,9 +1689,35 @@ pub fn load_external_table_impl(
     }
 
     if parsed_rows == 0 {
-        return Err(CoreError::bad_config(
-            "外部数据文件未解析出任何有效时间行，请检查表头行、清洗规则或时间列格式",
-        ));
+        let sheet_desc = selected_sheet
+            .as_deref()
+            .map(|s| format!("工作表「{s}」"))
+            .unwrap_or_else(|| "CSV（无工作表）".to_string());
+        let col_desc = match time_col_header.as_deref() {
+            Some(h) if !h.is_empty() => format!("{}「{h}」", spec.time_col_index),
+            _ => spec.time_col_index.to_string(),
+        };
+        let date_desc = match spec.date_col_index {
+            Some(di) => format!("，日期列 {di}"),
+            None => String::new(),
+        };
+        let fmt_desc = if spec.time_format.starts_with("custom:") {
+            format!("自定义 `{}`", spec.time_format)
+        } else {
+            format!("`{}`", spec.time_format)
+        };
+        let samples = if failed_time_samples.is_empty() {
+            "（无）".to_string()
+        } else {
+            failed_time_samples
+                .iter()
+                .map(|s| format!("{s:?}"))
+                .collect::<Vec<_>>()
+                .join("、")
+        };
+        return Err(CoreError::bad_config(format!(
+            "外部数据文件未解析出任何有效时间行：{sheet_desc}，时间列 {col_desc}{date_desc}，时间格式 {fmt_desc}，数据行成功 {parsed_rows} / 失败 {failed_time_rows} 行，失败时间样例：{samples}。请检查表头行、清洗规则或时间列格式"
+        )));
     }
 
     let is_relative = matches!(detected_kind, Some(ParsedTimeKind::RelativeS));

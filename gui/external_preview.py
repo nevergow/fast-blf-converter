@@ -6,6 +6,7 @@ Python 侧不再保留任何一份「差不多」的解析规则。
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any, Iterable
 
@@ -48,7 +49,11 @@ def build_preview_spec(
     timezone_offset_s: int = 0,
     date1904: bool = False,
     cleaning: dict[str, Any] | None = None,
+    selected_columns: Iterable[int] | None = None,
 ) -> dict[str, Any]:
+    selected = None
+    if selected_columns is not None:
+        selected = sorted({int(c) for c in selected_columns})
     return {
         "header_row": int(header_row),
         "data_start_row": int(data_start_row) if data_start_row is not None else None,
@@ -58,7 +63,16 @@ def build_preview_spec(
         "timezone_offset_s": int(timezone_offset_s),
         "date1904": bool(date1904),
         "cleaning": dict(cleaning or {}),
+        "selected_columns": selected,
     }
+
+
+def header_fingerprint(file_kind: str, headers: Iterable[str]) -> str:
+    """与 Rust ``compute_header_fingerprint`` 相同的表头指纹算法。"""
+    norm = str(file_kind)
+    for h in headers:
+        norm += "\x1f" + str(h).strip().lower()
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
 
 
 def evaluate_preview(rows: Iterable[Iterable[str]], spec: dict[str, Any]) -> dict[str, Any]:
@@ -77,5 +91,6 @@ __all__ = [
     "build_preview_spec",
     "combine_time_format",
     "evaluate_preview",
+    "header_fingerprint",
     "split_time_format",
 ]

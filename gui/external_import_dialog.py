@@ -77,12 +77,17 @@ class ExternalImportDialog(QDialog):
         if initial_recipe is not None:
             # Editing a saved recipe: keep the user's explicit choices.
             self._recipe = external_recipes.validate_recipe(initial_recipe)
+            if self._inspect.get("file_kind") == "xlsx" and not self._recipe.get("sheet_name"):
+                # 旧配方/旧工程可能没有记录工作表；补成 inspect 实际选中的那张表，
+                # 使预览与正式导入读取同一工作表。
+                self._recipe["sheet_name"] = self._inspect.get("selected_sheet")
         else:
             self._recipe = external_recipes.make_default_recipe_from_inspect(self._inspect)
             # New imports always open in "auto" mode; the 50-row probe/preview
             # runs immediately at the end of __init__.
             self._recipe["time_config"]["format"] = "auto"
         self._header_row = int(self._recipe["header_row"])
+        self._data_start_row = int(self._recipe.get("data_start_row", self._header_row + 1))
         self._selected_cols: dict[int, tuple[str, str]] = {
             int(c["index"]): (str(c["name"]), str(c.get("unit") or ""))
             for c in self._recipe["columns"]
@@ -287,6 +292,7 @@ class ExternalImportDialog(QDialog):
         root.addLayout(foot)
 
         self._rebuild_column_controls()
+        self.col_table.itemChanged.connect(self._on_column_selection_changed)
         self.combo_time_col.currentIndexChanged.connect(self._refresh_preview_table)
         self.combo_date_col.currentIndexChanged.connect(self._refresh_preview_table)
 
@@ -298,6 +304,7 @@ class ExternalImportDialog(QDialog):
         self._recipe = external_recipes.make_default_recipe_from_inspect(self._inspect)
         self._recipe["time_config"]["format"] = "auto"
         self._header_row = int(self._recipe["header_row"])
+        self._data_start_row = int(self._recipe.get("data_start_row", self._header_row + 1))
         self.spin_header.blockSignals(True)
         self.spin_header.setValue(self._header_row)
         self.spin_header.blockSignals(False)
@@ -310,7 +317,12 @@ class ExternalImportDialog(QDialog):
 
     def _on_header_row_changed(self, row: int) -> None:
         self._header_row = int(row)
+        self._data_start_row = self._header_row + 1
         self._rebuild_column_controls()
+        self._refresh_preview_table()
+
+    def _on_column_selection_changed(self, _item) -> None:  # noqa: ANN001
+        # 勾选/取消数值列后，预览只对这些列做数值校验。
         self._refresh_preview_table()
 
     def _on_table_context_menu(self, pos) -> None:  # noqa: ANN001
@@ -366,14 +378,36 @@ class ExternalImportDialog(QDialog):
         dcol = self.combo_date_col.currentData()
         return external_preview.build_preview_spec(
             header_row=int(self._header_row),
-            data_start_row=int(self._header_row) + 1,
+            data_start_row=int(self._data_start_row),
             time_col_index=int(tcol) if tcol is not None else 0,
             date_col_index=int(dcol) if dcol is not None else None,
             time_format=self._current_time_format(),
             timezone_offset_s=int(self._recipe["time_config"].get("timezone_offset_s", 0)),
             date1904=bool(self._inspect.get("date1904")),
             cleaning=self._cleaning_config(),
+            selected_columns=self._selected_column_indices(),
         )
+
+    def _selected_column_indices(self) -> list[int]:
+        """当前勾选参与导入的数值列索引；与 build_recipe 读取同一份表格状态。"""
+        indices: list[int] = []
+        rows = self.col_table.rowCount()
+        if rows > 0:
+            for r in range(rows):
+                chk = self.col_table.item(r, 0)
+                if chk is not None and chk.checkState() == Qt.CheckState.Checked:
+                    indices.append(r)
+            return indices
+        return sorted(self._selected_cols)
+
+    def _current_sheet_name(self) -> str | None:
+        """当前预览/即将导入的实际工作表。不得依据控件是否可见判断。"""
+        if self.combo_sheet.count() > 0:
+            data = self.combo_sheet.currentData()
+            if data:
+                return str(data)
+        sel = self._inspect.get("selected_sheet")
+        return str(sel) if sel else None
 
     def _evaluate_preview(self) -> dict[str, Any]:
         rows = list(self._inspect.get("preview_rows") or [])[:MAX_PREVIEW_ROWS]
@@ -393,6 +427,8 @@ class ExternalImportDialog(QDialog):
         return []
 
     def _rebuild_column_controls(self) -> None:
+        # 重建勾选状态期间不要触发 itemChanged → 预览刷新级联。
+        self.col_table.blockSignals(True)
         headers = self._current_headers()
         self.combo_time_col.blockSignals(True)
         self.combo_date_col.blockSignals(True)
@@ -431,6 +467,7 @@ class ExternalImportDialog(QDialog):
             def_name, def_unit = self._selected_cols.get(i, (h or f"Col{i+1}", ""))
             self.col_table.setItem(i, 2, QTableWidgetItem(def_name))
             self.col_table.setItem(i, 3, QTableWidgetItem(def_unit))
+        self.col_table.blockSignals(False)
 
     def _refresh_preview_table(self) -> None:
         rows = list(self._inspect.get("preview_rows") or [])[:MAX_PREVIEW_ROWS]
@@ -517,18 +554,23 @@ class ExternalImportDialog(QDialog):
             cols.append({"index": r, "name": nm or f"Col{r+1}", "unit": un})
         if not cols:
             raise ValueError("请至少勾选 1 个需要导入的数值列")
+        sheet_name = self._current_sheet_name()
         return external_recipes.validate_recipe(
             {
                 "schema_version": external_recipes.RECIPE_SCHEMA_VERSION,
                 "id": self._recipe["id"],
                 "name": self._recipe["name"],
                 "file_kind": self._inspect["file_kind"],
-                "sheet_name": self.combo_sheet.currentData() if self.combo_sheet.isVisible() else None,
+                # 对话框 accept 后已不可见（isVisible() 为 False），这里必须取控件
+                # 当前实际选中的数据，而不是用可见性决定工作表。
+                "sheet_name": sheet_name,
                 "encoding": self._recipe.get("encoding", "auto"),
                 "delimiter": self._recipe.get("delimiter", "auto"),
                 "header_row": int(self._header_row),
-                "data_start_row": int(self._header_row) + 1,
-                "header_fingerprint": str(self._inspect.get("header_fingerprint") or ("0" * 64)),
+                "data_start_row": int(self._data_start_row),
+                "header_fingerprint": external_preview.header_fingerprint(
+                    str(self._inspect["file_kind"]), headers
+                ),
                 "header_columns": headers,
                 "cleaning": self._cleaning_config(),
                 "time_config": {
@@ -570,13 +612,127 @@ class ExternalImportDialog(QDialog):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         try:
-            parsed = external_recipes.parse_recipe_json_text(ed.toPlainText())
+            self.apply_recipe_json_text(ed.toPlainText())
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "配方校验失败", str(exc))
             return
-        self._recipe = parsed
-        self._header_row = int(parsed["header_row"])
-        self._selected_cols = {int(c["index"]): (str(c["name"]), str(c.get("unit") or "")) for c in parsed["columns"]}
+
+    def apply_recipe_json_text(self, raw_text: str) -> None:
+        """粘贴配方的应用入口（GUI 与测试共用）。校验失败时抛出异常且不改动状态。"""
+        parsed = external_recipes.parse_recipe_json_text(raw_text)
+        self._apply_parsed_recipe(parsed)
+
+    def _recipe_cleaned_headers(
+        self,
+        insp: dict[str, Any],
+        parsed: dict[str, Any],
+    ) -> list[str]:
+        """按配方配置（与真实导入同一 Rust 清洗）求值配方表头行的清洗后表头。"""
+        rows = list(insp.get("preview_rows") or [])[:MAX_PREVIEW_ROWS]
+        hrow = int(parsed["header_row"])
+        tc = parsed["time_config"]
+        spec = external_preview.build_preview_spec(
+            header_row=hrow,
+            data_start_row=int(parsed.get("data_start_row", hrow + 1)),
+            time_col_index=int(tc["col_index"]),
+            date_col_index=tc.get("date_col_index"),
+            time_format=str(tc["format"]),
+            timezone_offset_s=int(tc.get("timezone_offset_s", 0)),
+            date1904=bool(insp.get("date1904")),
+            cleaning=parsed.get("cleaning") or {},
+            selected_columns=[int(c["index"]) for c in parsed["columns"]],
+        )
+        ev = external_preview.evaluate_preview(rows, spec)
+        ev_rows = ev.get("rows") or []
+        if hrow >= len(ev_rows):
+            raise ValueError(f"配方 header_row={hrow} 超出工作表预览范围（共 {len(rows)} 行）")
+        return [str(c.get("cleaned") or "") for c in (ev_rows[hrow].get("cells") or [])]
+
+    def _validated_recipe_target(
+        self, parsed: dict[str, Any]
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """校验粘贴配方与当前文件/工作表的映射；返回 (recipe, inspect)，不修改状态。"""
+        insp = self._inspect
+        file_kind = str(insp.get("file_kind") or "")
+        if str(parsed.get("file_kind") or "") != file_kind:
+            raise ValueError(
+                f"配方 file_kind={parsed.get('file_kind')!r} 与当前文件类型 {file_kind!r} 不一致"
+            )
+        target = dict(parsed)
+        if file_kind == "xlsx":
+            sheets = [str(s.get("name") or "") for s in (insp.get("sheets") or [])]
+            req = parsed.get("sheet_name")
+            sheet_name = str(req) if req else (self._current_sheet_name() or "")
+            if not sheet_name or sheet_name not in sheets:
+                avail = "、".join(sheets) or "（无）"
+                raise ValueError(f"配方指定的工作表不存在：{req!r}（可用工作表：{avail}）")
+            # 必须按配方指定的工作表重新读取，不能沿用当前预览的缓存。
+            insp = core.inspect_external_table(self._file_path, sheet_name, MAX_PREVIEW_ROWS)
+            if str(insp.get("selected_sheet") or "") != sheet_name:
+                raise ValueError(f"无法读取配方指定的工作表：{sheet_name!r}")
+            target["sheet_name"] = sheet_name
+        label = str(target.get("sheet_name") or Path(self._file_path).name)
+        rows = list(insp.get("preview_rows") or [])[:MAX_PREVIEW_ROWS]
+        hrow = int(parsed["header_row"])
+        if hrow < 0 or hrow >= len(rows):
+            raise ValueError(
+                f"配方 header_row={hrow} 超出工作表「{label}」的预览行范围（共 {len(rows)} 行）"
+            )
+        width = max((len(r) for r in rows), default=0)
+        tc = parsed["time_config"]
+        needed = [int(tc["col_index"])]
+        if tc.get("date_col_index") is not None:
+            needed.append(int(tc["date_col_index"]))
+        needed += [int(c["index"]) for c in parsed["columns"]]
+        bad = sorted({i for i in needed if i < 0 or i >= width})
+        if bad:
+            raise ValueError(
+                f"配方列索引超出工作表「{label}」的列范围（该表共 {width} 列）：{bad}"
+            )
+        actual_headers = self._recipe_cleaned_headers(insp, parsed)
+        expected_headers = parsed.get("header_columns")
+        if expected_headers:
+            exp = [str(x) for x in expected_headers]
+            mismatched = [
+                i
+                for i in range(max(len(exp), len(actual_headers)))
+                if (exp[i][:256] if i < len(exp) else None)
+                != (actual_headers[i][:256] if i < len(actual_headers) else None)
+            ]
+            if mismatched:
+                i = mismatched[0]
+                exp_v = exp[i] if i < len(exp) else "（缺）"
+                act_v = actual_headers[i] if i < len(actual_headers) else "（缺）"
+                raise ValueError(
+                    f"配方表头与工作表「{label}」第 {hrow + 1} 行不一致"
+                    f"（列 {i}：配方 {exp_v!r}，实际 {act_v!r}，共 {len(mismatched)} 列不匹配）"
+                )
+        actual_fp = external_preview.header_fingerprint(file_kind, actual_headers)
+        if str(parsed.get("header_fingerprint") or "") != actual_fp:
+            raise ValueError(
+                f"配方表头指纹与工作表「{label}」第 {hrow + 1} 行的实际表头不一致："
+                "配方可能来自其他工作表/文件，或表头行已变化"
+            )
+        return target, insp
+
+    def _apply_parsed_recipe(self, parsed: dict[str, Any]) -> None:
+        """把通过校验的配方应用到预览（事务式：校验失败不改任何状态）。"""
+        target, insp = self._validated_recipe_target(parsed)
+        self._inspect = insp
+        self._recipe = target
+        self._header_row = int(target["header_row"])
+        self._data_start_row = int(target.get("data_start_row", self._header_row + 1))
+        self._selected_cols = {
+            int(c["index"]): (str(c["name"]), str(c.get("unit") or ""))
+            for c in target["columns"]
+        }
+        sheet_name = target.get("sheet_name")
+        if sheet_name:
+            idx = self.combo_sheet.findData(sheet_name)
+            if idx >= 0 and idx != self.combo_sheet.currentIndex():
+                self.combo_sheet.blockSignals(True)
+                self.combo_sheet.setCurrentIndex(idx)
+                self.combo_sheet.blockSignals(False)
         self._apply_recipe_to_controls()
         self._rebuild_column_controls()
         self._refresh_preview_table()

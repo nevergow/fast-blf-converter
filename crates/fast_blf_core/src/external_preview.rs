@@ -32,6 +32,9 @@ pub struct PreviewSpec {
     pub date1904: bool,
     #[serde(default)]
     pub cleaning: CleaningConfig,
+    /// 实际勾选参与导入的数值列。`None` 为旧调用方的兼容行为（除时间/日期列外全部校验）。
+    #[serde(default)]
+    pub selected_columns: Option<Vec<usize>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -60,7 +63,7 @@ pub struct PreviewEval {
     pub ok_time: usize,
     /// 数据行中时间解析失败的行数。
     pub fail_time: usize,
-    /// 非时间列中非空但无法转换为有限数值的单元格数。
+    /// 选中数值列中非空但无法转换为有限数值的单元格数。
     pub fail_values: usize,
     /// 数据行数（与真实导入一致：`row >= data_start_row` 且不是备注/空行）。
     pub data_rows: usize,
@@ -133,7 +136,13 @@ pub fn evaluate_preview_rows(rows: &[Vec<String>], spec: &PreviewSpec) -> Previe
             if let Some(ok) = parsed {
                 if is_time_col || is_date_col {
                     cell.time_ok = Some(ok);
-                } else if !cell.cleaned.is_empty() {
+                } else if spec
+                    .selected_columns
+                    .as_ref()
+                    .map(|cols| cols.contains(&c_idx))
+                    .unwrap_or(true)
+                    && !cell.cleaned.is_empty()
+                {
                     let finite = cell
                         .cleaned
                         .parse::<f64>()
@@ -187,6 +196,7 @@ mod tests {
             timezone_offset_s: 0,
             date1904: false,
             cleaning: CleaningConfig::default(),
+            selected_columns: None,
         }
     }
 
@@ -235,5 +245,51 @@ mod tests {
         assert_eq!(ev.ok_time, 1);
         assert_eq!(ev.rows[1].cells[1].cleaned, "status");
         assert_eq!(ev.rows[1].cells[1].value_ok, Some(false));
+    }
+
+    #[test]
+    fn preview_only_validates_selected_value_columns() {
+        let mut s = spec("auto");
+        s.selected_columns = Some(vec![1]);
+        let ev = evaluate_preview_rows(&rows(), &s);
+        assert_eq!(ev.fail_values, 1);
+        assert_eq!(ev.rows[1].cells[1].value_ok, Some(true));
+        assert_eq!(ev.rows[2].cells[1].value_ok, Some(false));
+        // 未选中的备注列保持中性，不参与异常值计数。
+        assert_eq!(ev.rows[1].cells[2].value_ok, None);
+        // 时间列始终给出 time_ok，不参与数值计数。
+        assert_eq!(ev.rows[1].cells[0].time_ok, Some(true));
+    }
+
+    #[test]
+    fn preview_unselected_text_and_duration_columns_stay_neutral() {
+        let r = vec![
+            vec!["t".into(), "工步类型".into(), "时长".into(), "转速".into()],
+            vec![
+                "2026-11-24 18:52:33".into(),
+                "CCCV".into(),
+                "00:01:30".into(),
+                "1200".into(),
+            ],
+        ];
+        let mut s = spec("auto");
+        s.selected_columns = Some(vec![3]);
+        let ev = evaluate_preview_rows(&r, &s);
+        assert_eq!(ev.ok_time, 1);
+        assert_eq!(ev.fail_time, 0);
+        assert_eq!(ev.fail_values, 0);
+        assert_eq!(ev.rows[1].cells[1].value_ok, None);
+        assert_eq!(ev.rows[1].cells[2].value_ok, None);
+        assert_eq!(ev.rows[1].cells[3].value_ok, Some(true));
+    }
+
+    #[test]
+    fn preview_without_selected_columns_keeps_legacy_behavior() {
+        let ev = evaluate_preview_rows(&rows(), &spec("auto"));
+        assert_eq!(ev.rows[1].cells[1].value_ok, Some(true));
+        assert_eq!(ev.rows[2].cells[1].value_ok, Some(false));
+        assert_eq!(ev.rows[1].cells[2].value_ok, Some(true));
+        assert_eq!(ev.rows[2].cells[2].value_ok, None);
+        assert_eq!(ev.rows[3].cells[2].value_ok, None);
     }
 }
