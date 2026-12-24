@@ -7,7 +7,7 @@ use crate::external_merge::{load_external_merged_table_impl, ExternalMergedLoadS
 use crate::frame_cache::CacheMeta;
 
 use super::computed_query::ComputedSignalData;
-use super::v2_external::{expand_session_time_bounds, materialize_external_column, ExternalSourceState};
+use super::v2_external::{recompute_session_time_bounds, materialize_external_column, ExternalSourceState};
 use super::SessionInner;
 
 impl SessionInner {
@@ -104,7 +104,7 @@ impl SessionInner {
                     state.active.insert(key.clone());
                 }
             }
-            expand_session_time_bounds(&mut state);
+            recompute_session_time_bounds(&mut state);
         }
 
         let segments: Vec<serde_json::Value> = merged

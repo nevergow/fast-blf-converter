@@ -129,6 +129,7 @@ try:  # 以脚本方式运行（python gui/main.py）时 gui/ 已在 sys.path �
     import ui_kit
     import updater as app_updater
     import view_tabs
+    import plot_session_range
     from plot_view import (
         ExportProgressDialog, LoadedSignalsPickerDialog, PreviewWindow, PreviewWorkspace,
         ReferenceLine, SIGNAL_DRAG_MIME, SelectedSignalsPanel, TriStateCheckBox,
@@ -273,6 +274,7 @@ except ImportError:  # 作为包导入（gui.main）时
     from gui import ui_kit
     from gui import updater as app_updater
     from gui import view_tabs
+    from gui import plot_session_range
     from gui.plot_view import (
         ExportProgressDialog, LoadedSignalsPickerDialog, PreviewWindow, PreviewWorkspace,
         ReferenceLine, SIGNAL_DRAG_MIME, SelectedSignalsPanel, TriStateCheckBox,
@@ -10667,13 +10669,19 @@ class MainWindow(QMainWindow):
             self.external_sources.sync_all_to_session(session)
             config = self._preview_session_config(self._plot_selection or {}, self._plot_time_format
                                                  or self._current_time_format())
+            # 空会话默认 RelativeS；先对齐配置口径并探测真实范围/raw 基准/墙钟字符串，
+            # 避免首屏 _full、_raw_min 与 unix_s 显示坐标错位（仅外部数据时没有 Worker 探测）。
+            snapshot = plot_session_range.snapshot_session_range(
+                session, str(config.get("time_format") or "relative_s"))
             self._open_preview_session({
                 "session": session,
+                # snapshot 的 info 只是 time_bounds()（范围字段），set_session 还需要
+                # info.signals 来建立允许 key/信号元数据，这里必须用完整会话信息。
                 "info": session.info(),
                 "stats": [],
                 "initial_keys": [],
                 "config": config,
-                "format_meta": {},
+                "format_meta": (snapshot or {}).get("format_meta") or {},
             })
         except Exception as exc:  # noqa: BLE001
             logger.warning("[GUI] 外部数据空会话初始化失败：%s", exc)
@@ -10687,6 +10695,12 @@ class MainWindow(QMainWindow):
         if rebuild_tree:
             self._populate_signal_tree()
         self._sync_external_session_signals()
+        ws = getattr(self, "preview_workspace", None)
+        if ws is not None and hasattr(ws, "refresh_session_range"):
+            try:
+                ws.refresh_session_range()
+            except Exception as exc:  # noqa: BLE001 - 范围同步失败不能打断数据源操作
+                logger.warning("[GUI] 同步会话时间范围失败：%s", exc)
 
     def _sync_external_session_signals(self) -> None:
         """把已勾选但尚未进入当前 PlotSession 的外部信号增量载入画布。"""

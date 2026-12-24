@@ -53,10 +53,22 @@ pub(super) fn materialize_external_column(col: &LoadedExternalColumn, offset_s: 
     })
 }
 
-pub(super) fn expand_session_time_bounds(state: &mut SessionState) {
-    let mut lo = state.meta.t_min;
-    let mut hi = state.meta.t_max;
-    let mut any = state.meta.messages.iter().any(|m| m.frames > 0);
+/// 重新计算会话时间边界：基础报文范围（`base_times`）∪ 当前全部计算/外部信号范围。
+///
+/// 必须用未被扩写的 `base_times` 作基准，这样删除外部源、改小偏移或移除合并分段后
+/// 旧的最大范围会随之收缩；加载/偏移/合并/删除后都调用它，保证
+/// `meta.t_min/t_max` 与当前实际参与绘图的数据一致。
+pub(super) fn recompute_session_time_bounds(state: &mut SessionState) {
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    let mut any = false;
+    if let Some((t0, t1)) = state.base_times {
+        if t0.is_finite() && t1.is_finite() {
+            lo = t0;
+            hi = t1;
+            any = true;
+        }
+    }
     for comp in state.computed.values() {
         if let (Some(&t0), Some(&t1)) = (comp.times.first(), comp.times.last()) {
             if t0.is_finite() && t1.is_finite() {
@@ -71,10 +83,31 @@ pub(super) fn expand_session_time_bounds(state: &mut SessionState) {
             }
         }
     }
-    if any && (lo != state.meta.t_min || hi != state.meta.t_max) {
+    let (lo, hi) = if any { (lo, hi) } else { (0.0, 0.0) };
+    let bounds_changed = lo != state.meta.t_min || hi != state.meta.t_max;
+    if bounds_changed || !any {
         let mut updated = (*state.meta).clone();
         updated.t_min = lo;
         updated.t_max = hi;
+        if any {
+            // 外部源的 `abs_min_micros` 只给出起点；`abs_max_micros` 在外部源
+            // 首次成为墙钟来源时不会被写入。缺少最大值时 `TimeInfo` 会把
+            // 1970 附近的 raw `t_max` 当作绝对值，再被 `max(min)` 夹回起点，
+            // 导致 `absolute` 的末端标签与起点相同。这里按当前会话跨度补齐；
+            // 混合 BLF 会话中已有真实 `abs_max_micros`，但外部数据扩写范围
+            // 后同样需要按新的跨度更新，否则末端标签仍停在旧边界。
+            if let Some(min_us) = updated.abs_min_micros {
+                if bounds_changed {
+                    let span_us = ((hi - lo).max(0.0) * 1e6).round() as i64;
+                    updated.abs_max_micros = Some(min_us.saturating_add(span_us));
+                }
+            }
+        } else {
+            // 删除最后一个数据源后不残留旧的墙钟边界（否则重新导入相对时间源
+            // 时 `absolute` 仍显示上一次数据的年份）。
+            updated.abs_min_micros = None;
+            updated.abs_max_micros = None;
+        }
         state.meta = Arc::new(updated);
     }
 }
@@ -189,7 +222,7 @@ impl SessionInner {
                     state.active.insert(key.clone());
                 }
             }
-            expand_session_time_bounds(&mut state);
+            recompute_session_time_bounds(&mut state);
         }
 
         Ok(serde_json::json!({
@@ -243,7 +276,7 @@ impl SessionInner {
                 updated_keys.push(comp.key.clone());
                 state.computed.insert(comp.key.clone(), comp);
             }
-            expand_session_time_bounds(&mut state);
+            recompute_session_time_bounds(&mut state);
         }
 
         Ok(serde_json::json!({
@@ -262,6 +295,7 @@ impl SessionInner {
             state.computed.remove(&col.key);
             state.active.remove(&col.key);
         }
+        recompute_session_time_bounds(&mut state);
         Ok(true)
     }
 
@@ -452,6 +486,7 @@ pub fn open_empty_plot_session_impl(cache_dir: PathBuf) -> Result<PlotSession, C
         computed: HashMap::new(),
         pending_computed: BTreeMap::new(),
         external_sources: HashMap::new(),
+        base_times: None,
         closed: false,
     };
     let inner = Arc::new(SessionInner {

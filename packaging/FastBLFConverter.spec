@@ -111,6 +111,7 @@ a = Analysis(
         "plot_resolution",
         "plot_transport",
         "plot_viewport",
+        "plot_session_range",
         "plot_xy",
         "plot_xy_readout",
         "plot_live_readouts",

@@ -170,10 +170,25 @@ struct SessionState {
     pending_computed: BTreeMap<String, String>,
     /// Stage C：外部台架 Excel/CSV 数据源（保留未偏移原始时间戳以便 O(N) 调整 Δt）。
     external_sources: HashMap<String, v2_external::ExternalSourceState>,
+    /// 基础数据（BLF/MDF 报文）的原始时间范围。外部/计算信号变化后重算会话边界时以它为
+    /// 基准，避免把上次「只扩不缩」后的 `meta.t_min/t_max` 当成基准导致旧边界残留。
+    base_times: Option<(f64, f64)>,
     closed: bool,
 }
 
 impl SessionState {
+    /// 从 meta 提取基础报文的时间范围；无帧时返回 None。
+    fn base_times_from_meta(meta: &CacheMeta) -> Option<(f64, f64)> {
+        if meta.messages.iter().any(|m| m.frames > 0)
+            && meta.t_min.is_finite()
+            && meta.t_max.is_finite()
+        {
+            Some((meta.t_min, meta.t_max))
+        } else {
+            None
+        }
+    }
+
     /// 记一笔金字塔占用的字节（插入/替换都走这里），随后按 LRU 预算淘汰。
     ///
     /// `protect` 是「本次 `view()` / `stats()` 正在使用的信号」，绝不淘汰。
@@ -1937,6 +1952,7 @@ pub fn open_session_cancellable(
     // A3：在 key 目录写一份租约，`enforce_lru` 看到任何 `.inuse-*` 就跳过该 key。
     let lease = frame_cache::acquire_lease(&opened.dir);
 
+    let base_times = SessionState::base_times_from_meta(&opened.meta);
     let state = SessionState {
         meta: Arc::new(opened.meta),
         dir: opened.dir,
@@ -1963,6 +1979,7 @@ pub fn open_session_cancellable(
         computed: HashMap::new(),
         pending_computed: BTreeMap::new(),
         external_sources: HashMap::new(),
+        base_times,
         closed: false,
     };
 
@@ -3885,6 +3902,7 @@ mod tests {
         for (index, signal) in catalog.iter().enumerate() {
             catalog_by_key.insert(signal.key.clone(), index);
         }
+        let base_times = SessionState::base_times_from_meta(&meta);
         let state = SessionState {
             meta,
             dir: dir.to_path_buf(),
@@ -3911,6 +3929,7 @@ mod tests {
             computed: HashMap::new(),
             pending_computed: BTreeMap::new(),
             external_sources: HashMap::new(),
+            base_times,
             closed: false,
         };
         Arc::new(SessionInner {

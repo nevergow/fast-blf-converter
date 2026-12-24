@@ -68,6 +68,7 @@ try:
     import plot_resolution  # type: ignore
     import plot_transport  # type: ignore
     import plot_viewport  # type: ignore
+    import plot_session_range  # type: ignore
     import plot_signal_menu  # type: ignore
     import plot_y_range  # type: ignore
     from plot_live_readouts import LiveReadoutPanel  # type: ignore
@@ -91,6 +92,7 @@ except ImportError:
     from gui import plot_resolution  # type: ignore
     from gui import plot_transport  # type: ignore
     from gui import plot_viewport  # type: ignore
+    from gui import plot_session_range  # type: ignore
     from gui import plot_signal_menu  # type: ignore
     from gui import plot_y_range  # type: ignore
     from gui.plot_live_readouts import LiveReadoutPanel  # type: ignore
@@ -991,6 +993,71 @@ class PlotCanvas(QWidget):
         if self._view[1] <= self._view[0]:
             self._view = [self._full[0], self._full[1]]
         self._emit_viewport()
+
+    def refresh_session_range(self, snapshot: dict | None, *,
+                              format_changed: bool = False) -> bool:
+        """会话数据范围变化后刷新适配范围/时间元数据，保留信号选择与显隐。
+
+        ``snapshot`` 来自 ``plot_session_range.snapshot_session_range``：
+        ``{"info": time_bounds(), "format_meta": {...}}``。只更新范围相关字段并重取当前视口，
+        不调用 ``_set_initial_window``、不重建会话、不清空 ``_keys/_visible`` 的键集合。
+        """
+        if self._session is None or not isinstance(snapshot, dict):
+            return False
+        info = snapshot.get("info") or {}
+        try:
+            t_min = float(info.get("t_min"))
+            t_max = float(info.get("t_max"))
+        except (TypeError, ValueError):
+            return False
+        if not (math.isfinite(t_min) and math.isfinite(t_max)):
+            return False
+        old_full = (float(self._full[0]), float(self._full[1]))
+        was_full = self.is_full_view()
+        meta = snapshot.get("format_meta")
+        if isinstance(meta, dict) and meta:
+            self._apply_format_meta(meta)
+        if self._time_format == "unix_s":
+            self._raw_min = t_min
+            self._raw_max = t_max if t_max > t_min else t_min + 1.0
+            self._full = [0.0, self._raw_max - self._raw_min]
+        else:
+            span = (t_max - t_min) if t_max > t_min else 1.0
+            self._full = [0.0, span]
+            if self._raw_max <= self._raw_min:
+                self._raw_max = self._raw_min + span
+        if info.get("t_min_str"):
+            self._t_min_str = info.get("t_min_str")
+            self._t_max_str = info.get("t_max_str")
+        if self._full[1] <= self._full[0]:
+            self._full[1] = self._full[0] + 1.0
+        full_span = self._full[1] - self._full[0]
+        view_span = self._view[1] - self._view[0]
+        if (was_full or format_changed
+                or not (math.isfinite(view_span) and 0 < view_span < full_span)):
+            self._view = [self._full[0], self._full[1]]
+        else:
+            start = min(max(self._view[0], self._full[0]), self._full[1] - view_span)
+            self._view = [start, start + view_span]
+        if old_full != (self._full[0], self._full[1]) or format_changed:
+            self._zoom_undo.clear()
+            self._zoom_redo.clear()
+            self._cursor_a = None
+            self._cursor_b = None
+            self._cursor_c = None
+            self._dragging_cursor = None
+            self._hovered_cursor = None
+        self._enum_query.invalidate()
+        self._reset_point_readouts()
+        self._invalidate_layout()
+        self._emit_viewport()
+        coarse = bool(self._coarse)
+        self._request_view(self._coarse_width() if coarse else self._actual_width(), force=True)
+        if coarse:
+            self._schedule_refine(40)
+        self._publish_readout()
+        self.update()
+        return True
 
     def _set_initial_visible(self, ordered_keys: list[str], *,
                              max_initial: int | None = 3) -> None:
@@ -10258,8 +10325,41 @@ class PreviewWorkspace(QWidget):
                 self._on_refetch(value)
         self.style_drawer.set_global_state(time_format=self._time_format)
         self.axis_view_panel.set_state(time_format=self._time_format)
+        if self._session is not None:
+            # 口径切换会改变显示坐标（unix_s 减去 raw_min）与适配范围，必须同步刷新画布范围。
+            self.refresh_session_range(format_changed=True)
         if emit:
             self.time_format_changed.emit(self._time_format)
+
+    def refresh_session_range(self, *, format_changed: bool = False) -> bool:
+        """外部数据增删/偏移/合并/删除或时间口径切换后，把会话真实时间范围同步到画布。"""
+        if self._session is None:
+            return False
+        snapshot = plot_session_range.snapshot_session_range(
+            self._session, self._time_format, self._format_meta)
+        if snapshot is None:
+            return False
+        self._format_meta = dict(snapshot.get("format_meta") or {})
+        info = snapshot.get("info") or {}
+        if isinstance(self._info, dict):
+            for name in ("t_min", "t_max", "t_min_str", "t_max_str"):
+                if name in info:
+                    self._info[name] = info.get(name)
+        # 范围变化后缩略图的旧概览已失效，由下一次 view_refreshed 重新填充。
+        self._overview_populated = False
+        try:
+            self.minimap.clear_overview()
+        except Exception:  # noqa: BLE001
+            pass
+        ok = self.canvas.refresh_session_range(snapshot, format_changed=format_changed)
+        if ok:
+            if self._x_mode == "xy":
+                self._refresh_xy_view(reset_view=False)
+            self._update_minimap_visibility()
+            self._sync_y_axes_panel()
+            self._emit_settings()
+            self._emit_plot_state()
+        return ok
 
     def mark_inputs_stale(self, message: str = "输入文件或 DBC 已变更，当前波形可能已过期") -> None:
         if self._error_code is not None or not self.has_data():
