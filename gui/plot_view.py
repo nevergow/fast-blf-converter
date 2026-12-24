@@ -7772,19 +7772,23 @@ class PreviewWorkspace(QWidget):
             self._qp_hidden_sep.setVisible(has_h)
         show_strip = bool(self.has_data() and keys)
         self.signal_chip_strip.setVisible(show_strip)
-        if show_strip:
-            items: list[dict] = []
-            for k in keys:
-                meta = self.canvas._signal_meta.get(k) or {}  # noqa: SLF001
-                items.append({
-                    "key": k,
-                    "name": str(meta.get("signal") or k),
-                    "color": self.canvas.style(k).color,
-                    "visible": self.canvas.is_key_visible(k),
-                })
-            self.signal_chip_strip.set_items(items, selected_key=self.canvas.selected_key())
-            if self.canvas._has_visible_enum():  # noqa: SLF001
-                self.signal_chip_strip.update_readouts(plot_enum.chip_readouts(self.canvas._cursor_data_payload()))
+        if not show_strip:
+            # 清空全部后不能保留旧卡片：标签条内部仍有 _chip_frames/_items 状态
+            self.signal_chip_strip.set_items([], selected_key=None)
+            self._position_floating_overlays()
+            return
+        items: list[dict] = []
+        for k in keys:
+            meta = self.canvas._signal_meta.get(k) or {}  # noqa: SLF001
+            items.append({
+                "key": k,
+                "name": str(meta.get("signal") or k),
+                "color": self.canvas.style(k).color,
+                "visible": self.canvas.is_key_visible(k),
+            })
+        self.signal_chip_strip.set_items(items, selected_key=self.canvas.selected_key())
+        if self.canvas._has_visible_enum():  # noqa: SLF001
+            self.signal_chip_strip.update_readouts(plot_enum.chip_readouts(self.canvas._cursor_data_payload()))
         self._position_floating_overlays()
 
     # ----------------------------------------------------------- 右侧图例与抽屉联动 ----
@@ -9744,6 +9748,143 @@ class PreviewWorkspace(QWidget):
     def loading_keys(self) -> set[str]:
         return set(self._loading_keys) | set(self._uncached_keys)
 
+    def _clear_selected_keys(self, selected: dict, *, defer_ui: bool = False) -> None:
+        """清空当前视图的已选信号，但保留已加载会话与缓存（以便快速重新添加）。"""
+        old_keys = list(self.canvas.keys())
+        if old_keys:
+            self._deactivate_keys(old_keys)
+        self._config["selected"] = dict(selected or {})
+        self.canvas._keys = []  # noqa: SLF001
+        self.canvas._visible = {}  # noqa: SLF001
+        self.canvas._selected_key = None  # noqa: SLF001
+        self.canvas._highlight_key = ""  # noqa: SLF001
+        self.canvas._readout_t = None  # noqa: SLF001
+        self.canvas._readout_extras = ()  # noqa: SLF001
+        self.canvas._hover_t = None  # noqa: SLF001
+        self.canvas._hover_pos = None  # noqa: SLF001
+        self.canvas._geometry.clear()  # noqa: SLF001
+        self._uncached_keys.clear()
+        self._prefetch_pending_refresh = False
+        self._empty_tab_picker.set_candidates([], other_tabs=[])
+        if self._stage_stack.currentWidget() is not self._empty_tab_picker:
+            self._stage_stack.setCurrentWidget(self.scroll)
+        self._xy_bar.setVisible(False)
+        self.canvas._invalidate_layout()  # noqa: SLF001
+        self.canvas._update_min_height()  # noqa: SLF001
+        if not defer_ui:
+            self.canvas.refresh_view()
+            self._sync_style_drawer()
+            self._update_inline_notice()
+            self._update_minimap_visibility()
+            self._sync_y_axes_panel()
+            self.clear_stale_notice()
+            self.canvas._publish_readout()  # noqa: SLF001
+            self._emit_plot_state()
+            self._emit_settings()
+
+    @staticmethod
+    def _static_series_stats(key: str, item: dict) -> dict:
+        vmin = item.get("vmin")
+        vmax = item.get("vmax")
+        mean_val = item.get("mean_all")
+        if not (_finite(vmin) and _finite(vmax)):
+            vals = [
+                float(v)
+                for arr in (item.get("min") or [], item.get("max") or [], item.get("v") or [])
+                for v in arr
+                if _finite(v)
+            ]
+            if vals:
+                vmin, vmax = min(vals), max(vals)
+                if not _finite(mean_val):
+                    mean_val = sum(vals) / len(vals)
+        cnt = int(item.get("count") or 0)
+        if cnt <= 0 and (item.get("t") or []):
+            cnt = len(item.get("t") or [])
+        return {
+            "key": key, "count": cnt,
+            "vmin": vmin, "vmax": vmax,
+            "mean": mean_val, "first": item.get("first"),
+            "last": item.get("last"),
+        }
+
+    def _sync_static_selected_keys(
+        self,
+        ordered: list[str],
+        selected: dict,
+        preferred_visible: list[str] | None,
+        *,
+        defer_ui: bool = False,
+    ) -> bool:
+        """静态回退数据（无会话）下的选择同步：只切当前视图的信号子集，保留完整原始快照与全局时间范围。"""
+        raw = self.canvas._static_data_raw or {}  # noqa: SLF001
+        raw_by_key = {_series_key(item): item for item in (raw.get("series") or [])}
+        valid_ordered = [k for k in ordered if k in raw_by_key]
+        if ordered and not valid_ordered:
+            return False
+        cur_by_key = {
+            _series_key(item): item
+            for item in ((self.canvas._static_data or {}).get("series") or [])  # noqa: SLF001
+        }
+        old_keys = list(self.canvas.keys())
+        old_set = set(old_keys)
+        old_vis = dict(self.canvas._visible)  # noqa: SLF001
+        new_set = set(valid_ordered)
+        for k in old_keys:
+            if k not in new_set:
+                self.canvas._y_override.pop(k, None)  # noqa: SLF001
+        selected_series = [cur_by_key.get(k) or raw_by_key[k] for k in valid_ordered]
+        self.canvas._static_data = {**raw, "series": selected_series}  # noqa: SLF001
+        self.canvas._static_data_raw = {**raw, "series": [dict(raw_by_key[k]) for k in raw_by_key]}  # noqa: SLF001
+        vis_pref = set(preferred_visible) if preferred_visible is not None else None
+        new_vis: dict[str, bool] = {}
+        for idx, k in enumerate(valid_ordered):
+            item = raw_by_key[k]
+            if k not in self.canvas._signal_meta:  # noqa: SLF001
+                self.canvas._signal_meta[k] = plot_enum.series_metadata(k, item)  # noqa: SLF001
+            if k not in self.canvas._stats:  # noqa: SLF001
+                self.canvas._stats[k] = self._static_series_stats(k, item)  # noqa: SLF001
+            if k not in self.canvas._styles:  # noqa: SLF001
+                col, pen = series_color_and_pen(len(self.canvas._styles) + idx, self._palette_id)  # noqa: SLF001
+                self.canvas._styles[k] = SeriesStyle(col, pen_style=pen)  # noqa: SLF001
+            if vis_pref is not None:
+                new_vis[k] = k in vis_pref
+            elif k in old_set:
+                new_vis[k] = bool(old_vis.get(k, True))
+            else:
+                new_vis[k] = True
+        self._config["selected"] = dict(selected or {})
+        self.canvas._keys = list(valid_ordered)  # noqa: SLF001
+        self.canvas._visible = new_vis  # noqa: SLF001
+        self.canvas._active_keys = set(valid_ordered)  # noqa: SLF001
+        if not valid_ordered:
+            self.canvas._selected_key = None  # noqa: SLF001
+            self.canvas._highlight_key = ""  # noqa: SLF001
+            self.canvas._readout_t = None  # noqa: SLF001
+            self.canvas._readout_extras = ()  # noqa: SLF001
+            self.canvas._hover_t = None  # noqa: SLF001
+            self.canvas._hover_pos = None  # noqa: SLF001
+        self.canvas._geometry.clear()  # noqa: SLF001
+        self.canvas._cache.clear()  # noqa: SLF001
+        if self.canvas.selected_key() not in new_set:
+            self.canvas._selected_key = None  # noqa: SLF001
+        if valid_ordered:
+            self.minimap.set_overview(self.canvas.overview_series(3))
+        else:
+            self.minimap.clear_overview()
+        self.canvas._invalidate_layout()  # noqa: SLF001
+        self.canvas._update_min_height()  # noqa: SLF001
+        if not defer_ui:
+            self.canvas.refresh_view()
+            self._sync_style_drawer()
+            self._update_inline_notice()
+            self._update_minimap_visibility()
+            self._sync_y_axes_panel()
+            self.clear_stale_notice()
+            self._emit_plot_state()
+            self._emit_settings()
+        return True
+
     def sync_selected_keys_incremental(
         self,
         selected: dict,
@@ -9753,9 +9894,16 @@ class PreviewWorkspace(QWidget):
         defer_ui: bool = False,
     ) -> bool:
         """智能增量刷新：数据源未变时直接复用现有 PlotSession，仅对新增/移除信号增量加载。"""
-        if self._session is None or not ordered_keys:
-            return False
         ordered = list(dict.fromkeys(str(k) for k in ordered_keys if k))
+        if self._session is None:
+            if self.canvas._static_data_raw is not None:  # noqa: SLF001
+                return self._sync_static_selected_keys(
+                    ordered, selected, preferred_visible, defer_ui=defer_ui)
+            return False
+        if not ordered:
+            # 取消全部勾选 = 从当前视图移除全部信号；保留会话缓存以便重新添加
+            self._clear_selected_keys(selected, defer_ui=defer_ui)
+            return True
         # 若所需 key 的元数据已全部在 canvas._signal_meta 中且均已缓存，免去跨 FFI 重建整个 info_for_keys dict
         meta_map = self.canvas._signal_meta  # noqa: SLF001
         if all(k in meta_map and meta_map[k].get("cached", True) for k in ordered):

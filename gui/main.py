@@ -8222,43 +8222,30 @@ class MainWindow(QMainWindow):
         changed_keys: list[str] | None = None,
         checked: bool | None = None,
     ) -> None:
-        """批量全选/反选后同步 PreviewWorkspace 曲线显隐、左侧色点/眼睛与「已选信号」栏。"""
+        """把左侧勾选状态作为唯一的「当前视图已选」来源，同步画布、图例、标签与读数。
+
+        勾选 = 加入当前视图；取消勾选 = 移出当前视图（不只是隐藏）。
+        眼睛仅切换波形可见性；已加载会话/缓存不因取消勾选而销毁。
+        """
         ws = getattr(self, "preview_workspace", None)
         if ws is None:
             return
-        checked_keys = set(self._selection_keys(self.build_selection()))
+        self._all_checked_signal_entries()
+        ordered = list(self._selected_order)
         if ws.has_data():
-            if not checked_keys:
-                if len(self._view_tabs) > 1 and ws._session is not None:  # noqa: SLF001
-                    # 多标签页下清空当前页不销毁共享 PlotSession，保持会话并显示「从已加载信号快速添加」
-                    self._snapshot_active_tab()
-                    cur_tab = self._view_tabs[self._active_tab_index]
-                    cur_tab.selected_keys = []
-                    ws.apply_tab_state(cur_tab)
-                    self._refresh_empty_tab_quick_picker()
-                else:
+            if ws._session is not None:  # noqa: SLF001
+                self._snapshot_active_tab()
+            synced = ws.sync_selected_keys_incremental(self.build_selection(), ordered)
+            if not synced:
+                if not ordered:
                     ws.clear_session()
-            else:
-                known = list(ws.canvas.keys())
-                known_set = set(known)
-                to_hide = [k for k in known if k not in checked_keys and ws.is_signal_visible(k)]
-                if to_hide:
-                    ws.set_signals_visible(to_hide, False)
-                if checked is True and changed_keys:
-                    in_session = [k for k in changed_keys if k in known_set]
-                    missing = [k for k in changed_keys if k not in known_set]
-                    if in_session:
-                        ws.set_signals_visible(in_session, True)
-                    if missing:
-                        # 优先通过共享 PlotSession 增量同步（零重解析直接绘制，适用于新建标签页与跨页添信号）
-                        synced = ws.sync_selected_keys_incremental(
-                            self.build_selection(),
-                            list(self._selected_order),
-                        )
-                        if not synced:
-                            ws.mark_inputs_stale("已勾选新信号，点击「刷新预览」以将其载入波形画布。")
+                else:
+                    # 优先通过共享 PlotSession 增量同步（零重解析直接绘制，适用于新建标签页与跨页添信号）
+                    ws.mark_inputs_stale("已勾选新信号，点击「刷新预览」以将其载入波形画布。")
         self._sync_plot_state_to_tree()
         self._sync_selected_panel()
+        if ws.has_data() and not ws.canvas.keys():
+            self._refresh_empty_tab_quick_picker()
 
     def _on_signal_eye_clicked(self, index: QModelIndex) -> None:
         """点击右侧眼睛：仅切换曲线在画布的显隐（Option A：绝不改动导出勾选框）。"""
@@ -8722,26 +8709,7 @@ class MainWindow(QMainWindow):
                 affected = list(self._collect_signal_items(item))
             keys = [k for k in (self._signal_item_key(s) for s in affected) if k]
             if keys and self.preview_workspace.has_data():
-                known = set(self.preview_workspace.canvas._visible.keys())  # noqa: SLF001
-                in_session = [k for k in keys if k in known]
-                missing_from_session = [k for k in keys if k not in known]
-                if in_session:
-                    if len(in_session) == 1:
-                        self.preview_workspace.set_signal_visible(in_session[0], is_checked)
-                    else:
-                        self.preview_workspace.set_signals_visible(in_session, is_checked)
-                if is_checked and missing_from_session:
-                    for k in missing_from_session:
-                        if k not in self._selected_order:
-                            self._selected_order.append(k)
-                    synced = self.preview_workspace.sync_selected_keys_incremental(
-                        self.build_selection(),
-                        list(self._selected_order),
-                    )
-                    if not synced:
-                        self.preview_workspace.mark_inputs_stale(
-                            "已勾选新信号，点击「刷新预览」以将其载入波形画布。")
-                self._sync_plot_state_to_tree()
+                self._sync_preview_after_batch_check(changed_keys=keys, checked=is_checked)
         self._sync_selected_panel()
 
     def _iter_visible_items(self, parent=QModelIndex()):
