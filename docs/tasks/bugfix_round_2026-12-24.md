@@ -14,7 +14,9 @@
 | `09d1377` | 问题 2：同步会话真实时间范围，修复适配/缩放/平移越界 | `crates/fast_blf_core/src/plot_session/{mod,v2_external,v2_external_merge}.rs`、`gui/plot_session_range.py`（新）、`gui/plot_view.py`、`gui/main.py`、`packaging/FastBLFConverter.spec`、`tests/test_plot_session_range.py`（新） |
 | `7a091a5` | 问题 3：共轴信号按真实共轴组展示为可折叠父子层级 | `gui/plot_selected_list.py`、`gui/plot_selected_panel.py`、`gui/plot_view.py`、`gui/main.py`、`tests/test_legend_axis_groups.py`（新） |
 | `0388a49` | 问题 4：按需管理 CAN 通道、外部数据默认不勾选、同名来源消歧 | `gui/main.py`、`gui/plot_view.py`、`gui/external_data_panel.py`、`gui/external_signal_tree.py`、`gui/selftest_core.py`、`tests/test_channel_management.py`（新）、`tests/test_other_data_signal_tree.py`、`tests/test_external_merge_task5.py` |
-| 本次文档提交 | 本轮验收记录与修改前后截图 | `docs/tasks/bugfix_round_2026-12-24.md`、`docs/screenshots/bugfix_round/` |
+| `a5b030e` | 问题 2 补测：独立/混合数据源时间范围与画布交互矩阵回归 | `tests/test_time_range_matrix.py`（新） |
+| `2666595` | 本轮验收记录与修改前后截图 | `docs/tasks/bugfix_round_2026-12-24.md`、`docs/screenshots/bugfix_round/` |
+| 本次文档更新提交 | 修正测试计数与覆盖说明，补记矩阵回归测试结果 | `docs/tasks/bugfix_round_2026-12-24.md` |
 
 ## 1. 图例移除信号后信号标签仍残留
 
@@ -66,8 +68,14 @@
   刷新 minimap、XY 与读数；`format_changed=True` 时重新查询读数；
 - `main.py` 在外部导入/重载、偏移调整、合并/拆分、删除来源、清空、切换时间格式等路径
   调用刷新，并传入 `session.info()` 的当前真实值而非旧快照；
-- 混合源保留原始时间戳/偏移/对齐关系（测试覆盖 BLF+MDF、BLF+Excel/CSV、MDF+CSV、
-  多个同类型源、相对/绝对/非零起点/不同时长、删除后重新适配、视图切换）。
+- 混合源保留原始时间戳/偏移/对齐关系；`tests/test_plot_session_range.py` 覆盖相对/
+  绝对外部边界、画布范围刷新、格式切换、偏移、删除与 BLF+CSV 的原始时间基准；
+  `tests/test_time_range_matrix.py`（11 个用例，真实 `PreviewWorkspace`/`PlotCanvas`）
+  覆盖完整回归矩阵：仅 BLF、仅 MDF、仅 Excel、仅 CSV；BLF+MDF、BLF+Excel、MDF+CSV、
+  MDF+Excel；2×MF4、2×XLSX、2×CSV。每个组合验证「适配」后 X 轴等于会话真实范围、
+  滚轮缩放、框选缩放、左右平移到两端、缩放后可达靠右时间区间、恢复全局视图；
+  外部源组合还覆盖非零起始时间（100s 起）、时间偏移（`set_external_offset`）、
+  不同数据时长、删除数据源/重新导入后的范围收缩与再次适配。
 
 **截图**：`before_issue2_fit_after_second_source.png`（X 轴 0..11，第二路 50–59s 不可见）
 vs `after_issue2_fit_after_second_source.png`（X 轴 0..59，两路波形均在视口内）。
@@ -135,11 +143,12 @@ vs `after_issue2_fit_after_second_source.png`（X 轴 0..59，两路波形均在
 
 | 命令 | 结果 |
 |---|---|
-| `.venv/bin/python -m pytest -q tests -o faulthandler_timeout=150 -x --deselect tests/test_plot_perf_benchmark.py --deselect tests/test_plot_perf_comparison.py`（`QT_QPA_PLATFORM=offscreen PYTHONPATH=.`） | **298 passed, 2 deselected, 9 warnings in 147.52s**，exit 0（日志 `/tmp/full_pytest_issue4.log`） |
-| 新增 `tests/test_signal_state_sync.py`（5 tests） | 通过（含移除/清空/眼睛隐藏/重加/切换视图） |
-| 新增 `tests/test_plot_session_range.py`（7 tests） | 通过（仅 BLF / 仅 MDF / 仅 Excel / 仅 CSV / 混合矩阵 / 偏移 / 删除 / 格式切换） |
-| 新增 `tests/test_legend_axis_groups.py`（6 tests） | 通过（层级/折叠/更新/组菜单/设置往返/MainWindow 端到端保存恢复） |
+| `.venv/bin/python -m pytest -q tests -o faulthandler_timeout=150 -x --deselect tests/test_plot_perf_benchmark.py --deselect tests/test_plot_perf_comparison.py`（`QT_QPA_PLATFORM=offscreen PYTHONPATH=.`，包含新增矩阵测试后的最终结果） | **309 passed, 2 deselected, 9 warnings in 150.61s**，exit 0（日志 `/tmp/full_pytest_final.log`；补测前一次为 298 passed） |
+| 新增 `tests/test_signal_state_sync.py`（3 tests） | 通过（移除后图例/标签/读数清理、眼睛隐藏仅控制显隐、移除或清空后重加无重复/不复活） |
+| 新增 `tests/test_plot_session_range.py`（4 tests） | 通过（相对外部边界在增/偏移/删后重算、绝对外部边界跨格式切换、画布范围跟随外部增/格式切换/删除、BLF+CSV 混合范围与原始时间基准） |
+| 新增 `tests/test_legend_axis_groups.py`（6 tests） | 通过（层级/折叠仅影响图例/层级无空组无重复/组头右键菜单/设置往返/MainWindow 端到端保存恢复） |
 | 新增 `tests/test_channel_management.py`（2 tests） | 通过（无空通道/按需添加/删除同步/编号不变/原文件保留） |
+| 新增 `tests/test_time_range_matrix.py`（11 tests） | 通过（`11 passed in 3.42s`；覆盖仅 BLF / 仅 MDF / 仅 Excel / 仅 CSV、BLF+MDF、BLF+Excel、MDF+CSV、MDF+Excel、2×MF4 / 2×XLSX / 2×CSV；适配/滚轮缩放/框选缩放/左右平移/恢复全局视图；非零起始、时间偏移、删除与重新导入后的范围同步） |
 | `gui/main.py --selftest` | `SELFTEST_OK version=2.0.4 kernel=yes`，exit 0 |
 | `gui/main.py --selftest-config` | `CONFIG_OK ... channels=2 signals=1 ...`，exit 0 |
 | `gui/main.py --selftest-plot` | `PLOT_OK ...`，exit 0 |
