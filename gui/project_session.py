@@ -183,7 +183,7 @@ def build_fbc_project(
     annotations: list[dict[str, Any]] | None = None,
     mapping_snapshot: dict[str, Any] | None = None,
     name: str | None = None,
-    app_version: str = "2.0.6",
+    app_version: str = "2.0.7",
     created_at: str | None = None,
 ) -> dict[str, Any]:
     """Assemble a schema-valid `.fbc` project payload with relative paths and file fingerprints."""
