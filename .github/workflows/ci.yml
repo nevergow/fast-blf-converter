@@ -48,7 +48,8 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install maturin PySide6 pytest python-can
+          # openpyxl is imported by tests/test_time_range_matrix.py (matrix fixture builder).
+          .venv/bin/pip install maturin PySide6 pytest python-can openpyxl
 
       - name: Rust unit & integration tests
         env:
