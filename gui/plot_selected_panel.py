@@ -43,6 +43,9 @@ try:
         _SEL_COMPUTED_ROLE,
         _SEL_CTX_ROLE,
         _SEL_GROUP_COLOR_ROLE,
+        _SEL_GROUP_COLLAPSED_ROLE,
+        _SEL_GROUP_COUNT_ROLE,
+        _SEL_GROUP_HEADER_ROLE,
         _SEL_GROUP_ROLE,
         _SEL_KEY_ROLE,
         _SEL_LINE_STYLE_ROLE,
@@ -79,6 +82,9 @@ except ImportError:
         _SEL_COMPUTED_ROLE,
         _SEL_CTX_ROLE,
         _SEL_GROUP_COLOR_ROLE,
+        _SEL_GROUP_COLLAPSED_ROLE,
+        _SEL_GROUP_COUNT_ROLE,
+        _SEL_GROUP_HEADER_ROLE,
         _SEL_GROUP_ROLE,
         _SEL_KEY_ROLE,
         _SEL_LINE_STYLE_ROLE,
@@ -221,6 +227,8 @@ class SelectedSignalsPanel(QFrame):
         self._collapsed: bool = False
         self._pinned: bool = True
         self._guard: bool = False
+        # 图例共轴分组折叠态（仅图例展示，不影响信号显隐/读数）
+        self._collapsed_groups: set[str] = set()
         self._palette_id: str = color_palettes.DEFAULT_PALETTE_ID
         self._last_cursor_payload: dict | None = None
 
@@ -357,6 +365,7 @@ class SelectedSignalsPanel(QFrame):
         self.list.signal_double_clicked.connect(self.signal_double_clicked.emit)
         self.list.signals_dropped.connect(self.signals_dropped.emit)
         self.list.order_changed.connect(self._on_order_changed)
+        self.list.group_collapse_changed.connect(self._on_group_collapse_changed)
         outer.addWidget(self.list, 1)
 
         # 空态提示浮层（透传鼠标事件，拖拽到任意位置均可命中 dropEvent）
@@ -461,6 +470,7 @@ class SelectedSignalsPanel(QFrame):
                 self.list.clear()
                 self._items_by_key.clear()
                 self._order = []
+                built: list[tuple[str, QListWidgetItem, str]] = []
                 for entry in items:
                     key = str(entry.get("key") or "")
                     if not key or key in self._items_by_key:
@@ -480,7 +490,8 @@ class SelectedSignalsPanel(QFrame):
                     is_computed = bool(entry.get("computed", False) or key.startswith("calc/"))
                     missing_reason = str(entry.get("missing_reason") or "")
                     expr_text = str(entry.get("expr") or "")
-                    li = QListWidgetItem(self.list)
+                    # 先不挂到列表：等统计完真实共轴组后再按“组头 + 成员”的层级加入
+                    li = QListWidgetItem()
                     li.setData(_SEL_KEY_ROLE, key)
                     li.setData(_SEL_NAME_ROLE, name)
                     li.setData(_SEL_UNIT_ROLE, unit)
@@ -513,11 +524,52 @@ class SelectedSignalsPanel(QFrame):
                     li.setData(_SEL_BASE_TIP_ROLE, tip)
                     li.setToolTip(tip)
                     li.setSizeHint(QSize(0, _SelectedSignalDelegate.ROW_H))
-                    self.list.addItem(li)
-                    if key in selected_keys:
-                        li.setSelected(True)
                     self._items_by_key[key] = li
                     self._order.append(key)
+                    built.append((key, li, group_name))
+                # 只有 >=2 条信号的真实共轴组生成分组栏；单成员不算组（避免空组/伪组）
+                counts: dict[str, int] = {}
+                colors: dict[str, str] = {}
+                for _key, _li, gname in built:
+                    if gname:
+                        counts[gname] = counts.get(gname, 0) + 1
+                        if gname not in colors:
+                            colors[gname] = str(_li.data(_SEL_GROUP_COLOR_ROLE) or "")
+                valid_groups = {g for g, n in counts.items() if n >= 2}
+                self._collapsed_groups &= valid_groups
+                # 先清理失效组的角色，避免成员残留组色条
+                for _key, _li, gname in built:
+                    if gname not in valid_groups:
+                        _li.setData(_SEL_GROUP_ROLE, "")
+                        _li.setData(_SEL_GROUP_COLOR_ROLE, "")
+                placed_groups: set[str] = set()
+                for _key, _li, gname in built:
+                    if gname in valid_groups:
+                        if gname in placed_groups:
+                            continue
+                        placed_groups.add(gname)
+                        gcolor = colors.get(gname, "")
+                        header = QListWidgetItem()
+                        header.setData(_SEL_GROUP_HEADER_ROLE, gname)
+                        header.setData(_SEL_GROUP_COUNT_ROLE, int(counts[gname]))
+                        header.setData(_SEL_GROUP_COLOR_ROLE, gcolor)
+                        collapsed = gname in self._collapsed_groups
+                        header.setData(_SEL_GROUP_COLLAPSED_ROLE, collapsed)
+                        header.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                        header.setSizeHint(QSize(0, _SelectedSignalDelegate.HEADER_H))
+                        header.setToolTip(f"{gname} · {counts[gname]} 条信号（点击折叠 / 展开）")
+                        self.list.addItem(header)
+                        for _k2, member, g2 in built:
+                            if g2 != gname:
+                                continue
+                            self.list.addItem(member)
+                            if _k2 in selected_keys:
+                                member.setSelected(True)
+                            member.setHidden(collapsed)
+                    else:
+                        self.list.addItem(_li)
+                        if _key in selected_keys:
+                            _li.setSelected(True)
             finally:
                 self.list.setUpdatesEnabled(True)
         finally:
@@ -759,6 +811,19 @@ class SelectedSignalsPanel(QFrame):
         self._order = list(new_order)
         self.order_changed.emit(list(new_order))
 
+    def _on_group_collapse_changed(self, group_name: str, collapsed: bool) -> None:
+        # 折叠态只属于图例展示层：不改 _order、不改信号显隐、不触发重绘画布
+        name = str(group_name or "").strip()
+        if not name:
+            return
+        if collapsed:
+            self._collapsed_groups.add(name)
+        else:
+            self._collapsed_groups.discard(name)
+
+    def collapsed_groups(self) -> set[str]:
+        return set(self._collapsed_groups)
+
     def set_palette_id(self, palette_id: str | None) -> None:
         self._palette_id = color_palettes.get_palette(palette_id).id
 
@@ -806,6 +871,41 @@ class SelectedSignalsPanel(QFrame):
         act_units = menu.addAction("Y 值后显示单位")
         act_units.setCheckable(True)
         act_units.setChecked(self.show_units())
+        if self.list.is_group_header(item):
+            # 组级右键菜单：管理真实共轴组（折叠只影响图例展示）
+            header_group = str(item.data(_SEL_GROUP_HEADER_ROLE) or "").strip() if item is not None else ""
+            if header_group:
+                member_keys = [
+                    str(it.data(_SEL_KEY_ROLE) or "")
+                    for it in self.list._group_member_items(item)  # noqa: SLF001
+                    if it.data(_SEL_KEY_ROLE)
+                ]
+                collapsed = bool(item.data(_SEL_GROUP_COLLAPSED_ROLE))
+                menu.addSeparator()
+                act_toggle = menu.addAction(
+                    ui_icons.icon("chevron-right" if collapsed else "chevron-down", size=14),
+                    "展开分组" if collapsed else "折叠分组",
+                )
+                act_rename_grp = menu.addAction(
+                    ui_icons.icon("sliders-h", size=14), f"重命名共轴组「{header_group}」…"
+                )
+                act_ungroup = menu.addAction(
+                    ui_icons.icon("remove", size=14), f"解除共轴组「{header_group}」"
+                )
+                try:
+                    chosen = menu.exec(self.list.viewport().mapToGlobal(pos))
+                finally:
+                    menu.setParent(None)
+                    menu.deleteLater()
+                if chosen is act_units:
+                    self.set_show_units(not self.show_units(), emit=True)
+                elif chosen is act_toggle:
+                    self.list.toggle_group(item)
+                elif chosen is act_rename_grp:
+                    self.group_rename_requested.emit(header_group)
+                elif chosen is act_ungroup:
+                    self.group_ungroup_requested.emit(list(member_keys))
+                return
         if item is not None:
             menu.addSeparator()
             key = str(item.data(_SEL_KEY_ROLE) or "")

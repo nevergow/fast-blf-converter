@@ -7911,6 +7911,14 @@ class MainWindow(QMainWindow):
             ls_map = ws.line_styles_by_key() if (ws is not None and has_data) else None
             load_set = ws.loading_keys() if (ws is not None and has_data) else set()
             grp_map = ws.group_map_for_legend() if (ws is not None and hasattr(ws, "group_map_for_legend")) else None
+            # 共轴组关系变化（新建/重命名/移出/解除/删信号）时重建图例层级，避免只在旧条目上改角色导致分组栏缺失或残留
+            grp_sig = tuple(
+                sorted((str(k), str(g[0]), str(g[1])) for k, g in (grp_map or {}).items())
+            )
+            if grp_sig != getattr(self, "_legend_group_sig", None):
+                self._legend_group_sig = grp_sig
+                self._sync_selected_panel()
+                return
             unit_map = (
                 {k: ws.canvas.effective_unit(k) for k in self._selected_order}
                 if (ws is not None and hasattr(ws.canvas, "effective_unit") and ws.canvas.unit_overrides())
@@ -11037,7 +11045,9 @@ class MainWindow(QMainWindow):
             target += ".fbc"
         ws = getattr(self, "preview_workspace", None)
         computed_dicts = [s.to_dict() for s in ws.computed_specs()] if ws is not None else []
-        view_state = ws.plot_settings() if ws is not None else {}
+        # 保存完整预览状态：包含多标签页（各页 selected_keys/pre_load_visible/plot_settings）、
+        # 当前显隐、共轴组（axis_groups）、参考线、单位/小数覆盖与所选顺序，重开后才能恢复图例层级。
+        view_state = self._collect_full_preview_settings() if ws is not None else {}
         view_state["selected_order"] = list(getattr(self, "_selected_order", []))
         ext_list = [r.to_dict() for r in self.external_sources.list_sources()]
         payload = project_session.build_fbc_project(
@@ -11114,6 +11124,26 @@ class MainWindow(QMainWindow):
             self._notify(f"无法打开工程文件：{exc}", level="error", toast=True)
             return None
         self.current_fbc_path = loaded["project_path"]
+        project = loaded.get("project") if isinstance(loaded.get("project"), dict) else {}
+        view_state = project.get("view_state") if isinstance(project.get("view_state"), dict) else {}
+        if view_state:
+            # 先恢复预览设置（多标签页、显隐、共轴组、参考线、样式），随后在解析完成后补回勾选并套用活动页设置
+            self._apply_preview_settings_snapshot(view_state)
+            saved_order = list(dict.fromkeys(
+                str(k) for k in (view_state.get("selected_order") or []) if k
+            ))
+            raw_tabs = view_state.get("tabs")
+            if isinstance(raw_tabs, list) and raw_tabs and not saved_order:
+                saved_order = list(self._selected_order)
+            self._pending_restore = {
+                "name": Path(path).stem,
+                "selected": (
+                    view_tabs.selection_dict_from_keys(saved_order) if saved_order else {}
+                ),
+                "preview": view_state,
+                "skipped": 0,
+                "warnings": [],
+            }
         valid_blfs = [b["resolved_path"] for b in loaded["resolved_blfs"] if b["exists"]]
         if valid_blfs:
             self.clear_files()
@@ -11133,6 +11163,17 @@ class MainWindow(QMainWindow):
             annotation_overlay.clear_highlight()
         self._remember_dir("last_fbc_dir", str(loaded["project_path"]))
         self._remember_recent_fbc(str(loaded["project_path"]))
+        # 纯外部数据工程没有 BLF/DBC 解析回调来消费挂起的恢复；若当前没有在途解析则立即应用（勾选/共轴/预览设置）
+        if (
+            self._pending_restore is not None
+            and not self._is_blf_scanning()
+            and not self._is_dbc_parsing()
+        ):
+            pending, self._pending_restore = self._pending_restore, None
+            try:
+                self._apply_pending_restore(pending, from_scan=True)
+            except Exception:  # noqa: BLE001
+                self._pending_restore = pending
         if loaded["missing"]:
             self._notify(
                 f"工程已打开，但有 {len(loaded['missing'])} 个源文件缺失，请重新定位后保存",

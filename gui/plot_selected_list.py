@@ -55,12 +55,17 @@ _SEL_GROUP_ROLE = Qt.ItemDataRole.UserRole + 12
 _SEL_GROUP_COLOR_ROLE = Qt.ItemDataRole.UserRole + 13
 _SEL_COMPUTED_ROLE = Qt.ItemDataRole.UserRole + 14
 _SEL_MISSING_REASON_ROLE = Qt.ItemDataRole.UserRole + 15
+# Common Axis 图例分组栏（父节点）专用角色：这些角色只出现在分组标题行上。
+_SEL_GROUP_HEADER_ROLE = Qt.ItemDataRole.UserRole + 16
+_SEL_GROUP_COUNT_ROLE = Qt.ItemDataRole.UserRole + 17
+_SEL_GROUP_COLLAPSED_ROLE = Qt.ItemDataRole.UserRole + 18
 
 
 class _SelectedSignalDelegate(QStyledItemDelegate):
     """高性能自绘委托：颜色+线型徽标 + 紧凑信号名 + 右侧等宽 Y 值（含可选单位） + ⚙/× 热区。"""
 
     ROW_H = 31
+    HEADER_H = 28
     CHK_X = 6
     CHK_SIZE = 14
     DOT_X = 25
@@ -93,8 +98,66 @@ class _SelectedSignalDelegate(QStyledItemDelegate):
         return QRect(rr.left() - cls.GEAR_SIZE - 2, top, cls.GEAR_SIZE, cls.GEAR_SIZE)
 
     def sizeHint(self, option: QStyleOptionViewItem, index) -> QSize:  # noqa: N802
+        if str(index.data(_SEL_GROUP_HEADER_ROLE) or "").strip():
+            return QSize(180, self.HEADER_H)
         sz = super().sizeHint(option, index)
         return QSize(sz.width(), self.ROW_H)
+
+    def _paint_group_header(
+        self, painter: QPainter, opt: QStyleOptionViewItem, index, r: QRect, hovered: bool
+    ) -> None:
+        """共轴分组栏：折叠箭头 + 组色条 + 组名 + 信号数量徽标。"""
+        pal = theme_tokens.current()
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if hovered:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(pal.row_hover))
+            painter.drawRoundedRect(QRectF(r).adjusted(2, 2, -2, -2), 5.0, 5.0)
+        name = str(index.data(_SEL_GROUP_HEADER_ROLE) or "")
+        collapsed = bool(index.data(_SEL_GROUP_COLLAPSED_ROLE))
+        try:
+            count = int(index.data(_SEL_GROUP_COUNT_ROLE) or 0)
+        except (TypeError, ValueError):
+            count = 0
+        col_hex = str(index.data(_SEL_GROUP_COLOR_ROLE) or "").strip()
+        left = r.left() + 4
+        chev = ui_icons.pixmap(
+            "chevron-right" if collapsed else "chevron-down",
+            size=13,
+            color=pal.text_secondary,
+        )
+        painter.drawPixmap(QPointF(left, r.top() + (r.height() - 13) * 0.5), chev)
+        bar_x = left + 18.0
+        bar_col = QColor(col_hex) if (col_hex and QColor(col_hex).isValid()) else QColor(pal.accent)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(bar_col)
+        painter.drawRoundedRect(QRectF(bar_x, r.top() + 6.5, 3.0, r.height() - 13.0), 1.5, 1.5)
+        font = _scaled_font(opt.font, -0.5, weight=QFont.Weight.DemiBold)
+        fm = QFontMetrics(font)
+        text_left = int(bar_x + 9)
+        badge_text = str(count)
+        badge_w = max(24, fm.horizontalAdvance(badge_text) + 14)
+        badge_h = 17
+        badge_rect = QRectF(
+            r.right() - 8 - badge_w, r.top() + (r.height() - badge_h) * 0.5, badge_w, badge_h
+        )
+        avail = max(0, int(badge_rect.left()) - 6 - text_left)
+        if avail > 8:
+            painter.setFont(font)
+            painter.setPen(QColor(pal.text_primary))
+            painter.drawText(
+                QRect(text_left, r.top(), avail, r.height()),
+                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                fm.elidedText(name, Qt.TextElideMode.ElideRight, avail),
+            )
+        painter.setPen(QPen(QColor(pal.accent_soft_border), 0.9))
+        painter.setBrush(QColor(pal.accent_soft_bg))
+        painter.drawRoundedRect(badge_rect, badge_h * 0.5, badge_h * 0.5)
+        painter.setFont(_scaled_font(opt.font, -1.2, weight=QFont.Weight.DemiBold))
+        painter.setPen(QColor(pal.accent_soft_text))
+        painter.drawText(badge_rect, int(Qt.AlignmentFlag.AlignCenter), badge_text)
+        painter.restore()
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:  # noqa: N802
         pal = theme_tokens.current()
@@ -103,6 +166,11 @@ class _SelectedSignalDelegate(QStyledItemDelegate):
         r = opt.rect
         hovered = bool(opt.state & QStyle.StateFlag.State_MouseOver)
         selected = bool(opt.state & QStyle.StateFlag.State_Selected)
+
+        # 共轴分组栏（父节点）：独立绘制，不响应显隐/样式/移除热区
+        if str(index.data(_SEL_GROUP_HEADER_ROLE) or "").strip():
+            self._paint_group_header(painter, opt, index, r, hovered)
+            return
 
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -326,7 +394,8 @@ class _SelectedSignalDelegate(QStyledItemDelegate):
             is_computed = bool(index.data(_SEL_COMPUTED_ROLE))
             missing_reason = str(index.data(_SEL_MISSING_REASON_ROLE) or "")
             disp_name = f"ƒ {name}" if is_computed else name
-            label = f"[{group_name}] {disp_name}" if group_name else disp_name
+            # 组名由分组栏（父节点）展示，成员行只保留信号名，避免层级信息重复。
+            label = disp_name
             painter.setFont(name_font)
             if missing_reason:
                 painter.setPen(QColor(pal.text_muted))
@@ -357,12 +426,15 @@ class _SelectedSignalList(QListWidget):
     signal_double_clicked = Signal(str)
     signals_dropped = Signal(list, int)
     order_changed = Signal(list)
+    # 图例分组折叠/展开（仅影响图例展示；不触碰波形显隐）
+    group_collapse_changed = Signal(str, bool)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("selectedSignalsList")
         self.setItemDelegate(_SelectedSignalDelegate(self))
-        self.setUniformItemSizes(True)
+        # 分组栏比信号行矮，不能再声明所有行等高
+        self.setUniformItemSizes(False)
         self.setAlternatingRowColors(False)
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
@@ -390,7 +462,63 @@ class _SelectedSignalList(QListWidget):
         self._val_col_w = normalized
         self.viewport().update()
 
+    @staticmethod
+    def is_group_header(item: QListWidgetItem | None) -> bool:
+        return item is not None and bool(str(item.data(_SEL_GROUP_HEADER_ROLE) or "").strip())
+
+    def _group_member_items(self, header_item: QListWidgetItem) -> list[QListWidgetItem]:
+        """返回紧跟在分组栏之后、直到下一个分组栏/未分组信号前的同组成员。"""
+        out: list[QListWidgetItem] = []
+        start = self.row(header_item)
+        if start < 0:
+            return out
+        for i in range(start + 1, self.count()):
+            it = self.item(i)
+            if it is None:
+                continue
+            if self.is_group_header(it) or not str(it.data(_SEL_GROUP_ROLE) or "").strip():
+                break
+            out.append(it)
+        return out
+
+    def set_group_collapsed(self, group_name: str, collapsed: bool) -> None:
+        """设置某共轴组的图例折叠态（仅隐藏/显示成员行，不改信号显隐）。"""
+        name = str(group_name or "").strip()
+        if not name:
+            return
+        for i in range(self.count()):
+            it = self.item(i)
+            if it is not None and str(it.data(_SEL_GROUP_HEADER_ROLE) or "").strip() == name:
+                flag = bool(collapsed)
+                it.setData(_SEL_GROUP_COLLAPSED_ROLE, flag)
+                for member in self._group_member_items(it):
+                    member.setHidden(flag)
+                self.viewport().update()
+                self.group_collapse_changed.emit(name, flag)
+                return
+
+    def toggle_group(self, header_item: QListWidgetItem) -> None:
+        name = str(header_item.data(_SEL_GROUP_HEADER_ROLE) or "").strip()
+        if not name:
+            return
+        collapsed = not bool(header_item.data(_SEL_GROUP_COLLAPSED_ROLE))
+        self.set_group_collapsed(name, collapsed)
+
+    def _signal_order_index(self, row: int) -> int:
+        """把含分组栏的视觉行号换算成已选信号序号（拖入插入点用）。"""
+        if row < 0:
+            return 0
+        idx = 0
+        limit = min(int(row), self.count())
+        for i in range(limit):
+            it = self.item(i)
+            if it is not None and str(it.data(_SEL_KEY_ROLE) or "").strip():
+                idx += 1
+        return idx
+
     def _hit_part(self, item: QListWidgetItem, pos: QPoint) -> str:
+        if self.is_group_header(item):
+            return "header"
         rect = self.visualItemRect(item)
         if _SelectedSignalDelegate.check_rect(rect).adjusted(-3, -4, 3, 4).contains(pos):
             return "check"
@@ -417,6 +545,11 @@ class _SelectedSignalList(QListWidget):
             pos = event.position().toPoint()
             item = self.itemAt(pos)
             if item is not None:
+                if self.is_group_header(item):
+                    if event.button() == Qt.MouseButton.LeftButton:
+                        self.toggle_group(item)
+                    event.accept()
+                    return
                 key = str(item.data(_SEL_KEY_ROLE) or "")
                 part = self._hit_part(item, pos)
                 if part == "check" and key:
@@ -449,6 +582,9 @@ class _SelectedSignalList(QListWidget):
             pos = event.position().toPoint()
             item = self.itemAt(pos)
             if item is not None:
+                if self.is_group_header(item):
+                    event.accept()
+                    return
                 part = self._hit_part(item, pos)
                 key = str(item.data(_SEL_KEY_ROLE) or "")
                 if part == "body" and key:
@@ -472,6 +608,12 @@ class _SelectedSignalList(QListWidget):
             pos = event.pos()
             item = self.itemAt(pos)
             if item is not None:
+                if self.is_group_header(item):
+                    name = str(item.data(_SEL_GROUP_HEADER_ROLE) or "")
+                    count = int(item.data(_SEL_GROUP_COUNT_ROLE) or 0)
+                    tip = f"{name} · {count} 条信号（点击折叠 / 展开）"
+                    QToolTip.showText(event.globalPos(), tip, self.viewport())
+                    return True
                 part = self._hit_part(item, pos)
                 tip = self._PART_TOOLTIPS.get(part)
                 if tip:
@@ -485,7 +627,7 @@ class _SelectedSignalList(QListWidget):
         new_row = self.row(item) if item is not None else -1
         new_part = self._hit_part(item, pos) if item is not None else ""
         new_key = str(item.data(_SEL_KEY_ROLE) or "") if item is not None else ""
-        if new_part in ("check", "dot", "gear", "remove"):
+        if new_part in ("check", "dot", "gear", "remove", "header"):
             self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
         else:
             self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
@@ -576,8 +718,9 @@ class _SelectedSignalList(QListWidget):
             keys = self._decode_signal_mime(event.mimeData())
             if keys:
                 item = self.itemAt(event.position().toPoint())
-                row = self.row(item) if item is not None else self.count()
-                self.signals_dropped.emit(keys, row)
+                visual_row = self.row(item) if item is not None else self.count()
+                # signals_dropped 的插入点语义是“已选信号序号”，分组栏不占序号
+                self.signals_dropped.emit(keys, self._signal_order_index(visual_row))
                 event.acceptProposedAction()
                 return
             event.ignore()

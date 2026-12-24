@@ -5910,6 +5910,8 @@ class PreviewWindow(QWidget):
         if self._session is None or not keys:
             return
         remove_set = {str(k) for k in keys}
+        # 离开当前视图的信号同时退出共轴组（避免图例出现空组/幽灵成员）；仅改组关系，不动原始数据与缓存
+        self.canvas.remove_from_axis_groups(list(remove_set))  # noqa: SLF001
         in_flight = (
             set(self._add_worker._keys)  # noqa: SLF001
             if (self._add_worker is not None and self._add_worker.isRunning())
@@ -10964,6 +10966,7 @@ class PreviewWorkspace(QWidget):
         self.canvas._cache.pop(key, None)  # noqa: SLF001
         self.canvas._geometry.pop(key, None)  # noqa: SLF001
         self.canvas._y_override.pop(key, None)  # noqa: SLF001
+        self.canvas.remove_from_axis_groups([str(key)])  # noqa: SLF001
         self.canvas._invalidate_layout()  # noqa: SLF001
         self.canvas._update_min_height()  # noqa: SLF001
         self.canvas.update()
