@@ -44,7 +44,7 @@ Download the package for your platform from [GitHub Releases](https://github.com
 > xattr -cr /Applications/FastBLFConverter.app
 > ```
 
-**Release notes:** See [V2.0.4 release notes](docs/releases/v2.0.4.md) (and [V2.0.3](docs/releases/v2.0.3.md), [V2.0.2](docs/releases/v2.0.2.md), [V2.0.1](docs/releases/v2.0.1.md), [V2.0.0](docs/releases/v2.0.0.md)) for full changes, upgrade notes, and limitations.
+**Release notes:** See [V2.0.5 release notes](docs/releases/v2.0.5.md) (and [V2.0.4](docs/releases/v2.0.4.md), [V2.0.3](docs/releases/v2.0.3.md), [V2.0.2](docs/releases/v2.0.2.md), [V2.0.1](docs/releases/v2.0.1.md), [V2.0.0](docs/releases/v2.0.0.md)) for full changes, upgrade notes, and limitations.
 
 ## Quick start
 
@@ -100,6 +100,16 @@ INCA `.dat` and ASAM MDF 3.x / 4.x (`.mdf`, `.mf4`) files carry their own channe
 | **Offline HTML** | Sharing interactive waveforms and statistics in a browser | Single self-contained `.html` file with embedded ECharts | Works completely offline; uses min/max bucketed series (default 1,200 buckets via CLI) rather than raw multi-million-row tables. |
 
 Wide-table resampling enforces a `20,000,000` grid-point cap and a configurable memory budget (default `1536 MB`) to avoid out-of-memory crashes on long high-frequency logs.
+
+## What is new in V2.0.5
+
+Key fixes and improvements in **V2.0.5** ([full release notes](docs/releases/v2.0.5.md)):
+
+- **Legend removal really clears everything:** removing a signal or using **Clear all** now removes its chip and readout row as well as its legend entry and waveform, while the loaded cache is kept so re-adding is fast and never duplicates or resurrects a deleted signal. The eye toggle only hides a waveform — loaded cache, current-view selection and visibility are now distinct states.
+- **Fit / zoom / pan work for standalone and mixed sources:** the canvas follows the live session time range instead of a one-time snapshot, and the Rust session recomputes its bounds on load, offset change, merge, split, remove and re-import. Fit covers the true range of the plotted signals; wheel zoom, box zoom, panning and reset-to-global work for BLF, MDF, Excel/CSV and every mix of them.
+- **External table signals are off by default:** CSV / Excel / TSV import no longer checks every numeric column or plots it automatically. Pick columns in the file card or use the **Other Data** group's select-all / select-none entries; the time column stays a separate required mapping, and saved recipes still restore their explicit mapping without adding everything to the chart.
+- **Co-axis groups in the legend:** signals sharing a Y axis are grouped under a collapsible parent row showing the group name and member count, with a group context menu (rename, unlink co-axis). Each child keeps its own color, eye, unit, readout and menu; the hierarchy follows real `axis_groups` and is restored with the project.
+- **DBC channels on demand and a clearer source tree:** only bound, observed, manually added or project-configured CAN channels appear; add, bind and delete channels from the signal library, with channel numbers preserved and a confirmation of the affected binding/signals before deletion (original data files are never touched). MDF, Excel and CSV signals stay under their own source groups, same-named files are disambiguated by directory, and source categories without data keep an add entry.
 
 ## What is new in V2.0.4
 
