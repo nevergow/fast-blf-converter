@@ -6468,6 +6468,9 @@ class PreviewWorkspace(QWidget):
         self._error_code: str | None = None
         self._closed = False
         self._lane_popups: list = []
+        # 外部数据源的文件/工作表来源信息由主窗口从外部数据面板同步进来；
+        # Rust 会话的 info() 只返回曲线级元数据，不包含这些 provenance 字段。
+        self._signal_source_metadata: dict[str, dict] = {}
         self._session_gen: int = 0
         self._add_worker: AddSignalsWorker | None = None
         self._pending_keys: list[str] = []
@@ -7714,6 +7717,40 @@ class PreviewWorkspace(QWidget):
                 pass
         self._lane_popups.clear()
 
+    def set_signal_source_metadata(self, entries: list[dict] | None) -> None:
+        """同步外部信号的文件来源元数据，并刷新主画布及已打开的弹窗。"""
+        fields = ("message", "source_kind", "source_id", "source_path", "count")
+        source_meta: dict[str, dict] = {}
+        for entry in entries or []:
+            key = str(entry.get("key") or "")
+            if not key:
+                continue
+            source_meta[key] = {
+                field: entry[field] for field in fields if field in entry
+            }
+        self._signal_source_metadata = source_meta
+        self._refresh_lane_popup_metadata()
+
+    def _merge_signal_source_metadata(self) -> None:
+        """在会话信息重建 canvas 元数据后，补回真实数据源的文件来源信息。"""
+        for key, source_meta in self._signal_source_metadata.items():
+            meta = self.canvas._signal_meta.get(key)  # noqa: SLF001
+            if isinstance(meta, dict):
+                meta.update(source_meta)
+
+    def _refresh_lane_popup_metadata(self) -> None:
+        """把主画布最新的信号元数据同步到已打开的泳道弹窗（不重取数据）。"""
+        self._merge_signal_source_metadata()
+        for popup in list(self._lane_popups):
+            refresh = getattr(popup, "refresh_shared_metadata", None)
+            if refresh is None:
+                continue
+            try:
+                refresh()
+            except RuntimeError:
+                # 弹窗对象可能已在 Qt 侧销毁；下一次打开会重新从主画布继承。
+                continue
+
     def _on_reset_lane_heights(self) -> None:
         self.canvas.reset_lane_heights()
         self._sync_equal_lanes_button()
@@ -8618,6 +8655,7 @@ class PreviewWorkspace(QWidget):
             self._refresh_xy_view(reset_view=False)
         self._emit_plot_state()
         self._emit_settings()
+        self._refresh_lane_popup_metadata()
 
     def _on_display_settings_requested(self, key: str) -> None:
         if not key:
@@ -9186,6 +9224,7 @@ class PreviewWorkspace(QWidget):
                 self._refresh_xy_view(reset_view=False)
         self._emit_plot_state()
         self._emit_settings()
+        self._refresh_lane_popup_metadata()
 
     def _on_style_line_style_changed(self, key: str, style: str) -> None:
         self.canvas.set_series_line_style(key, style)
@@ -9193,12 +9232,14 @@ class PreviewWorkspace(QWidget):
         self.curve_popover.style_panel.sync_series_state(key, line_style=style)
         self._emit_plot_state()
         self._emit_settings()
+        self._refresh_lane_popup_metadata()
 
     def _on_style_pen_style_changed(self, key: str, pen_style: str) -> None:
         self.canvas.set_series_pen_style(key, pen_style)
         self.style_drawer.sync_series_state(key, pen_style=pen_style)
         self.curve_popover.style_panel.sync_series_state(key, pen_style=pen_style)
         self._emit_settings()
+        self._refresh_lane_popup_metadata()
 
     def palette_id(self) -> str:
         return self._palette_id
@@ -9219,6 +9260,7 @@ class PreviewWorkspace(QWidget):
                 self._refresh_xy_view(reset_view=False)
             self._emit_plot_state()
         self._emit_settings()
+        self._refresh_lane_popup_metadata()
         return pid
 
     def _on_palette_changed(self, palette_id: str, recolor_all: bool) -> None:
@@ -9229,6 +9271,7 @@ class PreviewWorkspace(QWidget):
         self.style_drawer.sync_series_state(key, line_width=width)
         self.curve_popover.style_panel.sync_series_state(key, line_width=width)
         self._emit_settings()
+        self._refresh_lane_popup_metadata()
 
     def _on_style_mean_toggled(self, checked: bool) -> None:
         self.canvas._show_mean = bool(checked)  # noqa: SLF001
@@ -9931,6 +9974,7 @@ class PreviewWorkspace(QWidget):
         self.canvas._keys = list(valid_ordered)  # noqa: SLF001
         self.canvas._visible = new_vis  # noqa: SLF001
         self.canvas._active_keys = set(valid_ordered)  # noqa: SLF001
+        self._refresh_lane_popup_metadata()
         if not valid_ordered:
             self.canvas._selected_key = None  # noqa: SLF001
             self.canvas._highlight_key = ""  # noqa: SLF001
@@ -10020,6 +10064,7 @@ class PreviewWorkspace(QWidget):
                 new_vis_map[k] = True
         self.canvas._keys = list(valid_ordered)  # noqa: SLF001
         self.canvas._visible = new_vis_map  # noqa: SLF001
+        self._refresh_lane_popup_metadata()
         for k in removed:
             self.canvas._y_override.pop(k, None)  # noqa: SLF001
         # 保留 canvas._cache 供切回旧标签页秒显，仅超 512 条时按非当前页淘汰，防止内存无限增长
@@ -10491,6 +10536,7 @@ class PreviewWorkspace(QWidget):
                 key = str(item.get("key"))
                 if key in self.canvas._signal_meta:  # noqa: SLF001
                     self.canvas._signal_meta[key] = dict(item)  # noqa: SLF001
+            self._refresh_lane_popup_metadata()
         if kept:
             self.canvas.refresh_view()
             self._schedule_prefetch_poll()
@@ -10616,6 +10662,7 @@ class PreviewWorkspace(QWidget):
             key = str(item.get("key"))
             if key in self.canvas._signal_meta:  # noqa: SLF001
                 self.canvas._signal_meta[key] = dict(item)  # noqa: SLF001
+        self._refresh_lane_popup_metadata()
         self.canvas.refresh_view()
         self._sync_style_drawer()
         self._emit_plot_state()
@@ -10915,6 +10962,7 @@ class PreviewWorkspace(QWidget):
             "computed": True,
             "expr": spec.expr,
         }
+        self._refresh_lane_popup_metadata()
         if not already_same or spec.key not in self.canvas._stats:  # noqa: SLF001
             self.canvas._stats[spec.key] = {  # noqa: SLF001
                 "key": spec.key,

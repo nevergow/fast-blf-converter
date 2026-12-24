@@ -10904,6 +10904,7 @@ class MainWindow(QMainWindow):
         ws = getattr(self, "preview_workspace", None)
         if ws is None or not ws.has_data():
             return
+        self._sync_external_signal_metadata(ws)
         checked_known = getattr(self, "_checked_keys_cache", None) or set()
         ext_checked = [k for k in checked_known if external_signal_tree.is_external_key(k)]
         if not ext_checked:
@@ -10926,6 +10927,15 @@ class MainWindow(QMainWindow):
             self._sync_selected_panel()
         else:
             ws.mark_inputs_stale("已勾选外部信号，点击「刷新预览」以将其载入波形画布。")
+
+    def _sync_external_signal_metadata(self, ws=None) -> None:
+        """把外部数据面板的文件来源信息同步到画布（会话 info 本身不含这些字段）。"""
+        ws = ws or getattr(self, "preview_workspace", None)
+        if ws is None or not hasattr(ws, "set_signal_source_metadata"):
+            return
+        sources = getattr(self, "external_sources", None)
+        entries = sources.catalog_entries() if sources is not None else []
+        ws.set_signal_source_metadata(entries)
 
     def _on_external_panel_signal_toggled(self, key: str, checked: bool) -> None:
         """“其他数据”卡片内的复选框：转交给信号树勾选，走统一联动逻辑。"""

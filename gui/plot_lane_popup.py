@@ -37,6 +37,7 @@ def _copy_style(style: SeriesStyle) -> SeriesStyle:
         color=style.color,
         line_style=style.line_style,
         line_width=style.line_width,
+        show_mean=style.show_mean,
         pen_style=style.pen_style,
         custom_color=style.custom_color,
     )
@@ -222,6 +223,17 @@ class LanePopupWindow(QDialog):
         self._apply_view_to(self.canvas, v0, v1)
         self.canvas.update()
 
+    def refresh_shared_metadata(self) -> None:
+        """同步主画布最新的完整信号元数据，不重建共享会话、不重复取数。"""
+        if self._disconnected:
+            return
+        changed = self._sync_signal_metadata()
+        if changed:
+            self.canvas._invalidate_layout()  # noqa: SLF001
+            self.canvas._update_min_height()  # noqa: SLF001
+            self.canvas._publish_readout()  # noqa: SLF001
+            self.canvas.update()
+
     def _on_signal_menu_requested(self, key: str, global_pos: QPoint) -> None:
         if self.receivers("2signal_menu_requested(QString,QPoint)") > 0:
             self.signal_menu_requested.emit(key, global_pos)
@@ -335,7 +347,7 @@ class LanePopupWindow(QDialog):
             }
             self.canvas.set_session(
                 main._session,  # noqa: SLF001 - intentionally shared, never closed by popup
-                main._info,  # noqa: SLF001
+                self._shared_session_info(),
                 stats=stats,
                 allowed_keys=list(self._keys),
                 initial_keys=list(self._keys),
@@ -357,6 +369,10 @@ class LanePopupWindow(QDialog):
             for k, st in styles.items():
                 if k in self.canvas._styles:  # noqa: SLF001
                     self.canvas._styles[k] = st  # noqa: SLF001
+        # set_session()/set_static_data() rebuild metadata from their snapshots; overlay the
+        # main canvas's live metadata so labels, units, enum info, provenance and any
+        # source-specific fields stay identical to the main window (never fall back to key).
+        self._sync_signal_metadata()
 
         # Copy Y overrides & reference lines affecting this lane
         for k in self._keys:
@@ -365,6 +381,85 @@ class LanePopupWindow(QDialog):
                 self.canvas.set_y_override(k, ov[0], ov[1])
         if hasattr(main, "reference_lines") and hasattr(self.canvas, "set_reference_lines"):
             self.canvas.set_reference_lines(list(main.reference_lines()))
+
+    def _shared_session_info(self) -> dict:
+        """Build session info for the popup without losing live per-key metadata.
+
+        ``PlotCanvas.set_session()`` only reads ``info["signals"]``.  The main
+        window updates ``canvas._signal_meta`` incrementally for newly added,
+        prefetched and computed signals without rewriting its initial
+        ``_info`` snapshot, so passing ``main._info`` directly drops those
+        entries (and their labels degrade to internal keys).  Merge the live
+        metadata over the snapshot for every key owned by this popup while
+        keeping the remaining session fields untouched.
+        """
+        main = self._main
+        info = dict(getattr(main, "_info", None) or {})  # noqa: SLF001
+        by_key: dict[str, dict] = {}
+        order: list[str] = []
+        for item in info.get("signals") or []:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("key") or "")
+            if not key:
+                continue
+            if key not in by_key:
+                order.append(key)
+            by_key[key] = dict(item)
+        live_meta = getattr(main, "_signal_meta", None) or {}  # noqa: SLF001
+        for key in self._keys:
+            meta = live_meta.get(key)
+            if not isinstance(meta, dict) or not meta:
+                continue
+            merged = dict(by_key.get(key) or {})
+            merged.update(meta)
+            merged["key"] = key
+            if key not in by_key:
+                order.append(key)
+            by_key[key] = merged
+        info["signals"] = [by_key[key] for key in order]
+        return info
+
+    def _sync_signal_metadata(self) -> bool:
+        """Copy the main canvas's live metadata/styles/display overrides for this lane."""
+        main = self._main
+        changed = False
+        live_meta = getattr(main, "_signal_meta", None) or {}  # noqa: SLF001
+        for key in self._keys:
+            meta = live_meta.get(key)
+            if not isinstance(meta, dict) or not meta:
+                continue
+            new_meta = dict(meta)
+            if self.canvas._signal_meta.get(key) != new_meta:  # noqa: SLF001
+                self.canvas._signal_meta[key] = new_meta  # noqa: SLF001
+                changed = True
+        main_styles = getattr(main, "_styles", None) or {}  # noqa: SLF001
+        for key in self._keys:
+            if key not in main_styles:
+                continue
+            new_style = _copy_style(main.style(key))
+            old_style = self.canvas._styles.get(key)  # noqa: SLF001
+            if old_style is None or (
+                old_style.color, old_style.line_style, old_style.line_width,
+                old_style.show_mean, old_style.pen_style, old_style.custom_color,
+            ) != (
+                new_style.color, new_style.line_style, new_style.line_width,
+                new_style.show_mean, new_style.pen_style, new_style.custom_color,
+            ):
+                self.canvas._styles[key] = new_style  # noqa: SLF001
+                changed = True
+        own_keys = set(self._keys)
+        main_units = getattr(main, "_unit_overrides", None) or {}  # noqa: SLF001
+        units = {str(k): str(v) for k, v in main_units.items() if k in own_keys}
+        if units != self.canvas._unit_overrides:  # noqa: SLF001
+            self.canvas._unit_overrides = units  # noqa: SLF001
+            changed = True
+        main_decimals = getattr(main, "_decimals_overrides", None) or {}  # noqa: SLF001
+        decimals = {str(k): int(v) for k, v in main_decimals.items() if k in own_keys}
+        if decimals != self.canvas._decimals_overrides:  # noqa: SLF001
+            self.canvas._decimals_overrides = decimals  # noqa: SLF001
+            changed = True
+        return changed
 
     def _connect_sync(self) -> None:
         self._main.viewport_changed.connect(self._on_main_viewport_changed)
